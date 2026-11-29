@@ -27,9 +27,10 @@ function main() {
 
   // Generate a fresh 256-bit ephemeral per-run signing key strictly in memory
   let ephemeralKey = crypto.randomBytes(32).toString('hex');
+  let childEnv: NodeJS.ProcessEnv | undefined;
 
   try {
-    const childEnv: NodeJS.ProcessEnv = {
+    childEnv = {
       ...process.env,
       SIMULATED_ARTIFACT_HMAC_KEY: ephemeralKey,
     };
@@ -125,6 +126,9 @@ function main() {
   } finally {
     // Discard ephemeral key material cleanly
     ephemeralKey = '';
+    if (childEnv) {
+      delete childEnv.SIMULATED_ARTIFACT_HMAC_KEY;
+    }
     delete process.env.SIMULATED_ARTIFACT_HMAC_KEY;
   }
 }

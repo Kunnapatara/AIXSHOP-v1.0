@@ -20,7 +20,12 @@ import {
 } from './verification/statusModel';
 import { formatCommercialReadinessText } from './verification/checkCommercialEnv';
 import { buildCommercialVerificationReport } from '../../scripts/verify/generate-report';
-import { parseTapTotals, runSimulatedTestsAndSign } from '../../scripts/verify/run-simulated-tests';
+import {
+  buildSimulatedSuiteChildEnv,
+  parseTapTotals,
+  runSimulatedTestsAndSign,
+  SIMULATED_ARTIFACT_HMAC_ENV_VAR,
+} from '../../scripts/verify/run-simulated-tests';
 import { runShopifyExternalVerification } from './verification/shopifyVerifier';
 import { runStripeExternalVerification } from './verification/stripeVerifier';
 import { runSmtpExternalVerification } from './verification/smtpVerifier';
@@ -1890,6 +1895,173 @@ describe('[TASK B — EPHEMERAL HMAC & SHA-256 ARTIFACT INTEGRITY] Authenticatio
         if (prevKey === undefined) delete process.env.SIMULATED_ARTIFACT_HMAC_KEY;
         else process.env.SIMULATED_ARTIFACT_HMAC_KEY = prevKey;
       }
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  test('B10: buildSimulatedSuiteChildEnv and Runner isolate SIMULATED_ARTIFACT_HMAC_KEY from child env while preserving other env vars and parent process.env', async () => {
+    const hmacKey = crypto.randomBytes(32).toString('hex');
+    const tmpRepo = setupTempRepo();
+    try {
+      const outPath = path.join(tmpRepo, 'reports', 'simulated-test-results.json');
+
+      // Invalid baseEnv must fail safely
+      assert.throws(() => buildSimulatedSuiteChildEnv(null as any), /invalid base environment/i);
+
+      await withEnvOverrides(
+        {
+          [SIMULATED_ARTIFACT_HMAC_ENV_VAR]: hmacKey,
+          AIXSHOP_PRESERVED_ENV_CHECK: 'preserve-me-42',
+          COMMERCIAL_VERIFY_EXTERNAL: undefined,
+          STAGING_BASE_URL: undefined,
+          STAGING_ALLOWED_HOSTS: undefined,
+        },
+        async () => {
+          // Helper strips signing key (and case variants) without mutating parent process.env
+          const isolated = buildSimulatedSuiteChildEnv({
+            ...process.env,
+            simulated_artifact_hmac_key: 'case-variant-secret',
+          });
+          assert.equal(SIMULATED_ARTIFACT_HMAC_ENV_VAR in isolated, false);
+          assert.equal(Object.prototype.hasOwnProperty.call(isolated, SIMULATED_ARTIFACT_HMAC_ENV_VAR), false);
+          assert.equal(isolated[SIMULATED_ARTIFACT_HMAC_ENV_VAR], undefined);
+          assert.equal('simulated_artifact_hmac_key' in isolated, false);
+          assert.equal(isolated.AIXSHOP_PRESERVED_ENV_CHECK, 'preserve-me-42');
+          assert.equal(isolated.PATH, process.env.PATH);
+          assert.equal(process.env[SIMULATED_ARTIFACT_HMAC_ENV_VAR], hmacKey);
+
+          // Runner reads key from process.env, passes isolated childEnv to all 4 suites, and retains key to sign
+          const observedEnvs: Array<{ suiteId: string; hasKey: boolean; preserved?: string }> = [];
+          const runRes = runSimulatedTestsAndSign({
+            repoRoot: tmpRepo,
+            outPath,
+            quiet: true,
+            executeSuite: (def, _absSuitePath, ctx) => {
+              observedEnvs.push({
+                suiteId: def.testId,
+                hasKey:
+                  SIMULATED_ARTIFACT_HMAC_ENV_VAR in ctx.childEnv ||
+                  ctx.childEnv[SIMULATED_ARTIFACT_HMAC_ENV_VAR] !== undefined,
+                preserved: ctx.childEnv.AIXSHOP_PRESERVED_ENV_CHECK,
+              });
+              // Parent Runner process.env must remain unchanged during execution
+              assert.equal(process.env[SIMULATED_ARTIFACT_HMAC_ENV_VAR], hmacKey);
+              return {
+                exitCode: 0,
+                stdout: [
+                  'TAP version 13',
+                  'ok 1 - isolated child env check',
+                  '1..1',
+                  '# tests 2',
+                  '# pass 2',
+                  '# fail 0',
+                  '# skipped 0',
+                  '# duration_ms 15',
+                ].join('\n'),
+                stderr: '',
+              };
+            },
+          });
+
+          assert.equal(runRes.anyFailed, false);
+          assert.equal(observedEnvs.length, 4);
+          assert.ok(observedEnvs.every((e) => e.hasKey === false));
+          assert.ok(observedEnvs.every((e) => e.preserved === 'preserve-me-42'));
+          assert.equal(process.env[SIMULATED_ARTIFACT_HMAC_ENV_VAR], hmacKey);
+          assert.equal(fs.readFileSync(outPath, 'utf8').includes(hmacKey), false);
+
+          // Report evaluator receives the same key via env and authenticates all 4 suites
+          const report = await buildCommercialVerificationReport({
+            simulatedArtifactPath: outPath,
+            repoRoot: tmpRepo,
+          });
+          assert.equal(report.simulatedChecks?.length, 4);
+          assert.ok(report.simulatedChecks?.every((c) => c.status === 'PASS — SIMULATED'));
+          assert.ok(report.simulatedChecks?.every((c) => c.evidence?.hmacVerified === true));
+        }
+      );
+
+      // Missing key or wrong key in report evaluator still cannot produce PASS — SIMULATED
+      await withEnvOverrides({ [SIMULATED_ARTIFACT_HMAC_ENV_VAR]: undefined }, async () => {
+        const missingReport = await buildCommercialVerificationReport({
+          simulatedArtifactPath: outPath,
+          repoRoot: tmpRepo,
+        });
+        assert.ok(missingReport.simulatedChecks?.every((c) => c.status === 'FAIL'));
+        assert.equal(missingReport.simulatedChecks?.some((c) => c.status === 'PASS — SIMULATED'), false);
+      });
+
+      const wrongKey = crypto.randomBytes(32).toString('hex');
+      await withEnvOverrides({ [SIMULATED_ARTIFACT_HMAC_ENV_VAR]: wrongKey }, async () => {
+        const wrongReport = await buildCommercialVerificationReport({
+          simulatedArtifactPath: outPath,
+          repoRoot: tmpRepo,
+        });
+        assert.ok(wrongReport.simulatedChecks?.every((c) => c.status === 'FAIL'));
+        assert.equal(wrongReport.simulatedChecks?.some((c) => c.status === 'PASS — SIMULATED'), false);
+      });
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  test('B11: Real spawned OS child test processes cannot access SIMULATED_ARTIFACT_HMAC_KEY while Runner and report evaluator succeed', async () => {
+    const hmacKey = crypto.randomBytes(32).toString('hex');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'aixshop-real-spawn-iso-'));
+    try {
+      for (const def of SIMULATED_SUITE_DEFINITIONS) {
+        const suitePath = path.join(tmpRepo, def.suiteFile);
+        fs.mkdirSync(path.dirname(suitePath), { recursive: true });
+        fs.writeFileSync(
+          suitePath,
+          [
+            "import { test } from 'node:test';",
+            "import assert from 'node:assert/strict';",
+            `test('child process isolation for ${def.testId}', () => {`,
+            `  assert.equal('${SIMULATED_ARTIFACT_HMAC_ENV_VAR}' in process.env, false);`,
+            `  assert.equal(process.env.${SIMULATED_ARTIFACT_HMAC_ENV_VAR}, undefined);`,
+            "  assert.equal(process.env.AIXSHOP_REAL_SPAWN_PRESERVE, 'real-child-ok');",
+            '});',
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+      }
+
+      const outPath = path.join(tmpRepo, 'reports', 'simulated-test-results.json');
+      await withEnvOverrides(
+        {
+          [SIMULATED_ARTIFACT_HMAC_ENV_VAR]: hmacKey,
+          AIXSHOP_REAL_SPAWN_PRESERVE: 'real-child-ok',
+          NODE_TEST_CONTEXT: undefined,
+          COMMERCIAL_VERIFY_EXTERNAL: undefined,
+          STAGING_BASE_URL: undefined,
+          STAGING_ALLOWED_HOSTS: undefined,
+        },
+        async () => {
+          const runRes = runSimulatedTestsAndSign({
+            repoRoot: tmpRepo,
+            outPath,
+            quiet: true,
+          });
+
+          assert.equal(runRes.anyFailed, false);
+          assert.equal(runRes.artifact.suites.length, 4);
+          assert.ok(runRes.artifact.suites.every((s) => s.status === 'PASS' && s.exitCode === 0 && s.passedCount === 1));
+          assert.equal(process.env[SIMULATED_ARTIFACT_HMAC_ENV_VAR], hmacKey);
+          assert.equal(fs.readFileSync(outPath, 'utf8').includes(hmacKey), false);
+
+          const report = await buildCommercialVerificationReport({
+            simulatedArtifactPath: outPath,
+            repoRoot: tmpRepo,
+          });
+          assert.equal(report.simulatedChecks?.length, 4);
+          assert.ok(report.simulatedChecks?.every((c) => c.status === 'PASS — SIMULATED'));
+          assert.ok(report.simulatedChecks?.every((c) => c.evidence?.hmacVerified === true));
+          assert.ok(report.simulatedChecks?.every((c) => c.evidence?.sha256Verified === true));
+        }
+      );
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }

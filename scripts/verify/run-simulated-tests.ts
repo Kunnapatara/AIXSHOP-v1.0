@@ -77,6 +77,44 @@ function resolveTsxInvocation(
   };
 }
 
+export const SIMULATED_ARTIFACT_HMAC_ENV_VAR = 'SIMULATED_ARTIFACT_HMAC_KEY';
+
+/**
+ * Builds an isolated environment object for simulated test-suite child processes.
+ * Strips SIMULATED_ARTIFACT_HMAC_KEY (including case variants) without mutating
+ * the parent runner's process.env, and fails safely if isolation cannot be verified.
+ */
+export function buildSimulatedSuiteChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  if (!baseEnv || typeof baseEnv !== 'object' || Array.isArray(baseEnv)) {
+    throw new Error('Cannot build isolated test-suite child environment: invalid base environment.');
+  }
+
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (key.toUpperCase() === SIMULATED_ARTIFACT_HMAC_ENV_VAR) {
+      continue;
+    }
+    childEnv[key] = value;
+  }
+
+  delete childEnv[SIMULATED_ARTIFACT_HMAC_ENV_VAR];
+
+  if (
+    Object.prototype.hasOwnProperty.call(childEnv, SIMULATED_ARTIFACT_HMAC_ENV_VAR) ||
+    SIMULATED_ARTIFACT_HMAC_ENV_VAR in childEnv ||
+    childEnv[SIMULATED_ARTIFACT_HMAC_ENV_VAR] !== undefined ||
+    Object.keys(childEnv).some((k) => k.toUpperCase() === SIMULATED_ARTIFACT_HMAC_ENV_VAR)
+  ) {
+    throw new Error(
+      `Security isolation failure: ${SIMULATED_ARTIFACT_HMAC_ENV_VAR} remained present in test-suite child environment.`
+    );
+  }
+
+  return childEnv;
+}
+
 export interface SuiteExecutionResult {
   exitCode: number;
   stdout: string;
@@ -84,12 +122,22 @@ export interface SuiteExecutionResult {
   error?: Error;
 }
 
+export interface SuiteExecutionContext {
+  childEnv: NodeJS.ProcessEnv;
+  invocation: { cmd: string; args: string[]; label: string };
+}
+
 export interface RunSimulatedTestsOptions {
   repoRoot?: string;
   outPath?: string;
   hmacKey?: string;
   quiet?: boolean;
-  executeSuite?: (suite: (typeof SIMULATED_SUITE_DEFINITIONS)[number], absSuitePath: string) => SuiteExecutionResult;
+  baseEnv?: NodeJS.ProcessEnv;
+  executeSuite?: (
+    suite: (typeof SIMULATED_SUITE_DEFINITIONS)[number],
+    absSuitePath: string,
+    context: SuiteExecutionContext
+  ) => SuiteExecutionResult;
 }
 
 export function runSimulatedTestsAndSign(options: RunSimulatedTestsOptions = {}): {
@@ -128,16 +176,17 @@ export function runSimulatedTestsAndSign(options: RunSimulatedTestsOptions = {})
     const sha256Before = crypto.createHash('sha256').update(fs.readFileSync(absSuite)).digest('hex');
 
     const invocation = resolveTsxInvocation(def.suiteFile, repoRoot);
+    const childEnv = buildSimulatedSuiteChildEnv(options.baseEnv ?? process.env);
     const startedAt = new Date().toISOString();
     const t0 = Date.now();
     let execRes: SuiteExecutionResult;
     if (options.executeSuite) {
-      execRes = options.executeSuite(def, absSuite);
+      execRes = options.executeSuite(def, absSuite, { childEnv, invocation });
     } else {
       const res = spawnSync(invocation.cmd, invocation.args, {
         cwd: repoRoot,
         encoding: 'utf8',
-        env: process.env,
+        env: childEnv,
         maxBuffer: 10 * 1024 * 1024,
       });
       execRes = {
