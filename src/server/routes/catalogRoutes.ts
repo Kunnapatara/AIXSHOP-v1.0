@@ -211,6 +211,7 @@ export function createCatalogRoutes(
           const clientClass = sanitizedPayload.storeProfile.sourceClassification;
           const safeClientClass =
             clientClass === 'public_feed' ||
+            clientClass === 'csv_import' ||
             clientClass === 'manual_import' ||
             clientClass === 'demo' ||
             clientClass === 'unconfigured'

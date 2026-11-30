@@ -931,6 +931,10 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
                     storeProfile.platform ||
                     (storeProfile.shopifyConnected || storeProfile.sourceClassification === 'shopify_oauth'
                       ? 'Shopify Admin GraphQL API (2026-10)'
+                      : storeProfile.sourceClassification === 'woocommerce_api'
+                      ? 'WooCommerce REST API'
+                      : storeProfile.sourceClassification === 'csv_import'
+                      ? 'CSV / Excel Import'
                       : storeProfile.sourceClassification === 'public_feed'
                       ? 'Public Product Feed (/products.json)'
                       : storeProfile.sourceClassification === 'manual_import'

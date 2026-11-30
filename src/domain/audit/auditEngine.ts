@@ -1,5 +1,6 @@
 import { Product, Finding, ActionItem, StoreProfile } from '../../types';
 import { validateGtin } from '../validation/gtin';
+import { normalizeDescriptionText } from '../validation/description';
 import { classifyProductDomain, TrustedGtinVerificationContext } from './categoryApplicability';
 export type { TrustedGtinVerificationContext } from './categoryApplicability';
 import { calculateProductCompleteness, calculateStoreCompletenessAvg } from '../catalog/completeness';
@@ -565,9 +566,10 @@ export function executeCatalogAudit(
       }
     });
 
-    // Rule: Product description
+    // Rule: Product description (evaluates normalized plain-text length while preserving stored raw description verbatim)
     recordRule('RULE_PRODUCT_DESCRIPTION_LENGTH');
-    if (!p.description || p.description.trim().length < 15) {
+    const normalizedDescriptionText = normalizeDescriptionText(p.description);
+    if (!normalizedDescriptionText || normalizedDescriptionText.length < 15) {
       const { findingId, actionId: defaultActionId } = buildAuditEntityIds({
         ruleSlug: 'desc_short',
         productId: p.id,
@@ -583,7 +585,7 @@ export function executeCatalogAudit(
         severity: 'medium',
         title: `Product Description Under Minimum Length (${p.title})`,
         description: 'Product lacks a substantive marketing and physical specification description.',
-        observedEvidence: `Description length is ${p.description?.trim().length || 0} characters (minimum required: 15).`,
+        observedEvidence: `Description length is ${normalizedDescriptionText.length} characters of plain text (minimum required: 15).`,
         derivedConclusion: 'Thin product descriptions lower semantic relevance for conversational product search.',
         merchantVerified: prevAction?.status === 'approved',
         whyItMatters: 'Rich descriptions enable AI agents to match natural language consumer intent.',
@@ -827,72 +829,249 @@ export function executeCatalogAudit(
       }
     }
 
-    // Rule: Unverified Textile Evidence / Chemical Claims (e.g. OEKO-TEX)
+    // Rule: Unverified Certification / Evidence Claims (OEKO-TEX, GOTS, USDA Organic, Fair Trade, UL, CE, FCC, Cruelty-Free, Dermatologist-Tested)
     recordRule('RULE_UNVERIFIED_EVIDENCE_CLAIMS');
-    const hasOekoTexClaim =
-      (p.description || '').toLowerCase().includes('oeko-tex') ||
-      (p.title || '').toLowerCase().includes('oeko-tex') ||
-      Boolean(p.attributes?.oekoTexCertified);
-    const hasVerifiedEvidenceDoc = (p.evidenceDocuments || []).some(
-      (doc) => doc.status === 'verified' && (doc.title || '').toLowerCase().includes('oeko')
-    );
-    const hasUnverifiedOekoTex =
-      hasOekoTexClaim &&
-      !hasVerifiedEvidenceDoc &&
-      (!p.attributes?.oekoTexCertified ||
-        p.attributes.oekoTexCertified.toLowerCase().includes('unverified') ||
-        p.attributes.oekoTexCertified.trim() === '');
-    if (hasUnverifiedOekoTex) {
-      const { findingId, actionId: defaultActionId } = buildAuditEntityIds({
+    const normalizedTextForClaims = `${p.title || ''} ${normalizedDescriptionText}`.toLowerCase();
+
+    interface CertificationClaimSpec {
+      ruleSlug: string;
+      fallbackKeys?: string[];
+      label: string;
+      targetField: string;
+      detectClaim: () => boolean;
+      hasVerifiedEvidence: () => boolean;
+      currentValue: () => string;
+      findingTitle: (productTitle: string) => string;
+      findingDescription: string;
+    }
+
+    const claimSpecs: CertificationClaimSpec[] = [
+      {
         ruleSlug: '03',
-        productId: p.id,
-      });
-      const { prevAction, actionId } = resolveExistingAction(findingId, defaultActionId, {
-        productId: p.id,
         fallbackKeys: ['act_03'],
-      });
-
-      findings.push({
-        id: findingId,
-        scope: 'product',
-        productId: p.id,
-        productTitle: p.title,
-        type: 'unverified_evidence',
-        severity: 'high',
-        title: `Unverified OEKO-TEX Standard 100 claim without registry number on "${p.title}"`,
-        description: 'Product listing references OEKO-TEX certification, but lacks a verified certificate registry number or backing evidence document.',
-        observedEvidence: 'Certification claim detected without a verified certificate ID or registry record in attached evidence.',
-        derivedConclusion: 'AI evaluation engines flag unverified safety claims and score evidence coverage low.',
-        merchantVerified: prevAction?.status === 'approved',
-        whyItMatters: 'Search models and commerce registries penalize unsubstantiated environmental or safety claims.',
-        suggestedCorrection: 'Merchant input required: attach a verified third-party certification registry ID or remove unverified claims from product copy.',
+        label: 'OEKO-TEX Standard 100',
         targetField: 'attributes.oekoTexCertified',
-        currentValue: p.attributes?.oekoTexCertified || 'Standard 100 (Unverified)',
-        recommendedValue: '',
-        actionItemId: actionId,
-        ruleCode: 'RULE_UNVERIFIED_EVIDENCE_CLAIMS',
-        needsMerchantInput: true,
-      });
+        detectClaim: () =>
+          normalizedTextForClaims.includes('oeko-tex') ||
+          normalizedTextForClaims.includes('oekotex') ||
+          Boolean(p.attributes?.oekoTexCertified),
+        hasVerifiedEvidence: () =>
+          (p.evidenceDocuments || []).some(
+            (doc) => doc.status === 'verified' && (doc.title || '').toLowerCase().includes('oeko')
+          ) ||
+          Boolean(
+            p.attributes?.oekoTexCertified &&
+              p.attributes.oekoTexCertified.trim() !== '' &&
+              !p.attributes.oekoTexCertified.toLowerCase().includes('unverified')
+          ),
+        currentValue: () => p.attributes?.oekoTexCertified || 'Standard 100 (Unverified)',
+        findingTitle: (t) => `Unverified OEKO-TEX Standard 100 claim without registry number on "${t}"`,
+        findingDescription:
+          'Product listing references OEKO-TEX certification, but lacks a verified certificate registry number or backing evidence document.',
+      },
+      {
+        ruleSlug: '03_gots',
+        label: 'GOTS Organic Textile',
+        targetField: 'attributes.sustainableCertification',
+        detectClaim: () =>
+          /\b(gots|global organic textile)\b/i.test(normalizedTextForClaims) ||
+          /\b(gots|global organic textile)\b/i.test(p.attributes?.sustainableCertification || ''),
+        hasVerifiedEvidence: () =>
+          (p.evidenceDocuments || []).some(
+            (doc) =>
+              doc.status === 'verified' &&
+              (doc.type === 'organic_certificate' || /\b(gots|global organic textile)\b/i.test(`${doc.title} ${doc.issuer}`))
+          ),
+        currentValue: () => p.attributes?.sustainableCertification || 'GOTS Claim (Unverified)',
+        findingTitle: (t) => `Unverified GOTS certification claim on "${t}"`,
+        findingDescription:
+          'Product listing claims GOTS (Global Organic Textile Standard) certification without a verified backing organic certificate.',
+      },
+      {
+        ruleSlug: '03_usda_org',
+        label: 'USDA Organic',
+        targetField: 'attributes.organicCertified',
+        detectClaim: () =>
+          /\b(usda organic|certified organic)\b/i.test(normalizedTextForClaims) ||
+          /^(true|yes|1|usda organic|certified)$/i.test(
+            (p.attributes?.organicCertified || p.attributes?.certifiedOrganic || '').trim()
+          ),
+        hasVerifiedEvidence: () =>
+          (p.evidenceDocuments || []).some(
+            (doc) =>
+              doc.status === 'verified' &&
+              (doc.type === 'organic_certificate' || /\b(usda|organic)\b/i.test(`${doc.title} ${doc.issuer}`))
+          ),
+        currentValue: () =>
+          p.attributes?.organicCertified || p.attributes?.certifiedOrganic || 'USDA Organic (Unverified)',
+        findingTitle: (t) => `Unverified USDA Organic claim on "${t}"`,
+        findingDescription:
+          'Product listing claims USDA Organic certification without a verified organic certification document.',
+      },
+      {
+        ruleSlug: '03_fair_trade',
+        label: 'Fair Trade',
+        targetField: 'attributes.fairTradeCertified',
+        detectClaim: () =>
+          /\b(fair trade|fairtrade)\b/i.test(normalizedTextForClaims) ||
+          /^(true|yes|1|certified|fair trade)$/i.test((p.attributes?.fairTradeCertified || '').trim()),
+        hasVerifiedEvidence: () =>
+          (p.evidenceDocuments || []).some(
+            (doc) =>
+              doc.status === 'verified' &&
+              (doc.type === 'fair_trade_doc' || /\b(fair trade|fairtrade)\b/i.test(`${doc.title} ${doc.issuer}`))
+          ),
+        currentValue: () => p.attributes?.fairTradeCertified || 'Fair Trade (Unverified)',
+        findingTitle: (t) => `Unverified Fair Trade certification claim on "${t}"`,
+        findingDescription:
+          'Product listing claims Fair Trade certification without a verified Fair Trade supporting document.',
+      },
+      {
+        ruleSlug: '03_ul',
+        label: 'UL Safety Listing',
+        targetField: 'attributes.safetyCertifications',
+        detectClaim: () =>
+          /\b(ul listed|ul certified|ul-\d+|underwriters laboratories)\b/i.test(normalizedTextForClaims) ||
+          /\bul\b/i.test(p.attributes?.safetyCertifications || ''),
+        hasVerifiedEvidence: () =>
+          (p.evidenceDocuments || []).some(
+            (doc) =>
+              doc.status === 'verified' &&
+              /\b(ul|underwriters laboratories)\b/i.test(`${doc.title} ${doc.issuer}`)
+          ),
+        currentValue: () => p.attributes?.safetyCertifications || 'UL Listed (Unverified)',
+        findingTitle: (t) => `Unverified UL safety certification claim on "${t}"`,
+        findingDescription:
+          'Product listing claims UL safety listing without a verified lab report or manufacturer safety specification.',
+      },
+      {
+        ruleSlug: '03_ce',
+        label: 'CE Conformity',
+        targetField: 'attributes.safetyCertifications',
+        detectClaim: () =>
+          /\b(ce certified|ce marked|ce marking|ce compliant|ce conformity)\b/i.test(normalizedTextForClaims) ||
+          /\bce\b/i.test(p.attributes?.safetyCertifications || ''),
+        hasVerifiedEvidence: () =>
+          (p.evidenceDocuments || []).some(
+            (doc) =>
+              doc.status === 'verified' &&
+              /\b(ce|conformity|eu declaration)\b/i.test(`${doc.title} ${doc.issuer}`)
+          ),
+        currentValue: () => p.attributes?.safetyCertifications || 'CE Marked (Unverified)',
+        findingTitle: (t) => `Unverified CE conformity claim on "${t}"`,
+        findingDescription:
+          'Product listing claims CE conformity without a verified declaration of conformity or lab certificate.',
+      },
+      {
+        ruleSlug: '03_fcc',
+        label: 'FCC Compliance',
+        targetField: 'attributes.safetyCertifications',
+        detectClaim: () =>
+          /\b(fcc certified|fcc compliant|fcc id)\b/i.test(normalizedTextForClaims) ||
+          /\bfcc\b/i.test(p.attributes?.safetyCertifications || ''),
+        hasVerifiedEvidence: () =>
+          (p.evidenceDocuments || []).some(
+            (doc) => doc.status === 'verified' && /\bfcc\b/i.test(`${doc.title} ${doc.issuer}`)
+          ),
+        currentValue: () => p.attributes?.safetyCertifications || 'FCC Certified (Unverified)',
+        findingTitle: (t) => `Unverified FCC compliance claim on "${t}"`,
+        findingDescription:
+          'Product listing claims FCC compliance without a verified FCC test report or grant of authorization.',
+      },
+      {
+        ruleSlug: '03_cruelty',
+        label: 'Cruelty-Free',
+        targetField: 'attributes.crueltyFree',
+        detectClaim: () =>
+          /\b(cruelty-free|cruelty free|leaping bunny)\b/i.test(normalizedTextForClaims) ||
+          /^(true|yes|1|certified|cruelty[- ]free)$/i.test((p.attributes?.crueltyFree || '').trim()),
+        hasVerifiedEvidence: () =>
+          (p.evidenceDocuments || []).some(
+            (doc) =>
+              doc.status === 'verified' &&
+              /\b(cruelty|leaping bunny|animal testing)\b/i.test(`${doc.title} ${doc.issuer}`)
+          ),
+        currentValue: () => p.attributes?.crueltyFree || 'Cruelty-Free (Unverified)',
+        findingTitle: (t) => `Unverified Cruelty-Free claim on "${t}"`,
+        findingDescription:
+          'Product listing claims Cruelty-Free / Leaping Bunny certification without verified supporting documentation.',
+      },
+      {
+        ruleSlug: '03_derm',
+        label: 'Dermatologist-Tested',
+        targetField: 'attributes.dermatologistTested',
+        detectClaim: () =>
+          /\b(dermatologist[- ]tested|dermatologically tested)\b/i.test(normalizedTextForClaims) ||
+          /^(true|yes|1|tested)$/i.test((p.attributes?.dermatologistTested || '').trim()),
+        hasVerifiedEvidence: () =>
+          (p.evidenceDocuments || []).some(
+            (doc) =>
+              doc.status === 'verified' &&
+              /\b(dermatolog|clinical test|patch test)\b/i.test(`${doc.title} ${doc.issuer}`)
+          ),
+        currentValue: () => p.attributes?.dermatologistTested || 'Dermatologist-Tested (Unverified)',
+        findingTitle: (t) => `Unverified Dermatologist-Tested claim on "${t}"`,
+        findingDescription:
+          'Product listing claims Dermatologist-Tested status without a verified clinical or lab test document.',
+      },
+    ];
 
-      actionItems.push(buildScopedActionItem(prevAction, {
-        id: actionId,
-        findingId,
-        productId: p.id,
-        productTitle: p.title,
-        title: 'Attach Verified Certification Registry Number',
-        severity: 'high',
-        status: 'pending_review',
-        evidenceRequired: true,
-        needsMerchantInput: true,
-        proposedChange: {
-          field: 'attributes.oekoTexCertified',
-          from: p.attributes?.oekoTexCertified || 'Standard 100 (Unverified)',
-          to: '',
-        },
-        verificationStatus: 'unverified',
-        auditLog: [],
-      }));
-      productFindingsCount++;
+    for (const spec of claimSpecs) {
+      if (spec.detectClaim() && !spec.hasVerifiedEvidence()) {
+        const { findingId, actionId: defaultActionId } = buildAuditEntityIds({
+          ruleSlug: spec.ruleSlug,
+          productId: p.id,
+        });
+        const { prevAction, actionId } = resolveExistingAction(findingId, defaultActionId, {
+          productId: p.id,
+          ...(spec.fallbackKeys ? { fallbackKeys: spec.fallbackKeys } : {}),
+        });
+        const currVal = spec.currentValue();
+
+        findings.push({
+          id: findingId,
+          scope: 'product',
+          productId: p.id,
+          productTitle: p.title,
+          type: 'unverified_evidence',
+          severity: 'high',
+          title: spec.findingTitle(p.title),
+          description: spec.findingDescription,
+          observedEvidence: `${spec.label} certification claim detected without a verified certificate ID or registry record in attached evidence.`,
+          derivedConclusion: 'AI evaluation engines flag unverified safety/certification claims and score evidence coverage low.',
+          merchantVerified: prevAction?.status === 'approved',
+          whyItMatters: 'Search models and commerce registries penalize unsubstantiated environmental, organic, safety, or clinical claims.',
+          suggestedCorrection: 'Merchant input required: attach a verified third-party certification registry ID or remove unverified claims from product copy.',
+          targetField: spec.targetField,
+          currentValue: currVal,
+          recommendedValue: '',
+          actionItemId: actionId,
+          ruleCode: 'RULE_UNVERIFIED_EVIDENCE_CLAIMS',
+          needsMerchantInput: true,
+        });
+
+        actionItems.push(buildScopedActionItem(prevAction, {
+          id: actionId,
+          findingId,
+          productId: p.id,
+          productTitle: p.title,
+          title: spec.ruleSlug === '03'
+            ? 'Attach Verified Certification Registry Number'
+            : `Verify ${spec.label} Certification Evidence`,
+          severity: 'high',
+          status: 'pending_review',
+          evidenceRequired: true,
+          needsMerchantInput: true,
+          proposedChange: {
+            field: spec.targetField,
+            from: currVal,
+            to: '',
+          },
+          verificationStatus: 'unverified',
+          auditLog: [],
+        }));
+        productFindingsCount++;
+      }
     }
 
     // Rule: Structured Coffee & Tea Brew Methods (consumable coffee/tea only, excludes mugs/tables/candles)

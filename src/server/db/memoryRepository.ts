@@ -45,7 +45,8 @@ import {
   EvidenceReviewAuditEntry,
   ExternalVerificationStatus,
   ReviewerPrincipalType,
-  ShopifyProductProvenanceRecord
+  ShopifyProductProvenanceRecord,
+  ProductProvenanceRecord
 } from '../../types';
 import { ReviewerServicePrincipalRecord } from '../security/reviewerAuth';
 import { ExternalRegistryVerificationEvaluation } from '../services/externalRegistryService';
@@ -118,6 +119,7 @@ export class MemoryRepository implements DatabaseRepository {
   private workspaceOperationLeases: Map<string, { workspaceId: string; operationKey: string; leaseOwner: string; leaseExpiresAt: number }> = new Map();
   private evidenceReviewAuditLog: Map<string, EvidenceReviewAuditEntry[]> = new Map(); // workspaceId -> entries
   private shopifyProductProvenance: Map<string, Map<string, ShopifyProductProvenanceRecord>> = new Map(); // workspaceId -> productId -> record
+  private productProvenance: Map<string, Map<string, ProductProvenanceRecord>> = new Map(); // workspaceId -> productId -> record
   private reviewerServicePrincipals: Map<string, ReviewerServicePrincipalRecord> = new Map(); // principalId -> record
   private userPlatformGrants: Map<string, { platformRole: 'none' | 'platform_reviewer'; scopes: string[]; revokedAt?: string | null }> = new Map();
   private guestTransferAuthorizations: Map<string, GuestTransferAuthorizationRecord> = new Map(); // id -> record
@@ -231,6 +233,7 @@ export class MemoryRepository implements DatabaseRepository {
           'schema_migrations',
           'evidence_review_audit_log',
           'shopify_product_provenance',
+          'product_provenance',
           'reviewer_service_principals',
           'guest_transfer_authorizations',
           'guest_transfer_audit_log',
@@ -244,6 +247,7 @@ export class MemoryRepository implements DatabaseRepository {
           '017_reviewer_identity_and_registry_trust.sql',
           '018_guest_transfer_authorizations.sql',
           '019_writeback_and_billing_emails.sql',
+          '020_platform_neutral_provenance.sql',
         ],
       },
     };
@@ -623,6 +627,7 @@ export class MemoryRepository implements DatabaseRepository {
       this.subscriptions.delete(wsId);
       this.shopifyConnections.delete(wsId);
       this.shopifyProductProvenance.delete(wsId);
+      this.productProvenance.delete(wsId);
       this.evidenceReviewAuditLog.delete(wsId);
       this.businessProfiles.delete(wsId);
       this.catalogVersions.delete(wsId);
@@ -873,13 +878,21 @@ export class MemoryRepository implements DatabaseRepository {
     this.stores.set(workspaceId, updatedStoreProfile);
     this.catalogVersions.set(workspaceId, nextVersion);
 
-    // Prune Shopify provenance rows for products deleted from the catalog
+    // Prune Shopify & platform-neutral provenance rows for products deleted from the catalog
     const activeProductIds = new Set((payloadToStore.products || []).map(p => p.id));
     const wsProv = this.shopifyProductProvenance.get(workspaceId);
     if (wsProv) {
       for (const pid of wsProv.keys()) {
         if (!activeProductIds.has(pid)) {
           wsProv.delete(pid);
+        }
+      }
+    }
+    const wsNeutralProv = this.productProvenance.get(workspaceId);
+    if (wsNeutralProv) {
+      for (const pid of wsNeutralProv.keys()) {
+        if (!activeProductIds.has(pid)) {
+          wsNeutralProv.delete(pid);
         }
       }
     }
@@ -1551,16 +1564,18 @@ export class MemoryRepository implements DatabaseRepository {
           };
         }
 
-        // Execute domain rules with server-owned GTIN verification & Shopify provenance context
-        const [shopifyConnection, shopifyProvenance] = await Promise.all([
+        // Execute domain rules with server-owned GTIN verification & platform provenance context
+        const [shopifyConnection, shopifyProvenance, genericProvenance] = await Promise.all([
           this.getShopifyConnection(workspaceId),
           this.getShopifyProductProvenance(workspaceId),
+          this.getProductProvenance(workspaceId),
         ]);
         const trustedGtinContext = buildTrustedGtinVerificationContext(
           workspaceId,
           catalog.products,
           shopifyConnection,
-          shopifyProvenance
+          shopifyProvenance,
+          genericProvenance
         );
 
         const auditResult = executeCatalogAudit(
@@ -2982,6 +2997,27 @@ export class MemoryRepository implements DatabaseRepository {
       updatedAt: nowIso,
     };
     wsMap.set(record.productId, saved);
+
+    // Mirror into platform-neutral product_provenance store
+    await this.upsertProductProvenance({
+      workspaceId: record.workspaceId,
+      productId: record.productId,
+      platform: 'shopify',
+      sourceClassification: 'shopify_oauth',
+      externalProductId: record.shopifyProductId,
+      externalUpdatedAt: record.shopifyUpdatedAt ?? null,
+      isGiftCard: Boolean(record.isGiftCard),
+      isVirtual: false,
+      isDownloadable: false,
+      gtinExempt: Boolean(record.isGiftCard),
+      gtinExemptReason: record.isGiftCard ? 'Shopify Admin Gift Card' : null,
+      metadata: {
+        shopDomain: record.shopDomain,
+        shopifyGid: record.shopifyGid,
+        sourceType: record.sourceType,
+      },
+      verifiedAt: record.verifiedAt,
+    });
   }
 
   async getShopifyProductProvenance(workspaceId: string): Promise<ShopifyProductProvenanceRecord[]> {
@@ -2992,6 +3028,39 @@ export class MemoryRepository implements DatabaseRepository {
 
   async deleteShopifyProductProvenance(workspaceId: string, productId: string): Promise<void> {
     const wsMap = this.shopifyProductProvenance.get(workspaceId);
+    if (wsMap) {
+      wsMap.delete(productId);
+    }
+    const neutralMap = this.productProvenance.get(workspaceId);
+    if (neutralMap && neutralMap.get(productId)?.platform === 'shopify') {
+      neutralMap.delete(productId);
+    }
+  }
+
+  async upsertProductProvenance(record: ProductProvenanceRecord): Promise<void> {
+    let wsMap = this.productProvenance.get(record.workspaceId);
+    if (!wsMap) {
+      wsMap = new Map();
+      this.productProvenance.set(record.workspaceId, wsMap);
+    }
+    const nowIso = new Date().toISOString();
+    const existing = wsMap.get(record.productId);
+    const saved: ProductProvenanceRecord = {
+      ...JSON.parse(JSON.stringify(record)),
+      createdAt: existing?.createdAt || record.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    wsMap.set(record.productId, saved);
+  }
+
+  async getProductProvenance(workspaceId: string): Promise<ProductProvenanceRecord[]> {
+    const wsMap = this.productProvenance.get(workspaceId);
+    if (!wsMap) return [];
+    return JSON.parse(JSON.stringify(Array.from(wsMap.values())));
+  }
+
+  async deleteProductProvenance(workspaceId: string, productId: string): Promise<void> {
+    const wsMap = this.productProvenance.get(workspaceId);
     if (wsMap) {
       wsMap.delete(productId);
     }
@@ -3031,6 +3100,12 @@ export class MemoryRepository implements DatabaseRepository {
       const prevProvEntries = prevProvMap
         ? new Map<string, ShopifyProductProvenanceRecord>(
             Array.from(prevProvMap.entries()).map(([k, v]) => [k, JSON.parse(JSON.stringify(v))])
+          )
+        : undefined;
+      const prevNeutralProvMap = this.productProvenance.get(params.workspaceId);
+      const prevNeutralProvEntries = prevNeutralProvMap
+        ? new Map<string, ProductProvenanceRecord>(
+            Array.from(prevNeutralProvMap.entries()).map(([k, v]) => [k, JSON.parse(JSON.stringify(v))])
           )
         : undefined;
       const prevSyncRun = this.shopifySyncRuns.get(params.syncRunId)
@@ -3092,6 +3167,8 @@ export class MemoryRepository implements DatabaseRepository {
         else this.catalogVersions.delete(params.workspaceId);
         if (prevProvEntries !== undefined) this.shopifyProductProvenance.set(params.workspaceId, prevProvEntries);
         else this.shopifyProductProvenance.delete(params.workspaceId);
+        if (prevNeutralProvEntries !== undefined) this.productProvenance.set(params.workspaceId, prevNeutralProvEntries);
+        else this.productProvenance.delete(params.workspaceId);
         if (prevSyncRun !== undefined) this.shopifySyncRuns.set(params.syncRunId, prevSyncRun);
         throw err;
       }
@@ -3149,6 +3226,12 @@ export class MemoryRepository implements DatabaseRepository {
       const prevProvEntries = prevProvMap
         ? new Map<string, ShopifyProductProvenanceRecord>(
             Array.from(prevProvMap.entries()).map(([k, v]) => [k, JSON.parse(JSON.stringify(v))])
+          )
+        : undefined;
+      const prevNeutralProvMap = this.productProvenance.get(params.workspaceId);
+      const prevNeutralProvEntries = prevNeutralProvMap
+        ? new Map<string, ProductProvenanceRecord>(
+            Array.from(prevNeutralProvMap.entries()).map(([k, v]) => [k, JSON.parse(JSON.stringify(v))])
           )
         : undefined;
       const prevConnection = this.shopifyConnections.get(params.workspaceId)
@@ -3227,6 +3310,8 @@ export class MemoryRepository implements DatabaseRepository {
         else this.catalogVersions.delete(params.workspaceId);
         if (prevProvEntries !== undefined) this.shopifyProductProvenance.set(params.workspaceId, prevProvEntries);
         else this.shopifyProductProvenance.delete(params.workspaceId);
+        if (prevNeutralProvEntries !== undefined) this.productProvenance.set(params.workspaceId, prevNeutralProvEntries);
+        else this.productProvenance.delete(params.workspaceId);
         if (prevConnection !== undefined) this.shopifyConnections.set(params.workspaceId, prevConnection);
         else this.shopifyConnections.delete(params.workspaceId);
         if (prevWebhookEvent !== undefined) this.shopifyWebhookEvents.set(webhookKey, prevWebhookEvent);

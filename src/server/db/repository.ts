@@ -20,7 +20,8 @@ import {
   EvidenceReviewAuditEntry,
   ExternalVerificationStatus,
   ReviewerPrincipalType,
-  ShopifyProductProvenanceRecord
+  ShopifyProductProvenanceRecord,
+  ProductProvenanceRecord
 } from '../../types';
 import { ReviewerServicePrincipalRecord } from '../security/reviewerAuth';
 import { ExternalRegistryVerificationEvaluation } from '../services/externalRegistryService';
@@ -331,6 +332,11 @@ export interface DatabaseRepository {
   upsertShopifyProductProvenance(record: ShopifyProductProvenanceRecord): Promise<void>;
   getShopifyProductProvenance(workspaceId: string): Promise<ShopifyProductProvenanceRecord[]>;
   deleteShopifyProductProvenance(workspaceId: string, productId: string): Promise<void>;
+
+  // Platform-Neutral Server-Owned Product Provenance (Migration 020)
+  upsertProductProvenance(record: ProductProvenanceRecord): Promise<void>;
+  getProductProvenance(workspaceId: string): Promise<ProductProvenanceRecord[]>;
+  deleteProductProvenance(workspaceId: string, productId: string): Promise<void>;
 
   // Guest-to-Cloud Catalog Transfer Authorizations & Audit Trail (Migration 018)
   createGuestTransferAuthorization(record: GuestTransferAuthorizationRecord): Promise<GuestTransferAuthorizationRecord>;

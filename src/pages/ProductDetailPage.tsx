@@ -117,6 +117,10 @@ export const ProductDetailPage: React.FC = () => {
                     Source:{' '}
                     {selectedProduct.sourceClassification === 'shopify_oauth'
                       ? 'Full Shopify Sync (OAuth)'
+                      : selectedProduct.sourceClassification === 'woocommerce_api'
+                      ? 'WooCommerce REST API'
+                      : selectedProduct.sourceClassification === 'csv_import'
+                      ? 'CSV / Excel Import'
                       : selectedProduct.sourceClassification === 'public_feed'
                       ? 'Public Store Discovery (Sample ≤25)'
                       : selectedProduct.sourceClassification === 'demo'

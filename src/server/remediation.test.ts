@@ -879,7 +879,7 @@ describe('AIXSHOP v1.0 — Remediation Verification Suite (C1-C3, E1-E2, M010-S,
         'shopify_webhook_events', 'shopify_oauth_states', 'workspace_business_profiles',
         'ai_visibility_imports', 'ai_visibility_metrics', 'ai_visibility_observation_history',
         'auth_rate_limits', 'password_reset_tokens', 'workspace_operation_leases',
-        'evidence_review_audit_log', 'shopify_product_provenance', 'reviewer_service_principals',
+        'evidence_review_audit_log', 'shopify_product_provenance', 'product_provenance', 'reviewer_service_principals',
         'guest_transfer_authorizations', 'guest_transfer_audit_log',
         'shopify_writeback_operations', 'billing_email_deliveries',
       ];
@@ -902,6 +902,7 @@ describe('AIXSHOP v1.0 — Remediation Verification Suite (C1-C3, E1-E2, M010-S,
         '017_reviewer_identity_and_registry_trust.sql',
         '018_guest_transfer_authorizations.sql',
         '019_writeback_and_billing_emails.sql',
+        '020_platform_neutral_provenance.sql',
       ];
       const baseConstraints = [
         { source_schema: 'tenant_prod', source_table: 'stores', target_schema: '', target_table: '', constraint_name: 'uq_stores_ws_id', constraint_type: 'u', source_columns: 'workspace_id,id', target_columns: '', is_partial_index: false },

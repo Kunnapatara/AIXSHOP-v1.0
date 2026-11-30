@@ -1,5 +1,6 @@
 import { Product } from '../../types';
 import { isValidGtin } from '../validation/gtin';
+import { normalizeDescriptionText } from '../validation/description';
 
 /**
  * Calculates a deterministic catalog completeness score (0-100) based on actual product fields.
@@ -18,7 +19,7 @@ export function calculateProductCompleteness(product: Product): number {
   if (product.title && product.title.trim().length >= 3 && product.title.trim() !== 'Untitled Product') score += 10;
   if (product.brand && product.brand.trim().length > 0 && product.brand.trim() !== 'Unknown Brand' && product.brand.trim() !== 'Unspecified') score += 8;
   if (product.category && product.category.trim().length > 0 && product.category.trim() !== 'General Merchandise' && product.category.trim() !== 'Unspecified') score += 8;
-  if (product.description && product.description.trim().length >= 10) score += 8;
+  if (normalizeDescriptionText(product.description).length >= 10) score += 8;
   if (product.image && product.image.trim().length > 0) score += 6;
 
   // 2. Structured attributes (up to 30 pts)

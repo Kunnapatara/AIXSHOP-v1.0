@@ -62,6 +62,10 @@ export const HomePage: React.FC = () => {
                 const cls = storeProfile.sourceClassification;
                 const badgeConfig = isShopifyOAuth
                   ? { label: 'Full Shopify Sync (OAuth)', clsName: 'text-emerald-800 bg-emerald-50 border-emerald-200' }
+                  : cls === 'woocommerce_api'
+                  ? { label: 'WooCommerce REST API', clsName: 'text-purple-800 bg-purple-50 border-purple-200' }
+                  : cls === 'csv_import'
+                  ? { label: 'CSV / Excel Import', clsName: 'text-indigo-800 bg-indigo-50 border-indigo-200' }
                   : cls === 'public_feed'
                   ? { label: 'Public Store Discovery (Limited Sample ≤25)', clsName: 'text-blue-800 bg-blue-50 border-blue-200' }
                   : cls === 'manual_import'

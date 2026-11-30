@@ -50,8 +50,10 @@ import {
   EvidenceReviewAuditEntry,
   ExternalVerificationStatus,
   ReviewerPrincipalType,
+  ProductProvenanceRecord,
   ShopifyProductProvenanceRecord
 } from '../../types';
+import { shopifyProvenanceToPlatformProvenance } from '../shopify/shopifyAdapter';
 import { ReviewerServicePrincipalRecord } from '../security/reviewerAuth';
 import { ExternalRegistryVerificationEvaluation } from '../services/externalRegistryService';
 import {
@@ -272,6 +274,7 @@ export class PostgresRepository implements DatabaseRepository {
       'workspace_operation_leases',
       'evidence_review_audit_log',
       'shopify_product_provenance',
+      'product_provenance',
       'reviewer_service_principals',
       'guest_transfer_authorizations',
       'guest_transfer_audit_log',
@@ -519,6 +522,7 @@ export class PostgresRepository implements DatabaseRepository {
           '017_reviewer_identity_and_registry_trust.sql',
           '018_guest_transfer_authorizations.sql',
           '019_writeback_and_billing_emails.sql',
+          '020_platform_neutral_provenance.sql',
         ];
         const pendingMigrations = requiredMigrations.filter(m => !appliedMigrations.includes(m));
 
@@ -1520,13 +1524,18 @@ export class PostgresRepository implements DatabaseRepository {
     const nextVersion = Number(storeUpsertRes.rows[0]?.catalog_version ?? 1);
     payload.catalogVersion = nextVersion;
 
-    // Prune Shopify provenance rows only for products explicitly removed from the catalog
+    // Prune Shopify and platform-neutral provenance rows only for products explicitly removed from the catalog
     const activeProductIds = (payload.products || []).map(p => p.id);
     if (activeProductIds.length === 0) {
       await client.query('DELETE FROM shopify_product_provenance WHERE workspace_id = $1', [workspaceId]);
+      await client.query('DELETE FROM product_provenance WHERE workspace_id = $1', [workspaceId]);
     } else {
       await client.query(
         'DELETE FROM shopify_product_provenance WHERE workspace_id = $1 AND NOT (product_id = ANY($2::text[]))',
+        [workspaceId, activeProductIds]
+      );
+      await client.query(
+        'DELETE FROM product_provenance WHERE workspace_id = $1 AND NOT (product_id = ANY($2::text[]))',
         [workspaceId, activeProductIds]
       );
     }
@@ -3227,15 +3236,17 @@ export class PostgresRepository implements DatabaseRepository {
       const catalog = await this.loadCatalogRows(client, workspaceId, authoritativeStore);
 
       // Load server-owned Shopify connection & product provenance inside transaction
-      const [shopifyConnection, shopifyProvenance] = await Promise.all([
+      const [shopifyConnection, shopifyProvenance, neutralProvenance] = await Promise.all([
         this.getShopifyConnectionWithClient(client, workspaceId),
         this.getShopifyProductProvenanceWithClient(client, workspaceId),
+        this.getProductProvenanceWithClient(client, workspaceId),
       ]);
       const trustedGtinContext = buildTrustedGtinVerificationContext(
         workspaceId,
         catalog.products,
         shopifyConnection,
-        shopifyProvenance
+        shopifyProvenance,
+        neutralProvenance
       );
 
       // Execute domain rules on real catalog data with TrustedGtinVerificationContext
@@ -5064,6 +5075,102 @@ export class PostgresRepository implements DatabaseRepository {
     }));
   }
 
+  private async getProductProvenanceWithClient(
+    queryable: { query: (text: string, params?: any[]) => Promise<any> },
+    workspaceId: string
+  ): Promise<ProductProvenanceRecord[]> {
+    const res = await queryable.query(
+      `SELECT
+        workspace_id AS "workspaceId",
+        product_id AS "productId",
+        platform,
+        source_classification AS "sourceClassification",
+        external_product_id AS "externalProductId",
+        external_updated_at AS "externalUpdatedAt",
+        is_gift_card AS "isGiftCard",
+        is_virtual AS "isVirtual",
+        is_downloadable AS "isDownloadable",
+        gtin_exempt AS "gtinExempt",
+        gtin_exempt_reason AS "gtinExemptReason",
+        metadata_json AS "metadata",
+        verified_at AS "verifiedAt",
+        created_at AS "createdAt",
+        updated_at AS "updatedAt"
+       FROM product_provenance
+       WHERE workspace_id = $1`,
+      [workspaceId]
+    );
+    return res.rows.map((r: any) => ({
+      workspaceId: r.workspaceId,
+      productId: r.productId,
+      platform: r.platform,
+      sourceClassification: r.sourceClassification,
+      externalProductId: r.externalProductId ?? null,
+      externalUpdatedAt: r.externalUpdatedAt ?? null,
+      isGiftCard: Boolean(r.isGiftCard),
+      isVirtual: Boolean(r.isVirtual),
+      isDownloadable: Boolean(r.isDownloadable),
+      gtinExempt: Boolean(r.gtinExempt),
+      gtinExemptReason: r.gtinExemptReason ?? null,
+      metadata: typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata || {},
+      verifiedAt: r.verifiedAt ? new Date(r.verifiedAt).toISOString() : new Date().toISOString(),
+      createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : undefined,
+      updatedAt: r.updatedAt ? new Date(r.updatedAt).toISOString() : undefined,
+    }));
+  }
+
+  private async upsertProductProvenanceWithClient(
+    queryable: { query: (text: string, params?: any[]) => Promise<any> },
+    record: ProductProvenanceRecord
+  ): Promise<void> {
+    await queryable.query(
+      `INSERT INTO product_provenance (
+         workspace_id, product_id, platform, source_classification, external_product_id,
+         external_updated_at, is_gift_card, is_virtual, is_downloadable, gtin_exempt,
+         gtin_exempt_reason, metadata_json, verified_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, COALESCE($13::timestamptz, NOW()), NOW(), NOW())
+       ON CONFLICT (workspace_id, product_id) DO UPDATE SET
+         platform = EXCLUDED.platform,
+         source_classification = EXCLUDED.source_classification,
+         external_product_id = EXCLUDED.external_product_id,
+         external_updated_at = EXCLUDED.external_updated_at,
+         is_gift_card = EXCLUDED.is_gift_card,
+         is_virtual = EXCLUDED.is_virtual,
+         is_downloadable = EXCLUDED.is_downloadable,
+         gtin_exempt = EXCLUDED.gtin_exempt,
+         gtin_exempt_reason = EXCLUDED.gtin_exempt_reason,
+         metadata_json = EXCLUDED.metadata_json,
+         verified_at = EXCLUDED.verified_at,
+         updated_at = NOW()`,
+      [
+        record.workspaceId,
+        record.productId,
+        record.platform,
+        record.sourceClassification,
+        record.externalProductId ?? null,
+        record.externalUpdatedAt ?? null,
+        Boolean(record.isGiftCard),
+        Boolean(record.isVirtual),
+        Boolean(record.isDownloadable),
+        Boolean(record.gtinExempt),
+        record.gtinExemptReason ?? null,
+        JSON.stringify(record.metadata || {}),
+        record.verifiedAt || null,
+      ]
+    );
+  }
+
+  private async deleteProductProvenanceWithClient(
+    queryable: { query: (text: string, params?: any[]) => Promise<any> },
+    workspaceId: string,
+    productId: string
+  ): Promise<void> {
+    await queryable.query(
+      `DELETE FROM product_provenance WHERE workspace_id = $1 AND product_id = $2`,
+      [workspaceId, productId]
+    );
+  }
+
   async submitEvidenceDocument(params: {
     workspaceId: string;
     productId: string;
@@ -5979,6 +6086,10 @@ export class PostgresRepository implements DatabaseRepository {
         record.verifiedAt || null,
       ]
     );
+    await this.upsertProductProvenanceWithClient(
+      queryable,
+      shopifyProvenanceToPlatformProvenance(record)
+    );
   }
 
   async upsertShopifyProductProvenance(record: ShopifyProductProvenanceRecord): Promise<void> {
@@ -6004,10 +6115,36 @@ export class PostgresRepository implements DatabaseRepository {
       `DELETE FROM shopify_product_provenance WHERE workspace_id = $1 AND product_id = $2`,
       [workspaceId, productId]
     );
+    await queryable.query(
+      `DELETE FROM product_provenance WHERE workspace_id = $1 AND product_id = $2 AND platform = 'shopify'`,
+      [workspaceId, productId]
+    );
   }
 
   async deleteShopifyProductProvenance(workspaceId: string, productId: string): Promise<void> {
     await this.deleteShopifyProductProvenanceWithClient(
+      { query: (text: string, params?: any[]) => this.query(text, params) },
+      workspaceId,
+      productId
+    );
+  }
+
+  async upsertProductProvenance(record: ProductProvenanceRecord): Promise<void> {
+    await this.upsertProductProvenanceWithClient(
+      { query: (text: string, params?: any[]) => this.query(text, params) },
+      record
+    );
+  }
+
+  async getProductProvenance(workspaceId: string): Promise<ProductProvenanceRecord[]> {
+    return this.getProductProvenanceWithClient(
+      { query: (text: string, params?: any[]) => this.query(text, params) },
+      workspaceId
+    );
+  }
+
+  async deleteProductProvenance(workspaceId: string, productId: string): Promise<void> {
+    await this.deleteProductProvenanceWithClient(
       { query: (text: string, params?: any[]) => this.query(text, params) },
       workspaceId,
       productId

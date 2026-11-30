@@ -127,8 +127,39 @@ export interface ShopifyProductProvenanceRecord {
   updatedAt?: string;
 }
 
+export type CatalogProvenancePlatform =
+  | 'shopify'
+  | 'woocommerce'
+  | 'csv_excel'
+  | 'public_feed'
+  | 'manual_import'
+  | 'demo'
+  | 'wix'
+  | 'magento'
+  | 'custom';
+
+export interface ProductProvenanceRecord {
+  workspaceId: string;
+  productId: string;
+  platform: CatalogProvenancePlatform;
+  sourceClassification: ProductSourceClassification;
+  externalProductId?: string | null;
+  externalUpdatedAt?: string | null;
+  isGiftCard: boolean;
+  isVirtual: boolean;
+  isDownloadable: boolean;
+  gtinExempt: boolean;
+  gtinExemptReason?: string | null;
+  metadata?: Record<string, any>;
+  verifiedAt: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export type StoreSourceClassification =
   | 'shopify_oauth'
+  | 'woocommerce_api'
+  | 'csv_import'
   | 'public_feed'
   | 'manual_import'
   | 'demo'
@@ -136,6 +167,8 @@ export type StoreSourceClassification =
 
 export type ProductSourceClassification =
   | 'shopify_oauth'
+  | 'woocommerce_api'
+  | 'csv_import'
   | 'public_feed'
   | 'manual_import'
   | 'demo';
@@ -143,6 +176,10 @@ export type ProductSourceClassification =
 export type CatalogAcquisitionMethod =
   | 'shopify_admin_graphql'
   | 'shopify_webhook'
+  | 'woocommerce_rest_api'
+  | 'woocommerce_webhook'
+  | 'csv_upload'
+  | 'xlsx_upload'
   | 'public_products_json_sample'
   | 'manual_import'
   | 'demo_fixture';
@@ -240,7 +277,7 @@ export interface ActionItem {
 export interface StoreConnector {
   id: string;
   name: string;
-  type: 'shopify' | 'google_merchant' | 'meta_catalog' | 'custom_erp';
+  type: 'shopify' | 'woocommerce' | 'google_merchant' | 'meta_catalog' | 'custom_erp';
   status: 'connected' | 'disconnected' | 'read_only' | 'error' | 'not_configured';
   lastSync: string;
   productCountSynced: number;

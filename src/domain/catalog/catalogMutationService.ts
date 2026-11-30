@@ -18,6 +18,7 @@ export const ALLOWED_FIELD_PREFIXES = [
 ] as const;
 
 export const SUPPORTED_ATTRIBUTES_ALLOWLIST = new Set([
+  // Core & Solstice preserved attributes (13)
   'microwaveSafe',
   'dishwasherSafe',
   'oekoTexCertified',
@@ -31,6 +32,73 @@ export const SUPPORTED_ATTRIBUTES_ALLOWLIST = new Set([
   'allergens',
   'capacity',
   'weight',
+  // Electronics
+  'modelNumber',
+  'voltage',
+  'wattage',
+  'powerSource',
+  'connectivity',
+  'batteryIncluded',
+  'warrantyPeriod',
+  'safetyCertifications',
+  'compatibility',
+  // Cosmetics and Beauty
+  'ingredients',
+  'skinType',
+  'volume',
+  'spf',
+  'shelfLifeMonths',
+  'expiryDate',
+  'crueltyFree',
+  'dermatologistTested',
+  'scent',
+  // Food and Beverage
+  'nutritionFacts',
+  'servingSize',
+  'netWeight',
+  'organicCertified',
+  'fairTradeCertified',
+  'dietaryTags',
+  'storageInstructions',
+  'countryOfOrigin',
+  // Furniture and Home
+  'assemblyRequired',
+  'finish',
+  'color',
+  'weightCapacity',
+  'roomType',
+  'indoorOutdoor',
+  // Sports and Outdoor Equipment
+  'size',
+  'sportType',
+  'skillLevel',
+  'weatherResistance',
+  'waterproofRating',
+  'ageGroup',
+  'gender',
+  // Apparel and Fashion
+  'fabricComposition',
+  'fit',
+  'pattern',
+  'season',
+  'sustainableCertification',
+  // Home Fragrance & Coffee/Tea specializations
+  'burnTime',
+  'waxType',
+  'fragranceNotes',
+  'wickType',
+  'roastLevel',
+  'caffeineContent',
+  'flavorNotes',
+  'processMethod',
+  'grindType',
+  // Digital Goods
+  'fileFormat',
+  'fileSize',
+  'deliveryMethod',
+  'licenseType',
+  'systemRequirements',
+  'downloadUrl',
 ]);
 
 export interface MutationContext {
@@ -807,12 +875,16 @@ export function executeCatalogImport(
   const addedVariantCount = newProductsWithScores.reduce((sum, p) => sum + (p.variants?.length || 0), 0);
   const firstImported = newProductsWithScores[0];
   const inferredClass =
-    firstImported?.sourceClassification === 'public_feed' || firstImported?.sourceClassification === 'demo'
+    firstImported?.sourceClassification === 'public_feed' ||
+    firstImported?.sourceClassification === 'demo' ||
+    firstImported?.sourceClassification === 'csv_import'
       ? firstImported.sourceClassification
       : 'manual_import';
   const inferredPlatform =
     inferredClass === 'public_feed'
       ? 'Public Product Feed (/products.json Sample)'
+      : inferredClass === 'csv_import'
+      ? 'CSV / Excel Import'
       : inferredClass === 'demo'
       ? 'Solstice Demo Catalog Fixture'
       : 'Manual Catalog Import';

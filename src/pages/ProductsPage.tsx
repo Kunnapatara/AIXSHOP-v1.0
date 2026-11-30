@@ -296,6 +296,10 @@ export const ProductsPage: React.FC = () => {
                                   <span className="text-stone-600">
                                     {product.sourceClassification === 'shopify_oauth'
                                       ? 'Full Shopify Sync (OAuth)'
+                                      : product.sourceClassification === 'woocommerce_api'
+                                      ? 'WooCommerce REST API'
+                                      : product.sourceClassification === 'csv_import'
+                                      ? 'CSV / Excel Import'
                                       : product.sourceClassification === 'public_feed'
                                       ? 'Public Store Discovery (Sample ≤25)'
                                       : product.sourceClassification === 'demo'
@@ -381,6 +385,10 @@ export const ProductsPage: React.FC = () => {
                     <p className="text-[11px] font-mono text-stone-500 truncate">
                       {product.sourceClassification === 'shopify_oauth'
                         ? 'Full Shopify Sync (OAuth)'
+                        : product.sourceClassification === 'woocommerce_api'
+                        ? 'WooCommerce REST API'
+                        : product.sourceClassification === 'csv_import'
+                        ? 'CSV / Excel Import'
                         : product.sourceClassification === 'public_feed'
                         ? 'Public Store Discovery (Sample ≤25)'
                         : product.sourceClassification === 'demo'

@@ -143,11 +143,15 @@ export interface GuestTransferAuditRecord {
   createdAt: string;
 }
 
-export type GuestSourceClassification = Exclude<ProductSourceClassification, 'shopify_oauth'>;
+export type GuestSourceClassification = Exclude<
+  ProductSourceClassification,
+  'shopify_oauth' | 'woocommerce_api'
+>;
 
 const ALLOWED_GUEST_SOURCE_CLASSIFICATIONS: ReadonlySet<GuestSourceClassification> = new Set([
   'demo',
   'public_feed',
+  'csv_import',
   'manual_import',
 ]);
 

@@ -4,12 +4,14 @@ import {
   EvidencePurpose,
   Product,
   ProductCandidate,
+  ProductProvenanceRecord,
   ShopifyProductProvenanceRecord,
 } from '../../types';
 import { StoragePayloadV1 } from '../../domain/storage/storageTypes';
 import {
   TrustedGtinExemptionProof,
   TrustedGtinVerificationContext,
+  TrustedPlatformProvenanceProof,
   TrustedShopifyGiftCardProof,
 } from '../../domain/audit/categoryApplicability';
 import { ShopifyConnectionRecord } from '../shopify/types';
@@ -172,13 +174,17 @@ export function inspectAndSanitizeClientCatalogPut(
       }
     }
 
-    // 2b. Prevent spoofing server-controlled Shopify OAuth product sourceClassification / acquisitionMethod
+    // 2b. Prevent spoofing server-controlled Shopify OAuth or WooCommerce API sourceClassification / acquisitionMethod
     const rawSourceClass = (p as any).sourceClassification;
     const rawAcquisition = (p as any).acquisitionMethod;
     const isClaimingShopifyOAuth =
       rawSourceClass === 'shopify_oauth' ||
       rawAcquisition === 'shopify_admin_graphql' ||
       rawAcquisition === 'shopify_webhook';
+    const isClaimingWooCommerceApi =
+      rawSourceClass === 'woocommerce_api' ||
+      rawAcquisition === 'woocommerce_rest_api' ||
+      rawAcquisition === 'woocommerce_webhook';
 
     if (isClaimingShopifyOAuth) {
       const backedByServerProvenance = Boolean(serverProvenance);
@@ -190,6 +196,20 @@ export function inspectAndSanitizeClientCatalogPut(
         if (reject) {
           throw new ProtectedVerificationFieldError(
             'Forbidden: "shopify_oauth" source classification and Shopify Admin acquisition methods cannot be forged by clients.'
+          );
+        }
+        (p as any).sourceClassification = 'manual_import';
+        delete (p as any).acquisitionMethod;
+      }
+    }
+
+    if (isClaimingWooCommerceApi) {
+      const backedByExistingWoo =
+        Boolean(existingProduct) && existingProduct!.sourceClassification === 'woocommerce_api';
+      if (!backedByExistingWoo) {
+        if (reject) {
+          throw new ProtectedVerificationFieldError(
+            'Forbidden: "woocommerce_api" source classification and WooCommerce API acquisition methods cannot be forged by clients.'
           );
         }
         (p as any).sourceClassification = 'manual_import';
@@ -387,11 +407,14 @@ export function sanitizeAndValidateImportCandidates(
     if (
       candSourceClass === 'shopify_oauth' ||
       candAcq === 'shopify_admin_graphql' ||
-      candAcq === 'shopify_webhook'
+      candAcq === 'shopify_webhook' ||
+      candSourceClass === 'woocommerce_api' ||
+      candAcq === 'woocommerce_rest_api' ||
+      candAcq === 'woocommerce_webhook'
     ) {
       if (reject) {
         throw new ProtectedVerificationFieldError(
-          'Forbidden: candidate import cannot forge "shopify_oauth" source classification or Shopify Admin acquisition methods.'
+          'Forbidden: candidate import cannot forge server-managed store API source classifications or acquisition methods.'
         );
       }
     }
@@ -443,7 +466,9 @@ export function sanitizeAndValidateImportCandidates(
     sanitized.push({
       ...candidate,
       sourceClassification:
-        candidate.sourceClassification === 'public_feed' || candidate.sourceClassification === 'demo'
+        candidate.sourceClassification === 'public_feed' ||
+        candidate.sourceClassification === 'demo' ||
+        candidate.sourceClassification === 'csv_import'
           ? candidate.sourceClassification
           : 'manual_import',
       attributes: rawAttrs,
@@ -460,15 +485,19 @@ export function sanitizeAndValidateImportCandidates(
  *    reviewer provenance, approval decision, and SHA-256 integrityHash all validate cleanly.
  * 2. Server-owned Shopify Gift Card provenance bound to an active Shopify connection matching
  *    workspaceId, shopDomain, and immutable Shopify product IDs.
+ * 3. Platform-neutral server-owned provenance records (`product_provenance`) establishing
+ *    authoritative digital/virtual/downloadable or gift-card GTIN exemption.
  */
 export function buildTrustedGtinVerificationContext(
   workspaceId: string,
   products: Product[],
   shopifyConnection: ShopifyConnectionRecord | null,
-  shopifyProvenanceList: ShopifyProductProvenanceRecord[]
+  shopifyProvenanceList: ShopifyProductProvenanceRecord[],
+  productProvenanceList: ProductProvenanceRecord[] = []
 ): TrustedGtinVerificationContext {
   const verifiedExemptionByProductId = new Map<string, TrustedGtinExemptionProof>();
   const verifiedGiftCardByProductId = new Map<string, TrustedShopifyGiftCardProof>();
+  const verifiedProvenanceByProductId = new Map<string, TrustedPlatformProvenanceProof>();
 
   const productById = new Map<string, Product>();
   for (const p of products || []) {
@@ -555,9 +584,48 @@ export function buildTrustedGtinVerificationContext(
     }
   }
 
+  for (const prov of productProvenanceList || []) {
+    if (
+      prov.workspaceId !== workspaceId ||
+      prov.gtinExempt !== true ||
+      !prov.verifiedAt?.trim()
+    ) {
+      continue;
+    }
+
+    // For Shopify rows mirrored into product_provenance, still require an active matching Shopify connection
+    if (prov.platform === 'shopify') {
+      const metaShop = normalizeShopDomain(String(prov.metadata?.shopDomain || ''));
+      if (!connectedShopDomain || !metaShop || metaShop !== connectedShopDomain) {
+        continue;
+      }
+    }
+
+    const prod = productById.get(prov.productId);
+    if (!prod) continue;
+
+    const prodSourceId = String(prod.attributes?.sourceProductId || '').trim();
+    if (prov.externalProductId && prodSourceId && prodSourceId !== prov.externalProductId) {
+      continue;
+    }
+
+    verifiedProvenanceByProductId.set(prov.productId, {
+      platform: prov.platform,
+      sourceClassification: prov.sourceClassification,
+      externalProductId: prov.externalProductId ?? null,
+      isGiftCard: Boolean(prov.isGiftCard),
+      isVirtual: Boolean(prov.isVirtual),
+      isDownloadable: Boolean(prov.isDownloadable),
+      gtinExempt: Boolean(prov.gtinExempt),
+      gtinExemptReason: prov.gtinExemptReason ?? null,
+      verifiedAt: prov.verifiedAt,
+    });
+  }
+
   return {
     workspaceId,
     verifiedExemptionByProductId,
     verifiedGiftCardByProductId,
+    verifiedProvenanceByProductId,
   };
 }
