@@ -4,12 +4,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Pool } from 'pg';
+import { Pool, PoolConfig } from 'pg';
 import {
   runMigrations,
   checkMigrationStatus,
   computeMigrationChecksum,
   getDefaultMigrationsDir,
+  sanitizeDiagnosticMessage,
 } from './migrate';
 import { getPostgresPoolConfig } from './index';
 
@@ -725,38 +726,133 @@ describe('Migration 020 Populated Shopify Provenance Backfill (Live PostgreSQL)'
     return files;
   }
 
-  async function createIsolatedSchemaPool(schemaName: string): Promise<{
-    adminPool: Pool;
-    isolatedPool: Pool;
-  }> {
+  const MIG020_DB_PREFIX = 'aixshop_mig020_test_';
+
+  function buildTempDbName(tag: string): string {
+    const safeTag = tag.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const candidate = `${MIG020_DB_PREFIX}${safeTag}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    if (!/^aixshop_mig020_test_[a-z0-9_]+$/.test(candidate) || candidate.length > 63) {
+      throw new Error(`Invalid temporary PostgreSQL database identifier: ${candidate}`);
+    }
+    return candidate;
+  }
+
+  function buildDatabasePoolConfig(baseConfig: PoolConfig, targetDbName: string): PoolConfig {
+    if (baseConfig.connectionString) {
+      const parsed = new URL(baseConfig.connectionString);
+      parsed.pathname = `/${targetDbName}`;
+      return {
+        ...baseConfig,
+        connectionString: parsed.toString(),
+      };
+    }
+    return {
+      ...baseConfig,
+      database: targetDbName,
+    };
+  }
+
+  async function withIsolatedTempDatabase(
+    tag: string,
+    fn: (ctx: { dbName: string; originalDbName: string; isolatedPool: Pool }) => Promise<void>
+  ): Promise<void> {
     const pgConfig = getPostgresPoolConfig();
     assert.ok(pgConfig, 'Live PostgreSQL pool configuration must be available');
-    const adminPool = new Pool(pgConfig);
-    await adminPool.query(`CREATE SCHEMA "${schemaName}"`);
 
-    const isolatedPool = new Pool({
-      ...pgConfig,
-      options: `-c search_path=${schemaName}`,
-    });
-    const schemaCheck = await isolatedPool.query<{ schema: string }>('SELECT current_schema() AS schema');
-    assert.equal(
-      schemaCheck.rows[0]?.schema,
-      schemaName,
-      'Isolated test pool must execute strictly inside its disposable schema'
-    );
-    return { adminPool, isolatedPool };
+    const dbName = buildTempDbName(tag);
+    const adminPool = new Pool(pgConfig);
+    let isolatedPool: Pool | null = null;
+    let dbCreated = false;
+    let originalDbName = '';
+    let testFailed = false;
+
+    try {
+      const origRes = await adminPool.query<{ db: string }>('SELECT current_database() AS db');
+      originalDbName = origRes.rows[0]?.db || '';
+      assert.ok(originalDbName, 'Administrative connection must resolve current_database()');
+      assert.notEqual(dbName, originalDbName, 'Temporary database name must differ from original database');
+
+      await adminPool.query(`CREATE DATABASE "${dbName}"`);
+      dbCreated = true;
+
+      isolatedPool = new Pool(buildDatabasePoolConfig(pgConfig, dbName));
+      const dbCheck = await isolatedPool.query<{ db: string }>('SELECT current_database() AS db');
+      assert.equal(
+        dbCheck.rows[0]?.db,
+        dbName,
+        'Isolated test pool must execute strictly inside its disposable temporary database'
+      );
+      console.log(`[Migration 020 Live PG] Using isolated database="${dbName}" (preserved="${originalDbName}")`);
+
+      await fn({ dbName, originalDbName, isolatedPool });
+    } catch (err) {
+      testFailed = true;
+      throw err;
+    } finally {
+      const cleanupErrors: string[] = [];
+
+      if (isolatedPool) {
+        try {
+          await isolatedPool.end();
+        } catch (endErr) {
+          cleanupErrors.push(`isolatedPool.end: ${sanitizeDiagnosticMessage(endErr)}`);
+        }
+      }
+
+      if (dbCreated) {
+        assert.ok(
+          dbName.startsWith(MIG020_DB_PREFIX) && dbName !== originalDbName,
+          'Refusing to drop non-temporary database'
+        );
+        try {
+          const verRes = await adminPool.query<{ ver: string }>('SHOW server_version_num');
+          const serverVersionNum = parseInt(verRes.rows[0]?.ver || '0', 10);
+          if (serverVersionNum >= 130000) {
+            await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+          } else {
+            await adminPool.query(
+              `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
+              [dbName]
+            );
+            await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+          }
+          const postCheck = await adminPool.query<{ db: string }>('SELECT current_database() AS db');
+          assert.equal(
+            postCheck.rows[0]?.db,
+            originalDbName,
+            `Original database "${originalDbName}" must remain intact after cleanup`
+          );
+          console.log(`[Migration 020 Live PG] Cleaned up "${dbName}"; "${originalDbName}" verified intact`);
+        } catch (dropErr) {
+          cleanupErrors.push(`dropDatabase(${dbName}): ${sanitizeDiagnosticMessage(dropErr)}`);
+        }
+      }
+
+      try {
+        await adminPool.end();
+      } catch (adminEndErr) {
+        cleanupErrors.push(`adminPool.end: ${sanitizeDiagnosticMessage(adminEndErr)}`);
+      }
+
+      if (cleanupErrors.length > 0) {
+        const msg = `[Migration 020 Live Test Cleanup Failure] ${cleanupErrors.join('; ')}`;
+        console.error(msg);
+        if (!testFailed) {
+          throw new Error(msg);
+        }
+      }
+    }
   }
 
   test(
     '16. Populated Shopify provenance backfill via Migration 020 preserves all records, exemptions, metadata, conflict rows, checksums, and idempotency',
     { skip: skipReason },
     async () => {
-      const schemaName = `aixshop_mig020_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
       const tempMigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aixshop-mig020-live-'));
-      const { adminPool, isolatedPool } = await createIsolatedSchemaPool(schemaName);
 
       try {
-        // 1. Apply Migrations 001–019 in isolated schema (before 020 exists)
+        await withIsolatedTempDatabase('backfill', async ({ isolatedPool }) => {
+        // 1. Apply Migrations 001–019 in isolated temporary database (before 020 exists)
         const files019 = copyMigrationSubset(tempMigDir, 19);
         assert.equal(files019.length, 19, 'Expected exactly 19 pre-020 migration files');
         const preRun = await runMigrations(isolatedPool, { migrationsDir: tempMigDir });
@@ -953,11 +1049,9 @@ describe('Migration 020 Populated Shopify Provenance Backfill (Live PostgreSQL)'
         assert.deepEqual(status.pendingMigrations, []);
         assert.deepEqual(status.checksumMismatches, []);
         assert.equal(status.appliedCount, 20);
+        });
       } finally {
         fs.rmSync(tempMigDir, { recursive: true, force: true });
-        await isolatedPool.end().catch(() => {});
-        await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`).catch(() => {});
-        await adminPool.end().catch(() => {});
       }
     }
   );
@@ -966,11 +1060,10 @@ describe('Migration 020 Populated Shopify Provenance Backfill (Live PostgreSQL)'
     '17. Migration 020 failure rollback in isolated PostgreSQL schema leaves no partial DDL or schema_migrations entry',
     { skip: skipReason },
     async () => {
-      const schemaName = `aixshop_mig020_rb_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
       const tempMigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aixshop-mig020-rb-'));
-      const { adminPool, isolatedPool } = await createIsolatedSchemaPool(schemaName);
 
       try {
+        await withIsolatedTempDatabase('rollback', async ({ isolatedPool }) => {
         copyMigrationSubset(tempMigDir, 19);
         await runMigrations(isolatedPool, { migrationsDir: tempMigDir });
 
@@ -1014,11 +1107,9 @@ describe('Migration 020 Populated Shopify Provenance Backfill (Live PostgreSQL)'
           `SELECT id FROM schema_migrations WHERE id = '020_platform_neutral_provenance.sql'`
         );
         assert.equal(migRecordRes.rows.length, 0, 'Failed migration 020 must not be recorded in schema_migrations');
+        });
       } finally {
         fs.rmSync(tempMigDir, { recursive: true, force: true });
-        await isolatedPool.end().catch(() => {});
-        await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`).catch(() => {});
-        await adminPool.end().catch(() => {});
       }
     }
   );
