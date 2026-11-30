@@ -2,13 +2,16 @@ import { DatabaseRepository } from '../db/repository';
 import { verifyShopifyWebhookHmac } from '../security/encryption';
 import { getShopifyOAuthEnv, getValidShopifyAccessToken } from './oauthService';
 import { normalizeShopDomain, executeShopifyGraphQL } from './client';
-import { Product, ShopifyProductProvenanceRecord, StoreProfile, Variant } from '../../types';
+import { Product, ShopifyProductProvenanceRecord, StoreProfile } from '../../types';
 import { StoragePayloadV1 } from '../../domain/storage/storageTypes';
-import { parseSourcePrice } from '../../domain/validation/price';
 import { calculateProductCompleteness } from '../../domain/catalog/completeness';
 import { resolveWorkspacePlanEntitlement, countCatalogSkus } from '../services/entitlementService';
 import { detectProductConflict } from '../../domain/ingestion/storeIngestion';
 import { PaginationCompletenessStatus, WebhookClaimOutcome, WebhookStatusCategory } from './types';
+import { mapWebhookPayloadToDomainProduct } from './shopifyNormalizer';
+import { shopifySourceAdapter } from './shopifyAdapter';
+
+export { mapWebhookPayloadToDomainProduct };
 
 export const DEFAULT_SHOPIFY_WEBHOOK_TOPICS = [
   'PRODUCTS_CREATE',
@@ -556,98 +559,7 @@ export interface WebhookProcessResult {
   message?: string;
 }
 
-/**
- * Maps a Shopify REST-format webhook payload (which Shopify sends in webhooks)
- * into the AIXSHOP domain Product model.
- */
-export function mapWebhookPayloadToDomainProduct(
-  payload: any,
-  currency = 'USD',
-  storeDomain?: string
-): Product {
-  const numericId = String(payload.id || '');
-  const prodId = `p_shopify_${numericId}`;
 
-  const variants: Variant[] = (payload.variants || []).map((v: any, idx: number) => {
-    const vNumId = String(v.id || `${numericId}_${idx}`);
-    const parsedPrice = parseSourcePrice(v.price);
-
-    return {
-      id: `v_shopify_${vNumId}`,
-      sku: (v.sku || '').trim(),
-      title: (v.title || '').trim(),
-      barcode: (v.barcode || '').trim(),
-      price: parsedPrice.price,
-      inventoryCount: typeof v.inventory_quantity === 'number' ? v.inventory_quantity : null,
-      attributes: {
-        sourceVariantId: vNumId,
-        shopifyVariantGid: `gid://shopify/ProductVariant/${vNumId}`,
-      },
-    };
-  });
-
-  const images = payload.images || [];
-  const primaryImageUrl = images[0]?.src || payload.image?.src || '';
-
-  const cleanDesc = (payload.body_html || '')
-    .replace(/<[^>]*>?/gm, '')
-    .trim();
-
-  const canonicalDomain = storeDomain
-    ? normalizeShopDomain(storeDomain)
-    : '';
-  const productUrl = canonicalDomain && payload.handle
-    ? `https://${canonicalDomain}/products/${payload.handle}`
-    : canonicalDomain && numericId
-    ? `https://${canonicalDomain}/products/${numericId}`
-    : '';
-
-  const prod: Product = {
-    id: prodId,
-    title: (payload.title || '').trim() || 'Untitled Product',
-    brand: (payload.vendor || '').trim(),
-    category: (payload.product_type || '').trim(),
-    description: cleanDesc,
-    image: primaryImageUrl,
-    status: payload.status === 'archived' ? 'archived' : payload.status === 'draft' ? 'draft' : 'active',
-    completenessScore: 0,
-    evidenceCoverageScore: 0,
-    externalDiscoveryStatus: 'observed_in_sample',
-    sourceClassification: 'shopify_oauth',
-    sourceOrigin: canonicalDomain || undefined,
-    acquisitionMethod: 'shopify_webhook',
-    attributes: {
-      sourcePlatform: 'shopify',
-      sourceProductId: numericId,
-      shopifyGid: `gid://shopify/Product/${numericId}`,
-      shopifyHandle: payload.handle || '',
-      shopifyStatus: payload.status || 'active',
-      shopifyUpdatedAt: payload.updated_at || new Date().toISOString(),
-      ...(payload.gift_card === true ? { shopifyIsGiftCard: 'true' } : {}),
-      provenance: 'shopify_webhook',
-      canonicalProductUrl: productUrl,
-      urlProvenance: canonicalDomain ? 'verified_shopify_store_domain' : 'unavailable_store_domain',
-    },
-    variants,
-    offers: variants.length > 0 && variants[0].price !== null ? [{
-      id: `off_${prodId}_storefront`,
-      channel: 'Direct Storefront',
-      price: variants[0].price,
-      currency,
-      availability: variants.some(v => (v.inventoryCount ?? 1) > 0) ? 'in_stock' : 'out_of_stock',
-      condition: 'new',
-      url: productUrl,
-      merchantId: 'shopify',
-      lastSync: new Date().toISOString(),
-    }] : [],
-    evidenceDocuments: [],
-    findingsCount: 0,
-    lastAudited: new Date().toISOString(),
-  };
-
-  prod.completenessScore = calculateProductCompleteness(prod);
-  return prod;
-}
 
 /**
  * Verifies and processes incoming Shopify webhook events.
@@ -833,7 +745,12 @@ export async function processShopifyWebhook(
           if (topic === 'products/create' || topic === 'products/update') {
             const entitlement = resolveWorkspacePlanEntitlement(storeProfile, subscription);
 
-            const incomingProduct = mapWebhookPayloadToDomainProduct(payload, storeProfile?.currency || 'USD', shop);
+            const normalizedWebhook = shopifySourceAdapter.normalizeWebhookRecord(payload, {
+              currency: storeProfile?.currency || 'USD',
+              storeOrigin: shop,
+              acquisitionMethod: 'shopify_webhook',
+            });
+            const incomingProduct = normalizedWebhook.product;
             const incomingSkus = incomingProduct.variants.length || 1;
 
             const currentProducts = [...catalog.products];
@@ -902,16 +819,22 @@ export async function processShopifyWebhook(
               },
             };
 
+            const platformProvenance = shopifySourceAdapter.getProvenance(
+              normalizedWebhook,
+              workspaceId
+            );
             const provenanceRecord: ShopifyProductProvenanceRecord = {
               workspaceId,
-              productId,
-              shopDomain: shop,
-              shopifyProductId: numericId,
-              shopifyGid: `gid://shopify/Product/${numericId}`,
-              isGiftCard: payload.gift_card === true,
+              productId: incomingProduct.id,
+              shopDomain: String(platformProvenance.metadata?.shopDomain || shop),
+              shopifyProductId: platformProvenance.externalProductId || numericId,
+              shopifyGid: String(
+                platformProvenance.metadata?.shopifyGid || `gid://shopify/Product/${numericId}`
+              ),
+              isGiftCard: platformProvenance.isGiftCard,
               sourceType: 'shopify_webhook',
-              shopifyUpdatedAt: payload.updated_at || undefined,
-              verifiedAt: new Date().toISOString(),
+              shopifyUpdatedAt: platformProvenance.externalUpdatedAt || undefined,
+              verifiedAt: platformProvenance.verifiedAt,
             };
 
             return {

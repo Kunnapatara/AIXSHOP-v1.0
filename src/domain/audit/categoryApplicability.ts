@@ -1,5 +1,6 @@
 import {
   CatalogProvenancePlatform,
+  EvidenceDocument,
   GtinEligibilityStatus,
   Product,
   ProductSourceClassification,
@@ -60,6 +61,19 @@ export interface TrustedGtinExemptionProof {
   sourceType: 'server_reviewer' | 'external_registry';
 }
 
+export interface TrustedClaimEvidenceProof {
+  evidenceId: string;
+  title: string;
+  type: EvidenceDocument['type'];
+  issuer: string;
+  dateVerified: string;
+  expiresAt?: string;
+  verifiedBy: string;
+  reviewedAt: string;
+  integrityHash: string;
+  sourceType: 'server_reviewer' | 'external_registry';
+}
+
 export interface TrustedShopifyGiftCardProof {
   shopDomain: string;
   shopifyProductId: string;
@@ -85,6 +99,7 @@ export interface TrustedPlatformProvenanceProof {
 export interface TrustedGtinVerificationContext {
   workspaceId?: string;
   verifiedExemptionByProductId?: ReadonlyMap<string, TrustedGtinExemptionProof>;
+  verifiedClaimEvidenceByProductId?: ReadonlyMap<string, ReadonlyArray<TrustedClaimEvidenceProof>>;
   verifiedGiftCardByProductId?: ReadonlyMap<string, TrustedShopifyGiftCardProof>;
   verifiedProvenanceByProductId?: ReadonlyMap<string, TrustedPlatformProvenanceProof>;
 }

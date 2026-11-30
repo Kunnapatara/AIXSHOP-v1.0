@@ -22,13 +22,10 @@ import {
 import {
   extractShopifyNumericId,
   mapShopifyProductNodeToDomain,
-  ResumeSyncOptions,
-  resumeShopifySync,
-  SyncCatalogOptions,
-  syncShopifyCatalog,
-} from './syncService';
+  mapWebhookPayloadToDomainProduct,
+} from './shopifyNormalizer';
+import type { ResumeSyncOptions, SyncCatalogOptions } from './syncService';
 import { ShopifyGraphQLProductNode } from './types';
-import { mapWebhookPayloadToDomainProduct, processShopifyWebhook } from './webhookService';
 
 export interface ShopifyAdapterConfig {
   repo: DatabaseRepository;
@@ -196,6 +193,67 @@ export class ShopifySourceAdapter
     };
   }
 
+  normalizeWebhookRecord(
+    payload: any,
+    context: CatalogNormalizationContext = {}
+  ): NormalizedCatalogRecord {
+    if (!payload || typeof payload !== 'object') {
+      throw new CatalogAdapterError({
+        platform: 'shopify',
+        code: 'MALFORMED_PAYLOAD',
+        message: 'Shopify webhook payload must be a JSON object.',
+        retryable: false,
+      });
+    }
+
+    const currency = context.currency || 'USD';
+    const canonicalDomain = context.storeOrigin
+      ? normalizeShopDomain(context.storeOrigin)
+      : undefined;
+    const product = mapWebhookPayloadToDomainProduct(payload, currency, canonicalDomain);
+    if (context.acquisitionMethod) {
+      product.acquisitionMethod = context.acquisitionMethod;
+    }
+
+    const numericId = String(payload.id || '');
+    const warnings: ExtractionWarning[] = [];
+    if ((product.variants || []).some((v) => !v.sku)) {
+      warnings.push({
+        code: 'MISSING_VARIANT_SKU',
+        message: `One or more variants on "${product.title}" are missing SKU values.`,
+        severity: 'info',
+        externalProductId: numericId,
+        field: 'variants[].sku',
+      });
+    }
+
+    const isGiftCard = payload.gift_card === true;
+    const verifiedAt = new Date().toISOString();
+
+    return {
+      externalId: numericId,
+      product,
+      provenance: {
+        platform: 'shopify',
+        sourceClassification: 'shopify_oauth',
+        externalProductId: numericId,
+        externalUpdatedAt: payload.updated_at || null,
+        isGiftCard,
+        isVirtual: false,
+        isDownloadable: false,
+        gtinExempt: isGiftCard,
+        gtinExemptReason: isGiftCard ? 'Shopify Admin Gift Card' : null,
+        metadata: {
+          shopDomain: canonicalDomain || '',
+          shopifyGid: `gid://shopify/Product/${numericId}`,
+          sourceType: 'shopify_webhook',
+        },
+        verifiedAt,
+      },
+      warnings,
+    };
+  }
+
   getProvenance(
     record: NormalizedCatalogRecord,
     workspaceId: string
@@ -306,27 +364,30 @@ export class ShopifySourceAdapter
     return disconnectShopify(repo, workspaceId);
   }
 
-  syncFullCatalog(
+  async syncFullCatalog(
     repo: DatabaseRepository,
     workspaceId: string,
     options?: SyncCatalogOptions
   ) {
+    const { syncShopifyCatalog } = await import('./syncService');
     return syncShopifyCatalog(repo, workspaceId, options);
   }
 
-  resumeSync(
+  async resumeSync(
     repo: DatabaseRepository,
     workspaceId: string,
     options?: ResumeSyncOptions
   ) {
+    const { resumeShopifySync } = await import('./syncService');
     return resumeShopifySync(repo, workspaceId, options);
   }
 
-  processWebhook(
+  async processWebhook(
     repo: DatabaseRepository,
     rawBody: Buffer | string,
     headers: Record<string, string | string[] | undefined>
   ) {
+    const { processShopifyWebhook } = await import('./webhookService');
     return processShopifyWebhook(repo, rawBody, headers);
   }
 

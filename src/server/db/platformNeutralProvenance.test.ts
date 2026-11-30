@@ -374,4 +374,197 @@ describe('Phase 1 Workstream A — Platform-Neutral Provenance & Migration 020',
     );
     assert.equal(ctxDisconnected.verifiedProvenanceByProductId?.has('p_shop_mirror'), false);
   });
+
+  it('executes real migration runner for 001–020 with checksum tracking, status verification, and atomic rollback on 020 SQL error (mock PG pool)', async () => {
+    const { runMigrations, checkMigrationStatus, computeMigrationChecksum } = await import('./migrate');
+    const migrationsDir = path.resolve(process.cwd(), 'src/server/db/migrations');
+    const allFiles = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort();
+    assert.ok(allFiles.includes('020_platform_neutral_provenance.sql'));
+
+    const appliedRows: Array<{ id: string; checksum: string }> = [];
+    const executedSql: string[] = [];
+    const mockPool: any = {
+      connect: async () => ({
+        query: async (sql: string, params?: any[]) => {
+          executedSql.push(sql);
+          if (sql.includes('information_schema.tables')) {
+            return { rows: [{ exists: appliedRows.length > 0 }] };
+          }
+          if (sql.includes('information_schema.columns')) {
+            return { rows: [{ column_name: 'checksum' }] };
+          }
+          if (sql.includes('SELECT id, checksum FROM schema_migrations')) {
+            return { rows: [...appliedRows] };
+          }
+          if (sql.includes('SELECT id FROM schema_migrations')) {
+            return { rows: appliedRows.map((r) => ({ id: r.id })) };
+          }
+          if (sql.includes('INSERT INTO schema_migrations') && params && params.length >= 2) {
+            appliedRows.push({ id: String(params[0]), checksum: String(params[1]) });
+            return { rows: [], rowCount: 1 };
+          }
+          if (sql.includes('pg_advisory_unlock')) {
+            return { rows: [{ pg_advisory_unlock: true }] };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release: () => {},
+      }),
+    };
+
+    const runRes = await runMigrations(mockPool, { migrationsDir });
+    assert.ok(runRes.applied.includes('020_platform_neutral_provenance.sql'));
+    assert.equal(runRes.applied.length, allFiles.length);
+    assert.ok(
+      executedSql.some((s) => s.includes('CREATE TABLE IF NOT EXISTS product_provenance')),
+      'Migration 020 DDL must execute through runMigrations'
+    );
+
+    const statusRes = await checkMigrationStatus(mockPool, { migrationsDir });
+    assert.deepEqual(statusRes.pendingMigrations, []);
+    assert.deepEqual(statusRes.checksumMismatches, []);
+    const sql20 = fs.readFileSync(path.join(migrationsDir, '020_platform_neutral_provenance.sql'), 'utf8');
+    const row20 = appliedRows.find((r) => r.id === '020_platform_neutral_provenance.sql');
+    assert.equal(row20?.checksum, computeMigrationChecksum(sql20));
+
+    // Verify failure during migration 020 triggers ROLLBACK without recording partial migration
+    const pre20Rows = appliedRows.filter((r) => r.id !== '020_platform_neutral_provenance.sql');
+    const rollbackSql: string[] = [];
+    const fail20Pool: any = {
+      connect: async () => ({
+        query: async (sql: string) => {
+          rollbackSql.push(sql);
+          if (sql.includes('SELECT id, checksum FROM schema_migrations')) {
+            return { rows: [...pre20Rows] };
+          }
+          if (sql.includes('CREATE TABLE IF NOT EXISTS product_provenance')) {
+            throw new Error('simulated_pg_ddl_error_on_020');
+          }
+          if (sql.includes('pg_advisory_unlock')) {
+            return { rows: [{ pg_advisory_unlock: true }] };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release: () => {},
+      }),
+    };
+    await assert.rejects(
+      () => runMigrations(fail20Pool, { migrationsDir }),
+      /simulated_pg_ddl_error_on_020/
+    );
+    assert.ok(rollbackSql.includes('ROLLBACK'), 'Failed migration 020 must execute ROLLBACK');
+  });
+
+  it('verifies PostgresRepository saveWorkspaceCatalog prunes stale product_provenance and atomic webhook rollback issues ROLLBACK (mock PG pool)', async () => {
+    const sqlLog: string[] = [];
+    const mockClient = {
+      query: async (sql: string) => {
+        sqlLog.push(sql);
+        if (sql.includes('SELECT id FROM stores WHERE workspace_id')) {
+          return { rows: [{ id: 'store_pg_1' }] };
+        }
+        if (/\bFROM\s+stores\b/i.test(sql) && /\bWHERE\s+workspace_id\b/i.test(sql)) {
+          return {
+            rows: [
+              {
+                id: 'store_pg_1',
+                name: 'PG Store',
+                domain: 'pg.example.com',
+                website_url: 'https://pg.example.com',
+                currency: 'USD',
+                sku_count: 1,
+                sku_limit: 25,
+                catalog_completeness_avg: 80,
+                truth_boundary_strictness: 'standard',
+                tier: 'Free Audit',
+                connectors_json: [],
+                catalog_version: 1,
+                shopify_connected: false,
+                source_classification: 'manual_import',
+              },
+            ],
+          };
+        }
+        if (sql.includes('INSERT INTO stores') && sql.includes('RETURNING catalog_version')) {
+          return { rows: [{ catalog_version: 2 }] };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release: () => {},
+    };
+    const mockPool: any = {
+      connect: async () => mockClient,
+      query: mockClient.query,
+    };
+
+    const pgRepo = new PostgresRepository(mockPool);
+    await pgRepo.saveWorkspaceCatalog('ws_pg_prune', {
+      products: [
+        {
+          id: 'p_keep_only',
+          title: 'Kept Product',
+          brand: 'Brand',
+          category: 'Home',
+          description: 'Clean stoneware item retained in catalog.',
+          image: 'https://example.com/a.jpg',
+          status: 'active',
+          completenessScore: 80,
+          evidenceCoverageScore: 0,
+          externalDiscoveryStatus: 'observed_in_sample',
+          attributes: {},
+          variants: [{ id: 'v1', sku: 'K-1', title: 'Default', barcode: '0850029381044', price: 25, inventoryCount: 5, attributes: {} }],
+          offers: [],
+          evidenceDocuments: [],
+          findingsCount: 0,
+          lastAudited: '',
+        },
+      ],
+      variants: [],
+      offers: [],
+      findings: [],
+      actions: [],
+      evidence: [],
+      storeProfile: {
+        name: 'PG Store',
+        domain: 'pg.example.com',
+        currency: 'USD',
+        skuCount: 1,
+        catalogCompletenessAvg: 80,
+        truthBoundaryStrictness: 'standard',
+        tier: 'Free Audit',
+        connectors: [],
+      },
+    }, { expectedVersion: 1 });
+
+    assert.ok(
+      sqlLog.some((s) =>
+        s.includes('DELETE FROM product_provenance WHERE workspace_id = $1 AND NOT (product_id = ANY($2::text[]))')
+      ),
+      'saveWorkspaceCatalog must prune removed products from product_provenance in PostgresRepository'
+    );
+
+    sqlLog.length = 0;
+    await assert.rejects(
+      () =>
+        pgRepo.commitShopifyWebhookMutationAtomic({
+          workspaceId: 'ws_pg_prune',
+          shopDomain: 'pg.myshopify.com',
+          topic: 'products/update',
+          eventId: 'evt_pg_rb',
+          leaseOwner: 'worker_pg',
+          defaultWebhookStatus: 'processed',
+          applyMutation: async () => {
+            throw new Error('simulated_pg_webhook_abort');
+          },
+        }),
+      /simulated_pg_webhook_abort/
+    );
+    assert.ok(sqlLog.includes('BEGIN'));
+    assert.ok(sqlLog.includes('ROLLBACK'));
+    assert.equal(sqlLog.includes('COMMIT'), false);
+  });
 });
+

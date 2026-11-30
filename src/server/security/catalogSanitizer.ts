@@ -9,6 +9,7 @@ import {
 } from '../../types';
 import { StoragePayloadV1 } from '../../domain/storage/storageTypes';
 import {
+  TrustedClaimEvidenceProof,
   TrustedGtinExemptionProof,
   TrustedGtinVerificationContext,
   TrustedPlatformProvenanceProof,
@@ -261,6 +262,7 @@ export function inspectAndSanitizeClientCatalogPut(
       const clientSuppliesServerReviewer =
         Boolean(rawDoc.verifiedBy && rawDoc.verifiedBy !== existingEntry?.doc.verifiedBy) ||
         Boolean(rawDoc.reviewedAt && rawDoc.reviewedAt !== existingEntry?.doc.reviewedAt) ||
+        Boolean((rawDoc as any).reviewerPrincipalId && (rawDoc as any).reviewerPrincipalId !== (existingEntry?.doc as any)?.reviewerPrincipalId) ||
         Boolean(rawDoc.reviewerPrincipalType && rawDoc.reviewerPrincipalType !== existingEntry?.doc.reviewerPrincipalType) ||
         Boolean(rawDoc.reviewerAuthMethod && rawDoc.reviewerAuthMethod !== existingEntry?.doc.reviewerAuthMethod) ||
         Boolean(rawDoc.externalProviderName && rawDoc.externalProviderName !== existingEntry?.doc.externalProviderName) ||
@@ -427,7 +429,9 @@ export function sanitizeAndValidateImportCandidates(
         rawDoc.decision === 'approved' ||
         Boolean(rawDoc.verifiedBy) ||
         Boolean(rawDoc.reviewedAt) ||
+        Boolean((rawDoc as any).reviewerPrincipalId) ||
         Boolean(rawDoc.reviewerPrincipalType) ||
+        Boolean(rawDoc.reviewerAuthMethod) ||
         Boolean(rawDoc.externalProviderName) ||
         Boolean(rawDoc.externalProviderRef) ||
         (rawDoc.externalVerificationStatus && rawDoc.externalVerificationStatus !== 'not_externally_verified') ||
@@ -488,6 +492,18 @@ export function sanitizeAndValidateImportCandidates(
  * 3. Platform-neutral server-owned provenance records (`product_provenance`) establishing
  *    authoritative digital/virtual/downloadable or gift-card GTIN exemption.
  */
+function isEvidenceExpired(doc: EvidenceDocument): boolean {
+  if (doc.status === 'expired') return true;
+  const rawExpires = (doc as EvidenceDocument & { expiresAt?: unknown }).expiresAt;
+  if (typeof rawExpires === 'string' && rawExpires.trim() !== '') {
+    const parsed = Date.parse(rawExpires.trim());
+    if (Number.isNaN(parsed) || parsed <= Date.now()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildTrustedGtinVerificationContext(
   workspaceId: string,
   products: Product[],
@@ -496,6 +512,7 @@ export function buildTrustedGtinVerificationContext(
   productProvenanceList: ProductProvenanceRecord[] = []
 ): TrustedGtinVerificationContext {
   const verifiedExemptionByProductId = new Map<string, TrustedGtinExemptionProof>();
+  const verifiedClaimEvidenceByProductId = new Map<string, TrustedClaimEvidenceProof[]>();
   const verifiedGiftCardByProductId = new Map<string, TrustedShopifyGiftCardProof>();
   const verifiedProvenanceByProductId = new Map<string, TrustedPlatformProvenanceProof>();
 
@@ -519,8 +536,8 @@ export function buildTrustedGtinVerificationContext(
       if (
         !doc ||
         doc.status !== 'verified' ||
+        isEvidenceExpired(doc) ||
         doc.decision !== 'approved' ||
-        doc.evidencePurpose !== 'gtin_exemption' ||
         (!hasExternalRegistryProof && !hasServerReviewerProof) ||
         !doc.verifiedBy?.trim() ||
         !doc.reviewedAt?.trim() ||
@@ -534,15 +551,38 @@ export function buildTrustedGtinVerificationContext(
         continue;
       }
 
-      verifiedExemptionByProductId.set(p.id, {
-        evidenceId: doc.id,
-        reference: doc.id,
-        verifiedBy: doc.verifiedBy,
-        reviewedAt: doc.reviewedAt,
-        integrityHash: doc.integrityHash,
-        sourceType: hasExternalRegistryProof ? 'external_registry' : 'server_reviewer',
-      });
-      break;
+      const sourceType: 'server_reviewer' | 'external_registry' = hasExternalRegistryProof
+        ? 'external_registry'
+        : 'server_reviewer';
+
+      if (doc.evidencePurpose === 'gtin_exemption') {
+        if (!verifiedExemptionByProductId.has(p.id)) {
+          verifiedExemptionByProductId.set(p.id, {
+            evidenceId: doc.id,
+            reference: doc.id,
+            verifiedBy: doc.verifiedBy,
+            reviewedAt: doc.reviewedAt,
+            integrityHash: doc.integrityHash,
+            sourceType,
+          });
+        }
+      } else {
+        const list = verifiedClaimEvidenceByProductId.get(p.id) || [];
+        const rawExpires = (doc as EvidenceDocument & { expiresAt?: unknown }).expiresAt;
+        list.push({
+          evidenceId: doc.id,
+          title: doc.title,
+          type: doc.type,
+          issuer: doc.issuer,
+          dateVerified: doc.dateVerified,
+          ...(typeof rawExpires === 'string' && rawExpires.trim() ? { expiresAt: rawExpires.trim() } : {}),
+          verifiedBy: doc.verifiedBy,
+          reviewedAt: doc.reviewedAt,
+          integrityHash: doc.integrityHash,
+          sourceType,
+        });
+        verifiedClaimEvidenceByProductId.set(p.id, list);
+      }
     }
   }
 
@@ -625,6 +665,7 @@ export function buildTrustedGtinVerificationContext(
   return {
     workspaceId,
     verifiedExemptionByProductId,
+    verifiedClaimEvidenceByProductId,
     verifiedGiftCardByProductId,
     verifiedProvenanceByProductId,
   };

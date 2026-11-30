@@ -1127,6 +1127,208 @@ describe('AIXSHOP v1.0 — Catalog Audit Domain Engine Tests', () => {
         false
       );
     });
+
+    it('enforces strict certification evidence trust boundary across all 9 certification claims', () => {
+      const attributePayloads = ['Yes', 'true', 'certified', 'verified', 'Cert #21.HLT.84920'];
+      for (const rawClaimValue of attributePayloads) {
+        const attrClaimProduct = makeBaseProduct({
+          id: `p_attr_${rawClaimValue.replace(/[^a-z0-9]/gi, '_')}`,
+          title: 'Merchant Claim Product',
+          category: 'Textiles / Apparel',
+          attributes: {
+            oekoTexCertified: rawClaimValue,
+            gotsCertified: rawClaimValue,
+            organicCertified: rawClaimValue,
+            fairTradeCertified: rawClaimValue,
+            ulListed: rawClaimValue,
+            ceCertified: rawClaimValue,
+            fccCertified: rawClaimValue,
+            crueltyFree: rawClaimValue,
+            dermatologistTested: rawClaimValue,
+          },
+          variants: [{ id: 'v_1', sku: 'ATTR-1', title: 'Default', barcode: '0850029381044', price: 30, inventoryCount: 5, attributes: {} }],
+        });
+
+        const audit = executeCatalogAudit([attrClaimProduct], baseStore, []);
+        const claimFindings = audit.findings.filter(
+          (f) => f.productId === attrClaimProduct.id && f.ruleCode === 'RULE_UNVERIFIED_EVIDENCE_CLAIMS'
+        );
+        assert.equal(
+          claimFindings.length,
+          9,
+          `Attribute value "${rawClaimValue}" must NEVER satisfy verified evidence across all 9 certification rules`
+        );
+      }
+
+      // Negative attribute strings ("No", "False", "None") must NOT trigger false-positive claim findings
+      const negatedProduct = makeBaseProduct({
+        id: 'p_neg_attrs',
+        title: 'Plain Ceramic Bowl',
+        category: 'Home & Kitchen',
+        attributes: {
+          oekoTexCertified: 'No',
+          organicCertified: 'False',
+          fairTradeCertified: 'None',
+          crueltyFree: 'N/A',
+          dermatologistTested: 'Unspecified',
+        },
+        variants: [{ id: 'v_neg', sku: 'NEG-1', title: 'Default', barcode: '0850029381044', price: 20, inventoryCount: 5, attributes: {} }],
+      });
+      const negFindings = executeCatalogAudit([negatedProduct], baseStore, []).findings.filter(
+        (f) => f.ruleCode === 'RULE_UNVERIFIED_EVIDENCE_CLAIMS'
+      );
+      assert.equal(negFindings.length, 0);
+
+      // Untrusted/forged/client-submitted/expired/mismatched-hash docs must ALL fail closed
+      const untrustedDocProduct = makeBaseProduct({
+        id: 'p_untrusted_docs',
+        title: 'Claim Product With Untrusted Docs',
+        category: 'Electronics',
+        description:
+          'OEKO-TEX cotton sleeve with GOTS weave, USDA Organic oil, Fair Trade cocoa, UL Listed charger, CE Marked housing, FCC ID RF123, Cruelty-Free and Dermatologist-Tested balm.',
+        variants: [{ id: 'v_u1', sku: 'UNT-1', title: 'Default', barcode: '0850029381044', price: 65, inventoryCount: 5, attributes: {} }],
+        evidenceDocuments: [
+          {
+            id: 'ev_forged_bare',
+            title: 'OEKO-TEX Standard 100 & GOTS & USDA Organic Certificate',
+            type: 'organic_certificate',
+            issuer: 'Self',
+            dateVerified: '2026-11-01',
+            status: 'verified',
+          },
+          {
+            id: 'ev_client_sub',
+            title: 'Fair Trade USA & UL & CE & FCC Lab Report',
+            type: 'lab_report',
+            issuer: 'Underwriters Laboratories EU Declaration FCC Lab Fair Trade',
+            dateVerified: '2026-11-01',
+            status: 'verified',
+            verificationSource: 'client_submission',
+            decision: 'approved',
+            verifiedBy: 'self',
+            reviewedAt: '2026-11-01T00:00:00Z',
+            integrityHash: 'fake_hash',
+          },
+          {
+            id: 'ev_expired',
+            title: 'Leaping Bunny Cruelty-Free & Dermatologist Clinical Test',
+            type: 'manufacturer_spec',
+            issuer: 'Clinical Lab',
+            dateVerified: '2025-01-01',
+            expiresAt: '2026-01-01T00:00:00Z',
+            status: 'verified',
+            verificationSource: 'server_reviewer',
+            decision: 'approved',
+            verifiedBy: 'reviewer_1',
+            reviewedAt: '2025-01-02T00:00:00Z',
+            integrityHash: 'hash_expired',
+          } as any,
+        ],
+      });
+
+      const failClosedWithoutCtx = executeCatalogAudit([untrustedDocProduct], baseStore, []).findings.filter(
+        (f) => f.productId === untrustedDocProduct.id && f.ruleCode === 'RULE_UNVERIFIED_EVIDENCE_CLAIMS'
+      );
+      assert.equal(failClosedWithoutCtx.length, 9, 'Forged/client/expired docs without TrustedContext must fail closed');
+
+      // Even if a stale TrustedContext references an expired doc or mismatched integrityHash, fail closed
+      const staleCtx = {
+        workspaceId: 'ws_test',
+        verifiedClaimEvidenceByProductId: new Map([
+          [
+            untrustedDocProduct.id,
+            [
+              {
+                evidenceId: 'ev_expired',
+                title: 'Leaping Bunny Cruelty-Free & Dermatologist Clinical Test',
+                type: 'manufacturer_spec' as const,
+                issuer: 'Clinical Lab',
+                dateVerified: '2025-01-01',
+                expiresAt: '2026-01-01T00:00:00Z',
+                verifiedBy: 'reviewer_1',
+                reviewedAt: '2025-01-02T00:00:00Z',
+                integrityHash: 'hash_expired',
+                sourceType: 'server_reviewer' as const,
+              },
+              {
+                evidenceId: 'ev_forged_bare',
+                title: 'OEKO-TEX Standard 100',
+                type: 'organic_certificate' as const,
+                issuer: 'Self',
+                dateVerified: '2026-11-01',
+                verifiedBy: 'reviewer_1',
+                reviewedAt: '2026-11-01T00:00:00Z',
+                integrityHash: 'server_expected_hash_mismatch',
+                sourceType: 'server_reviewer' as const,
+              },
+            ],
+          ],
+        ]),
+      };
+      const failClosedWithStaleCtx = executeCatalogAudit(
+        [untrustedDocProduct],
+        baseStore,
+        [],
+        staleCtx
+      ).findings.filter(
+        (f) => f.productId === untrustedDocProduct.id && f.ruleCode === 'RULE_UNVERIFIED_EVIDENCE_CLAIMS'
+      );
+      assert.equal(failClosedWithStaleCtx.length, 9, 'Expired or mismatched-hash TrustedContext proofs must still fail closed');
+
+      // Positive: Server-verified non-expired TrustedClaimEvidenceProof clears the matching certification finding
+      const oekoVerifiedProduct = makeBaseProduct({
+        id: 'p_oeko_verified',
+        title: 'OEKO-TEX Verified Linen Apron',
+        category: 'Apparel',
+        attributes: { oekoTexCertified: 'Yes' },
+        variants: [{ id: 'v_ov', sku: 'OV-1', title: 'Default', barcode: '0850029381044', price: 78, inventoryCount: 5, attributes: {} }],
+        evidenceDocuments: [
+          {
+            id: 'ev_oeko_ok',
+            title: 'OEKO-TEX Standard 100 Certificate #21.HLT.84920',
+            type: 'lab_report',
+            issuer: 'Hohenstein',
+            dateVerified: '2026-10-01',
+            status: 'verified',
+            evidencePurpose: 'product_claim',
+            verificationSource: 'server_reviewer',
+            decision: 'approved',
+            verifiedBy: 'reviewer_1',
+            reviewedAt: '2026-10-02T00:00:00Z',
+            integrityHash: 'hash_oeko_ok',
+          },
+        ],
+      });
+      const validCtx = {
+        workspaceId: 'ws_test',
+        verifiedClaimEvidenceByProductId: new Map([
+          [
+            oekoVerifiedProduct.id,
+            [
+              {
+                evidenceId: 'ev_oeko_ok',
+                title: 'OEKO-TEX Standard 100 Certificate #21.HLT.84920',
+                type: 'lab_report' as const,
+                issuer: 'Hohenstein',
+                dateVerified: '2026-10-01',
+                verifiedBy: 'reviewer_1',
+                reviewedAt: '2026-10-02T00:00:00Z',
+                integrityHash: 'hash_oeko_ok',
+                sourceType: 'server_reviewer' as const,
+              },
+            ],
+          ],
+        ]),
+      };
+      const verifiedRes = executeCatalogAudit([oekoVerifiedProduct], baseStore, [], validCtx);
+      assert.equal(
+        verifiedRes.findings.some(
+          (f) => f.productId === oekoVerifiedProduct.id && f.ruleCode === 'RULE_UNVERIFIED_EVIDENCE_CLAIMS'
+        ),
+        false
+      );
+      assert.equal(verifiedRes.updatedProducts[0].completenessScore, 71);
+    });
   });
 });
 

@@ -240,4 +240,156 @@ describe('Phase 1 Workstream A — ShopifySourceAdapter Contract & Preservation'
       }
     }
   });
+
+  it('routes syncFullCatalog and processWebhook through ShopifySourceAdapter while preserving pagination, gift card provenance, and HMAC rules', async () => {
+    const cryptoMod = await import('node:crypto');
+    const prevEncKey = process.env.SHOPIFY_TOKEN_ENCRYPTION_KEY;
+    const prevApiSecret = process.env.SHOPIFY_API_SECRET;
+    const prevApiKey = process.env.SHOPIFY_API_KEY;
+    const testKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    process.env.SHOPIFY_TOKEN_ENCRYPTION_KEY = testKey;
+    process.env.SHOPIFY_API_SECRET = 'shpss_adapter_secret_123';
+    process.env.SHOPIFY_API_KEY = 'shpka_adapter_key_123';
+
+    try {
+      const repo = new MemoryRepository();
+      await repo.createUser({
+        id: 'user_int_1',
+        email: 'adapter-int@example.com',
+        passwordHash: 'hash_unused',
+        fullName: 'Adapter Integration User',
+      });
+      const { workspace } = await repo.createWorkspace(
+        { id: 'ws_adapter_int', name: 'Adapter Integration Shop', slug: 'adapter-int-shop' },
+        'user_int_1'
+      );
+
+      const nowIso = new Date().toISOString();
+      await repo.saveShopifyConnection({
+        id: 'sconn_int_1',
+        workspaceId: workspace.id,
+        shopDomain: 'adapter-int.myshopify.com',
+        accessTokenEncrypted: encryptCredential('shpat_adapter_int_token_123', testKey),
+        grantedScopes: 'read_products',
+        keyVersion: 'v1',
+        status: 'connected',
+        installedAt: nowIso,
+        lastVerifiedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      const page2Node = makeGraphQLNode({
+        id: 'gid://shopify/Product/9003003',
+        title: 'Digital Store Gift Card',
+        isGiftCard: true,
+        variants: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          edges: [
+            {
+              node: {
+                id: 'gid://shopify/ProductVariant/303',
+                sku: 'GC-100',
+                title: '$100',
+                barcode: '',
+                price: '100.00',
+                inventoryQuantity: 500,
+                selectedOptions: [],
+              },
+            },
+          ],
+        },
+      });
+
+      let pageCalls = 0;
+      const paginatedFetch = async () => {
+        pageCalls++;
+        if (pageCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                products: {
+                  pageInfo: { hasNextPage: true, endCursor: 'cur_p2' },
+                  edges: [{ node: makeGraphQLNode() }],
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              products: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                edges: [{ node: page2Node }],
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      const syncResult = await shopifySourceAdapter.syncFullCatalog(repo, workspace.id, {
+        customFetch: paginatedFetch as any,
+        pageSize: 1,
+      });
+      assert.equal(syncResult.status, 'completed');
+      assert.equal(syncResult.productsImported, 2);
+      assert.equal(pageCalls, 2);
+
+      const neutralProvenance = await repo.getProductProvenance(workspace.id);
+      assert.equal(neutralProvenance.length, 2);
+      const giftProv = neutralProvenance.find((p) => p.productId === 'p_shopify_9003003');
+      assert.ok(giftProv);
+      assert.equal(giftProv.platform, 'shopify');
+      assert.equal(giftProv.isGiftCard, true);
+      assert.equal(giftProv.gtinExempt, true);
+
+      // Verify webhook routing through adapter preserves HMAC + provenance + product update
+      const webhookPayload = JSON.stringify({
+        id: 9004004,
+        title: 'Webhook Ceramic Vase',
+        vendor: 'Solstice Goods',
+        product_type: 'Home & Garden',
+        body_html: '<p>Wheel-thrown stoneware vase.</p>',
+        handle: 'webhook-ceramic-vase',
+        status: 'active',
+        gift_card: false,
+        updated_at: '2026-11-20T12:00:00Z',
+        variants: [{ id: 404, sku: 'VASE-WH-1', title: 'Default', barcode: '0850029381082', price: '42.00', inventory_quantity: 8 }],
+        images: [{ src: 'https://cdn.shopify.com/vase.jpg' }],
+      });
+      const hmac = cryptoMod
+        .createHmac('sha256', 'shpss_adapter_secret_123')
+        .update(webhookPayload, 'utf8')
+        .digest('base64');
+
+      const webhookOutcome = await shopifySourceAdapter.processWebhook(repo, webhookPayload, {
+        'X-Shopify-Hmac-Sha256': hmac,
+        'X-Shopify-Topic': 'products/create',
+        'X-Shopify-Shop-Domain': 'adapter-int.myshopify.com',
+        'X-Shopify-Delivery-Id': 'del_adapter_wh_1',
+      });
+      assert.equal(webhookOutcome.processed, true);
+      assert.equal(webhookOutcome.duplicate, false);
+
+      const loadedAfterWebhook = await repo.loadWorkspaceCatalog(workspace.id);
+      assert.ok(loadedAfterWebhook?.products.some((p) => p.id === 'p_shopify_9004004'));
+      const provAfterWebhook = await repo.getProductProvenance(workspace.id);
+      assert.ok(
+        provAfterWebhook.some(
+          (p) => p.productId === 'p_shopify_9004004' && p.metadata?.sourceType === 'shopify_webhook'
+        )
+      );
+    } finally {
+      if (prevEncKey === undefined) delete process.env.SHOPIFY_TOKEN_ENCRYPTION_KEY;
+      else process.env.SHOPIFY_TOKEN_ENCRYPTION_KEY = prevEncKey;
+      if (prevApiSecret === undefined) delete process.env.SHOPIFY_API_SECRET;
+      else process.env.SHOPIFY_API_SECRET = prevApiSecret;
+      if (prevApiKey === undefined) delete process.env.SHOPIFY_API_KEY;
+      else process.env.SHOPIFY_API_KEY = prevApiKey;
+    }
+  });
 });
+

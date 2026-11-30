@@ -817,6 +817,7 @@ export function createCatalogRoutes(
           Boolean(body.verifiedBy) ||
           Boolean(body.reviewedAt) ||
           Boolean(body.integrityHash) ||
+          Boolean(body.reviewerPrincipalId) ||
           Boolean(body.reviewerPrincipalType) ||
           Boolean(body.reviewerAuthMethod) ||
           Boolean(body.externalProviderName) ||

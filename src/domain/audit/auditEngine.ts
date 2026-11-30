@@ -1,4 +1,4 @@
-import { Product, Finding, ActionItem, StoreProfile } from '../../types';
+import { Product, Finding, ActionItem, StoreProfile, EvidenceDocument } from '../../types';
 import { validateGtin } from '../validation/gtin';
 import { normalizeDescriptionText } from '../validation/description';
 import { classifyProductDomain, TrustedGtinVerificationContext } from './categoryApplicability';
@@ -845,6 +845,39 @@ export function executeCatalogAudit(
       findingDescription: string;
     }
 
+    const NEGATIVE_OR_EMPTY_CLAIM_REGEX =
+      /^(false|no|0|none|n\/a|na|unspecified|unknown|-|not certified|not tested|unclaimed)$/i;
+    const hasAffirmativeClaimAttr = (raw?: string): boolean => {
+      const trimmed = typeof raw === 'string' ? raw.trim() : '';
+      if (!trimmed) return false;
+      return !NEGATIVE_OR_EMPTY_CLAIM_REGEX.test(trimmed);
+    };
+
+    const trustedClaimProofs = trustedGtinContext?.verifiedClaimEvidenceByProductId?.get(p.id) || [];
+    const hasTrustedClaimEvidence = (
+      predicate: (doc: { title: string; type: EvidenceDocument['type']; issuer: string }) => boolean
+    ): boolean => {
+      if (!trustedGtinContext?.verifiedClaimEvidenceByProductId || trustedClaimProofs.length === 0) {
+        return false;
+      }
+      return trustedClaimProofs.some((proof) => {
+        if (!proof.evidenceId || !proof.integrityHash) return false;
+        if (proof.expiresAt) {
+          const parsedExp = Date.parse(proof.expiresAt);
+          if (Number.isNaN(parsedExp) || parsedExp <= Date.now()) return false;
+        }
+        const backingDoc = (p.evidenceDocuments || []).find((d) => d.id === proof.evidenceId);
+        if (!backingDoc || backingDoc.status !== 'verified') return false;
+        if (backingDoc.integrityHash !== proof.integrityHash) return false;
+        const docExp = (backingDoc as EvidenceDocument & { expiresAt?: unknown }).expiresAt;
+        if (typeof docExp === 'string' && docExp.trim() !== '') {
+          const parsedDocExp = Date.parse(docExp.trim());
+          if (Number.isNaN(parsedDocExp) || parsedDocExp <= Date.now()) return false;
+        }
+        return predicate(proof);
+      });
+    };
+
     const claimSpecs: CertificationClaimSpec[] = [
       {
         ruleSlug: '03',
@@ -854,20 +887,13 @@ export function executeCatalogAudit(
         detectClaim: () =>
           normalizedTextForClaims.includes('oeko-tex') ||
           normalizedTextForClaims.includes('oekotex') ||
-          Boolean(p.attributes?.oekoTexCertified),
+          hasAffirmativeClaimAttr(p.attributes?.oekoTexCertified),
         hasVerifiedEvidence: () =>
-          (p.evidenceDocuments || []).some(
-            (doc) => doc.status === 'verified' && (doc.title || '').toLowerCase().includes('oeko')
-          ) ||
-          Boolean(
-            p.attributes?.oekoTexCertified &&
-              p.attributes.oekoTexCertified.trim() !== '' &&
-              !p.attributes.oekoTexCertified.toLowerCase().includes('unverified')
-          ),
+          hasTrustedClaimEvidence((doc) => (doc.title || '').toLowerCase().includes('oeko')),
         currentValue: () => p.attributes?.oekoTexCertified || 'Standard 100 (Unverified)',
         findingTitle: (t) => `Unverified OEKO-TEX Standard 100 claim without registry number on "${t}"`,
         findingDescription:
-          'Product listing references OEKO-TEX certification, but lacks a verified certificate registry number or backing evidence document.',
+          'Product listing references OEKO-TEX certification, but lacks a verified certificate registry number or server-verified backing evidence document.',
       },
       {
         ruleSlug: '03_gots',
@@ -875,17 +901,19 @@ export function executeCatalogAudit(
         targetField: 'attributes.sustainableCertification',
         detectClaim: () =>
           /\b(gots|global organic textile)\b/i.test(normalizedTextForClaims) ||
-          /\b(gots|global organic textile)\b/i.test(p.attributes?.sustainableCertification || ''),
+          /\b(gots|global organic textile)\b/i.test(p.attributes?.sustainableCertification || '') ||
+          hasAffirmativeClaimAttr(p.attributes?.gotsCertified),
         hasVerifiedEvidence: () =>
-          (p.evidenceDocuments || []).some(
+          hasTrustedClaimEvidence(
             (doc) =>
-              doc.status === 'verified' &&
-              (doc.type === 'organic_certificate' || /\b(gots|global organic textile)\b/i.test(`${doc.title} ${doc.issuer}`))
+              doc.type === 'organic_certificate' ||
+              /\b(gots|global organic textile)\b/i.test(`${doc.title} ${doc.issuer}`)
           ),
-        currentValue: () => p.attributes?.sustainableCertification || 'GOTS Claim (Unverified)',
+        currentValue: () =>
+          p.attributes?.sustainableCertification || p.attributes?.gotsCertified || 'GOTS Claim (Unverified)',
         findingTitle: (t) => `Unverified GOTS certification claim on "${t}"`,
         findingDescription:
-          'Product listing claims GOTS (Global Organic Textile Standard) certification without a verified backing organic certificate.',
+          'Product listing claims GOTS (Global Organic Textile Standard) certification without a server-verified backing organic certificate.',
       },
       {
         ruleSlug: '03_usda_org',
@@ -893,20 +921,19 @@ export function executeCatalogAudit(
         targetField: 'attributes.organicCertified',
         detectClaim: () =>
           /\b(usda organic|certified organic)\b/i.test(normalizedTextForClaims) ||
-          /^(true|yes|1|usda organic|certified)$/i.test(
-            (p.attributes?.organicCertified || p.attributes?.certifiedOrganic || '').trim()
-          ),
+          hasAffirmativeClaimAttr(p.attributes?.organicCertified) ||
+          hasAffirmativeClaimAttr(p.attributes?.certifiedOrganic),
         hasVerifiedEvidence: () =>
-          (p.evidenceDocuments || []).some(
+          hasTrustedClaimEvidence(
             (doc) =>
-              doc.status === 'verified' &&
-              (doc.type === 'organic_certificate' || /\b(usda|organic)\b/i.test(`${doc.title} ${doc.issuer}`))
+              doc.type === 'organic_certificate' ||
+              /\b(usda|organic)\b/i.test(`${doc.title} ${doc.issuer}`)
           ),
         currentValue: () =>
           p.attributes?.organicCertified || p.attributes?.certifiedOrganic || 'USDA Organic (Unverified)',
         findingTitle: (t) => `Unverified USDA Organic claim on "${t}"`,
         findingDescription:
-          'Product listing claims USDA Organic certification without a verified organic certification document.',
+          'Product listing claims USDA Organic certification without a server-verified organic certification document.',
       },
       {
         ruleSlug: '03_fair_trade',
@@ -914,17 +941,17 @@ export function executeCatalogAudit(
         targetField: 'attributes.fairTradeCertified',
         detectClaim: () =>
           /\b(fair trade|fairtrade)\b/i.test(normalizedTextForClaims) ||
-          /^(true|yes|1|certified|fair trade)$/i.test((p.attributes?.fairTradeCertified || '').trim()),
+          hasAffirmativeClaimAttr(p.attributes?.fairTradeCertified),
         hasVerifiedEvidence: () =>
-          (p.evidenceDocuments || []).some(
+          hasTrustedClaimEvidence(
             (doc) =>
-              doc.status === 'verified' &&
-              (doc.type === 'fair_trade_doc' || /\b(fair trade|fairtrade)\b/i.test(`${doc.title} ${doc.issuer}`))
+              doc.type === 'fair_trade_doc' ||
+              /\b(fair trade|fairtrade)\b/i.test(`${doc.title} ${doc.issuer}`)
           ),
         currentValue: () => p.attributes?.fairTradeCertified || 'Fair Trade (Unverified)',
         findingTitle: (t) => `Unverified Fair Trade certification claim on "${t}"`,
         findingDescription:
-          'Product listing claims Fair Trade certification without a verified Fair Trade supporting document.',
+          'Product listing claims Fair Trade certification without a server-verified Fair Trade supporting document.',
       },
       {
         ruleSlug: '03_ul',
@@ -932,17 +959,21 @@ export function executeCatalogAudit(
         targetField: 'attributes.safetyCertifications',
         detectClaim: () =>
           /\b(ul listed|ul certified|ul-\d+|underwriters laboratories)\b/i.test(normalizedTextForClaims) ||
-          /\bul\b/i.test(p.attributes?.safetyCertifications || ''),
+          /\bul\b/i.test(p.attributes?.safetyCertifications || '') ||
+          hasAffirmativeClaimAttr(p.attributes?.ulListed) ||
+          hasAffirmativeClaimAttr(p.attributes?.ulCertified),
         hasVerifiedEvidence: () =>
-          (p.evidenceDocuments || []).some(
-            (doc) =>
-              doc.status === 'verified' &&
-              /\b(ul|underwriters laboratories)\b/i.test(`${doc.title} ${doc.issuer}`)
+          hasTrustedClaimEvidence((doc) =>
+            /\b(ul|underwriters laboratories)\b/i.test(`${doc.title} ${doc.issuer}`)
           ),
-        currentValue: () => p.attributes?.safetyCertifications || 'UL Listed (Unverified)',
+        currentValue: () =>
+          p.attributes?.safetyCertifications ||
+          p.attributes?.ulListed ||
+          p.attributes?.ulCertified ||
+          'UL Listed (Unverified)',
         findingTitle: (t) => `Unverified UL safety certification claim on "${t}"`,
         findingDescription:
-          'Product listing claims UL safety listing without a verified lab report or manufacturer safety specification.',
+          'Product listing claims UL safety listing without a server-verified lab report or manufacturer safety specification.',
       },
       {
         ruleSlug: '03_ce',
@@ -950,17 +981,21 @@ export function executeCatalogAudit(
         targetField: 'attributes.safetyCertifications',
         detectClaim: () =>
           /\b(ce certified|ce marked|ce marking|ce compliant|ce conformity)\b/i.test(normalizedTextForClaims) ||
-          /\bce\b/i.test(p.attributes?.safetyCertifications || ''),
+          /\bce\b/i.test(p.attributes?.safetyCertifications || '') ||
+          hasAffirmativeClaimAttr(p.attributes?.ceCertified) ||
+          hasAffirmativeClaimAttr(p.attributes?.ceMarked),
         hasVerifiedEvidence: () =>
-          (p.evidenceDocuments || []).some(
-            (doc) =>
-              doc.status === 'verified' &&
-              /\b(ce|conformity|eu declaration)\b/i.test(`${doc.title} ${doc.issuer}`)
+          hasTrustedClaimEvidence((doc) =>
+            /\b(ce|conformity|eu declaration)\b/i.test(`${doc.title} ${doc.issuer}`)
           ),
-        currentValue: () => p.attributes?.safetyCertifications || 'CE Marked (Unverified)',
+        currentValue: () =>
+          p.attributes?.safetyCertifications ||
+          p.attributes?.ceCertified ||
+          p.attributes?.ceMarked ||
+          'CE Marked (Unverified)',
         findingTitle: (t) => `Unverified CE conformity claim on "${t}"`,
         findingDescription:
-          'Product listing claims CE conformity without a verified declaration of conformity or lab certificate.',
+          'Product listing claims CE conformity without a server-verified declaration of conformity or lab certificate.',
       },
       {
         ruleSlug: '03_fcc',
@@ -968,15 +1003,19 @@ export function executeCatalogAudit(
         targetField: 'attributes.safetyCertifications',
         detectClaim: () =>
           /\b(fcc certified|fcc compliant|fcc id)\b/i.test(normalizedTextForClaims) ||
-          /\bfcc\b/i.test(p.attributes?.safetyCertifications || ''),
+          /\bfcc\b/i.test(p.attributes?.safetyCertifications || '') ||
+          hasAffirmativeClaimAttr(p.attributes?.fccCertified) ||
+          hasAffirmativeClaimAttr(p.attributes?.fccId),
         hasVerifiedEvidence: () =>
-          (p.evidenceDocuments || []).some(
-            (doc) => doc.status === 'verified' && /\bfcc\b/i.test(`${doc.title} ${doc.issuer}`)
-          ),
-        currentValue: () => p.attributes?.safetyCertifications || 'FCC Certified (Unverified)',
+          hasTrustedClaimEvidence((doc) => /\bfcc\b/i.test(`${doc.title} ${doc.issuer}`)),
+        currentValue: () =>
+          p.attributes?.safetyCertifications ||
+          p.attributes?.fccCertified ||
+          p.attributes?.fccId ||
+          'FCC Certified (Unverified)',
         findingTitle: (t) => `Unverified FCC compliance claim on "${t}"`,
         findingDescription:
-          'Product listing claims FCC compliance without a verified FCC test report or grant of authorization.',
+          'Product listing claims FCC compliance without a server-verified FCC test report or grant of authorization.',
       },
       {
         ruleSlug: '03_cruelty',
@@ -984,17 +1023,15 @@ export function executeCatalogAudit(
         targetField: 'attributes.crueltyFree',
         detectClaim: () =>
           /\b(cruelty-free|cruelty free|leaping bunny)\b/i.test(normalizedTextForClaims) ||
-          /^(true|yes|1|certified|cruelty[- ]free)$/i.test((p.attributes?.crueltyFree || '').trim()),
+          hasAffirmativeClaimAttr(p.attributes?.crueltyFree),
         hasVerifiedEvidence: () =>
-          (p.evidenceDocuments || []).some(
-            (doc) =>
-              doc.status === 'verified' &&
-              /\b(cruelty|leaping bunny|animal testing)\b/i.test(`${doc.title} ${doc.issuer}`)
+          hasTrustedClaimEvidence((doc) =>
+            /\b(cruelty|leaping bunny|animal testing)\b/i.test(`${doc.title} ${doc.issuer}`)
           ),
         currentValue: () => p.attributes?.crueltyFree || 'Cruelty-Free (Unverified)',
         findingTitle: (t) => `Unverified Cruelty-Free claim on "${t}"`,
         findingDescription:
-          'Product listing claims Cruelty-Free / Leaping Bunny certification without verified supporting documentation.',
+          'Product listing claims Cruelty-Free / Leaping Bunny certification without server-verified supporting documentation.',
       },
       {
         ruleSlug: '03_derm',
@@ -1002,17 +1039,15 @@ export function executeCatalogAudit(
         targetField: 'attributes.dermatologistTested',
         detectClaim: () =>
           /\b(dermatologist[- ]tested|dermatologically tested)\b/i.test(normalizedTextForClaims) ||
-          /^(true|yes|1|tested)$/i.test((p.attributes?.dermatologistTested || '').trim()),
+          hasAffirmativeClaimAttr(p.attributes?.dermatologistTested),
         hasVerifiedEvidence: () =>
-          (p.evidenceDocuments || []).some(
-            (doc) =>
-              doc.status === 'verified' &&
-              /\b(dermatolog|clinical test|patch test)\b/i.test(`${doc.title} ${doc.issuer}`)
+          hasTrustedClaimEvidence((doc) =>
+            /\b(dermatolog|clinical test|patch test)\b/i.test(`${doc.title} ${doc.issuer}`)
           ),
         currentValue: () => p.attributes?.dermatologistTested || 'Dermatologist-Tested (Unverified)',
         findingTitle: (t) => `Unverified Dermatologist-Tested claim on "${t}"`,
         findingDescription:
-          'Product listing claims Dermatologist-Tested status without a verified clinical or lab test document.',
+          'Product listing claims Dermatologist-Tested status without a server-verified clinical or lab test document.',
       },
     ];
 
@@ -1204,7 +1239,7 @@ export function executeCatalogAudit(
       ...p,
       findingsCount: productFindingsCount,
       lastAudited: timestamp,
-      completenessScore: calculateProductCompleteness(p),
+      completenessScore: calculateProductCompleteness(p, trustedGtinContext),
     };
     updatedProducts.push(updatedProd);
   }
@@ -1314,7 +1349,7 @@ export function executeCatalogAudit(
   }
 
   // Calculate actual completeness
-  const completenessAvg = calculateStoreCompletenessAvg(updatedProducts);
+  const completenessAvg = calculateStoreCompletenessAvg(updatedProducts, trustedGtinContext);
 
   const criticalCount = findings.filter(f => f.severity === 'critical').length;
   const highCount = findings.filter(f => f.severity === 'high').length;

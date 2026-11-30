@@ -542,7 +542,8 @@ describe('Store Check → Safe Product Catalog Import Suite', () => {
       existingCatalog: products,
     });
     assert.equal(demoResult.scanStatus, 'demo_fixture');
-    assert.equal(demoResult.catalogCompletenessEstimate, 89);
+    // Unbacked status:'verified' demo docs no longer inflate completeness without server-verified provenance (89 -> 85)
+    assert.equal(demoResult.catalogCompletenessEstimate, 85);
     assert.ok(demoResult.ingestionResult);
 
     // Existing Action Approval: does not verify catalog automatically

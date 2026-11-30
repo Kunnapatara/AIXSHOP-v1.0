@@ -363,7 +363,7 @@ describe('Phase 1 Workstream B — General Category Foundation & Audit Applicabi
     );
     assert.equal(unverifiedClaims.length, 8, 'All 8 non-OEKO-TEX claims must be flagged when unverified');
 
-    const verifiedClaimProduct = makeProduct({
+    const forgedClaimProduct = makeProduct({
       ...claimProduct,
       evidenceDocuments: [
         { id: 'd1', title: 'GOTS & USDA Organic Certificate', type: 'organic_certificate', issuer: 'OTCO', dateVerified: '2026-01-01', status: 'verified' },
@@ -372,10 +372,100 @@ describe('Phase 1 Workstream B — General Category Foundation & Audit Applicabi
         { id: 'd4', title: 'Leaping Bunny Cruelty-Free & Dermatologist Clinical Test', type: 'manufacturer_spec', issuer: 'Lab', dateVerified: '2026-01-01', status: 'verified' },
       ],
     });
-    const verifiedClaims = executeCatalogAudit([verifiedClaimProduct], baseStore, []).findings.filter(
+    const forgedClaimsResult = executeCatalogAudit([forgedClaimProduct], baseStore, []).findings.filter(
       (f) => f.productId === 'p_claims' && f.ruleCode === 'RULE_UNVERIFIED_EVIDENCE_CLAIMS'
     );
-    assert.equal(verifiedClaims.length, 0, 'Verified backing documents must clear all claim findings');
+    assert.equal(forgedClaimsResult.length, 8, 'Client-forged status:verified without server provenance must fail closed');
+
+    const verifiedClaimProduct = makeProduct({
+      ...claimProduct,
+      evidenceDocuments: [
+        {
+          id: 'd1',
+          title: 'GOTS & USDA Organic Certificate',
+          type: 'organic_certificate',
+          issuer: 'OTCO',
+          dateVerified: '2026-01-01',
+          status: 'verified',
+          evidencePurpose: 'product_claim',
+          verificationSource: 'server_reviewer',
+          decision: 'approved',
+          verifiedBy: 'reviewer_1',
+          reviewedAt: '2026-01-02T00:00:00Z',
+          integrityHash: 'hash_d1',
+        },
+        {
+          id: 'd2',
+          title: 'Fair Trade USA License',
+          type: 'fair_trade_doc',
+          issuer: 'Fair Trade',
+          dateVerified: '2026-01-01',
+          status: 'verified',
+          evidencePurpose: 'product_claim',
+          verificationSource: 'server_reviewer',
+          decision: 'approved',
+          verifiedBy: 'reviewer_1',
+          reviewedAt: '2026-01-02T00:00:00Z',
+          integrityHash: 'hash_d2',
+        },
+        {
+          id: 'd3',
+          title: 'UL / CE / FCC Test Report',
+          type: 'lab_report',
+          issuer: 'Underwriters Laboratories EU Declaration FCC Lab',
+          dateVerified: '2026-01-01',
+          status: 'verified',
+          evidencePurpose: 'product_claim',
+          verificationSource: 'server_reviewer',
+          decision: 'approved',
+          verifiedBy: 'reviewer_1',
+          reviewedAt: '2026-01-02T00:00:00Z',
+          integrityHash: 'hash_d3',
+        },
+        {
+          id: 'd4',
+          title: 'Leaping Bunny Cruelty-Free & Dermatologist Clinical Test',
+          type: 'manufacturer_spec',
+          issuer: 'Lab',
+          dateVerified: '2026-01-01',
+          status: 'verified',
+          evidencePurpose: 'product_claim',
+          verificationSource: 'server_reviewer',
+          decision: 'approved',
+          verifiedBy: 'reviewer_1',
+          reviewedAt: '2026-01-02T00:00:00Z',
+          integrityHash: 'hash_d4',
+        },
+      ],
+    });
+    const trustedClaimContext = {
+      workspaceId: 'ws_cat_test',
+      verifiedClaimEvidenceByProductId: new Map([
+        [
+          'p_claims',
+          verifiedClaimProduct.evidenceDocuments.map((doc) => ({
+            evidenceId: doc.id,
+            title: doc.title,
+            type: doc.type,
+            issuer: doc.issuer,
+            dateVerified: doc.dateVerified,
+            verifiedBy: doc.verifiedBy!,
+            reviewedAt: doc.reviewedAt!,
+            integrityHash: doc.integrityHash!,
+            sourceType: 'server_reviewer' as const,
+          })),
+        ],
+      ]),
+    };
+    const verifiedClaims = executeCatalogAudit(
+      [verifiedClaimProduct],
+      baseStore,
+      [],
+      trustedClaimContext
+    ).findings.filter(
+      (f) => f.productId === 'p_claims' && f.ruleCode === 'RULE_UNVERIFIED_EVIDENCE_CLAIMS'
+    );
+    assert.equal(verifiedClaims.length, 0, 'Server-verified backing documents in TrustedContext must clear all claim findings');
   });
 
   it('normalizes HTML descriptions for length scoring while preserving raw product.description verbatim', () => {

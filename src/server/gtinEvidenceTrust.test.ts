@@ -11,7 +11,13 @@ import { PostgresRepository } from './db/postgresRepository';
 import { encryptCredential, signShopifyWebhookHmac } from './security/encryption';
 import { syncShopifyCatalog } from './shopify/syncService';
 import { processShopifyWebhook } from './shopify/webhookService';
-import { buildTrustedGtinVerificationContext, computeEvidenceIntegrityHash } from './security/catalogSanitizer';
+import {
+  buildTrustedGtinVerificationContext,
+  computeEvidenceIntegrityHash,
+  inspectAndSanitizeClientCatalogPut,
+  ProtectedVerificationFieldError,
+} from './security/catalogSanitizer';
+import { executeCatalogAudit } from '../domain/audit/auditEngine';
 import { hashReviewerServiceSecret } from './security/reviewerAuth';
 import { ExternalRegistryProviderAdapter } from './services/externalRegistryService';
 import { Product, StoreProfile } from '../types';
@@ -1791,5 +1797,283 @@ describe('AIXSHOP v1.0 — Server-Owned GTIN Evidence Trust & Security Regressio
       const ctx = buildTrustedGtinVerificationContext('ws_legacy', [legacyProduct], null, []);
       assert.equal(Boolean(ctx.verifiedExemptionByProductId?.has(legacyProduct.id)), false);
     });
+
+    test('11. Certification evidence trust boundary: client attributes and forged/expired/rejected/tampered docs fail closed while server-verified proofs clear findings', async () => {
+      const wsId = 'ws_cert_trust_11';
+      const baseClaimProd: Product = {
+        id: 'p_cert_claim_11',
+        title: 'Universal Eco & Electronics Kit',
+        brand: 'Verified Goods Co',
+        category: 'Electronics',
+        description:
+          'Certified OEKO-TEX Standard 100 and GOTS cotton wrap with USDA Organic oil, Fair Trade cocoa, UL Listed & CE Marked & FCC Compliant charger, Cruelty-Free and Dermatologist-Tested balm.',
+        image: 'https://example.com/kit.jpg',
+        status: 'active',
+        completenessScore: 80,
+        evidenceCoverageScore: 0,
+        externalDiscoveryStatus: 'observed_in_sample',
+        attributes: {
+          oekoTexCertified: 'verified',
+          organicCertified: 'certified',
+          fairTradeCertified: 'Yes',
+          crueltyFree: 'true',
+          dermatologistTested: 'certified',
+        },
+        variants: [
+          {
+            id: 'v_cert_11',
+            sku: 'CERT-11',
+            title: 'Standard',
+            barcode: '0850029381044',
+            price: 49.0,
+            inventoryCount: 15,
+            attributes: {},
+          },
+        ],
+        offers: [],
+        evidenceDocuments: [],
+        findingsCount: 0,
+        lastAudited: '',
+      };
+
+      // Reject client PUT trying to supply verified certification evidence directly
+      assert.throws(
+        () =>
+          inspectAndSanitizeClientCatalogPut(
+            wsId,
+            {
+              products: [
+                {
+                  ...baseClaimProd,
+                  evidenceDocuments: [
+                    {
+                      id: 'ev_forged_put',
+                      title: 'OEKO-TEX Standard 100 Certificate',
+                      type: 'lab_report',
+                      issuer: 'Hohenstein',
+                      dateVerified: '2026-11-01',
+                      status: 'verified',
+                      evidencePurpose: 'product_claim',
+                    },
+                  ],
+                },
+              ],
+              variants: baseClaimProd.variants,
+              offers: [],
+              findings: [],
+              actions: [],
+              evidence: [],
+              storeProfile: {
+                name: 'Cert Store',
+                domain: 'cert.example.com',
+                currency: 'USD',
+                skuCount: 1,
+                catalogCompletenessAvg: 80,
+                truthBoundaryStrictness: 'standard',
+                tier: 'Free Audit',
+                connectors: [],
+              },
+            },
+            null,
+            [],
+            { rejectOnTampering: true }
+          ),
+        ProtectedVerificationFieldError
+      );
+
+      // buildTrustedGtinVerificationContext rejects client_submission, expired, rejected, unverified, and tampered-hash docs
+      const untrustedProduct: Product = {
+        ...baseClaimProd,
+        evidenceDocuments: [
+          {
+            id: 'ev_client_claim',
+            title: 'OEKO-TEX Standard 100 Certificate',
+            type: 'lab_report',
+            issuer: 'Hohenstein',
+            dateVerified: '2026-11-01',
+            status: 'verified',
+            evidencePurpose: 'product_claim',
+            verificationSource: 'client_submission',
+            decision: 'approved',
+            verifiedBy: 'merchant',
+            reviewedAt: '2026-11-01T00:00:00Z',
+            integrityHash: '',
+          },
+          {
+            id: 'ev_expired_claim',
+            title: 'USDA Organic & GOTS Certificate',
+            type: 'organic_certificate',
+            issuer: 'OTCO',
+            dateVerified: '2025-01-01',
+            expiresAt: '2026-01-01T00:00:00Z',
+            status: 'verified',
+            evidencePurpose: 'product_claim',
+            verificationSource: 'server_reviewer',
+            decision: 'approved',
+            verifiedBy: 'reviewer_1',
+            reviewedAt: '2025-01-02T00:00:00Z',
+            integrityHash: '',
+          } as any,
+          {
+            id: 'ev_tampered_hash',
+            title: 'Fair Trade USA License',
+            type: 'fair_trade_doc',
+            issuer: 'Fair Trade',
+            dateVerified: '2026-11-01',
+            status: 'verified',
+            evidencePurpose: 'product_claim',
+            verificationSource: 'server_reviewer',
+            decision: 'approved',
+            verifiedBy: 'reviewer_1',
+            reviewedAt: '2026-11-01T00:00:00Z',
+            integrityHash: 'tampered_00000000',
+          },
+        ],
+      };
+      untrustedProduct.evidenceDocuments[0].integrityHash = computeEvidenceIntegrityHash(
+        wsId,
+        untrustedProduct.id,
+        untrustedProduct.evidenceDocuments[0]
+      );
+      untrustedProduct.evidenceDocuments[1].integrityHash = computeEvidenceIntegrityHash(
+        wsId,
+        untrustedProduct.id,
+        untrustedProduct.evidenceDocuments[1]
+      );
+
+      const untrustedCtx = buildTrustedGtinVerificationContext(wsId, [untrustedProduct], null, []);
+      assert.equal(untrustedCtx.verifiedClaimEvidenceByProductId?.get(untrustedProduct.id)?.length || 0, 0);
+
+      const untrustedAudit = executeCatalogAudit(
+        [untrustedProduct],
+        {
+          name: 'Cert Store',
+          domain: 'cert.example.com',
+          currency: 'USD',
+          skuCount: 1,
+          catalogCompletenessAvg: 80,
+          truthBoundaryStrictness: 'standard',
+          tier: 'Free Audit',
+          connectors: [],
+        },
+        [],
+        untrustedCtx
+      );
+      assert.equal(
+        untrustedAudit.findings.filter(
+          (f) => f.productId === untrustedProduct.id && f.ruleCode === 'RULE_UNVERIFIED_EVIDENCE_CLAIMS'
+        ).length,
+        9
+      );
+
+      // Valid server_reviewer + external_registry proofs clear all 9 findings via buildTrustedGtinVerificationContext
+      const validDocs = [
+        {
+          id: 'ev_ok_oeko',
+          title: 'OEKO-TEX Standard 100 Registry Certificate',
+          type: 'lab_report' as const,
+          issuer: 'Hohenstein',
+          dateVerified: '2026-11-01',
+          status: 'verified' as const,
+          evidencePurpose: 'product_claim' as const,
+          verificationSource: 'server_reviewer' as const,
+          externalVerificationStatus: 'reviewer_verified' as const,
+          decision: 'approved' as const,
+          verifiedBy: 'reviewer_1',
+          reviewedAt: '2026-11-02T00:00:00Z',
+          integrityHash: '',
+        },
+        {
+          id: 'ev_ok_org',
+          title: 'GOTS & USDA Organic Certificate',
+          type: 'organic_certificate' as const,
+          issuer: 'OTCO',
+          dateVerified: '2026-11-01',
+          status: 'verified' as const,
+          evidencePurpose: 'product_claim' as const,
+          verificationSource: 'external_registry' as const,
+          externalVerificationStatus: 'external_registry_verified' as const,
+          externalProviderName: 'usda_nop',
+          externalProviderRef: 'NOP-9988',
+          externalResponseAt: '2026-11-02T00:00:00Z',
+          decision: 'approved' as const,
+          verifiedBy: 'registry_bot',
+          reviewedAt: '2026-11-02T00:00:00Z',
+          integrityHash: '',
+        },
+        {
+          id: 'ev_ok_ft',
+          title: 'Fair Trade USA License',
+          type: 'fair_trade_doc' as const,
+          issuer: 'Fair Trade',
+          dateVerified: '2026-11-01',
+          status: 'verified' as const,
+          evidencePurpose: 'product_claim' as const,
+          verificationSource: 'server_reviewer' as const,
+          decision: 'approved' as const,
+          verifiedBy: 'reviewer_1',
+          reviewedAt: '2026-11-02T00:00:00Z',
+          integrityHash: '',
+        },
+        {
+          id: 'ev_ok_safety',
+          title: 'UL / CE / FCC Test Report',
+          type: 'lab_report' as const,
+          issuer: 'Underwriters Laboratories EU Declaration FCC Lab',
+          dateVerified: '2026-11-01',
+          status: 'verified' as const,
+          evidencePurpose: 'product_claim' as const,
+          verificationSource: 'server_reviewer' as const,
+          decision: 'approved' as const,
+          verifiedBy: 'reviewer_1',
+          reviewedAt: '2026-11-02T00:00:00Z',
+          integrityHash: '',
+        },
+        {
+          id: 'ev_ok_cosmetic',
+          title: 'Leaping Bunny Cruelty-Free & Dermatologist Clinical Test',
+          type: 'manufacturer_spec' as const,
+          issuer: 'Clinical Testing Lab',
+          dateVerified: '2026-11-01',
+          status: 'verified' as const,
+          evidencePurpose: 'product_claim' as const,
+          verificationSource: 'server_reviewer' as const,
+          decision: 'approved' as const,
+          verifiedBy: 'reviewer_1',
+          reviewedAt: '2026-11-02T00:00:00Z',
+          integrityHash: '',
+        },
+      ].map((doc) => ({
+        ...doc,
+        integrityHash: computeEvidenceIntegrityHash(wsId, baseClaimProd.id, doc),
+      }));
+
+      const trustedProd: Product = { ...baseClaimProd, evidenceDocuments: validDocs };
+      const validCtx = buildTrustedGtinVerificationContext(wsId, [trustedProd], null, []);
+      assert.equal(validCtx.verifiedClaimEvidenceByProductId?.get(trustedProd.id)?.length, 5);
+
+      const cleanAudit = executeCatalogAudit(
+        [trustedProd],
+        {
+          name: 'Cert Store',
+          domain: 'cert.example.com',
+          currency: 'USD',
+          skuCount: 1,
+          catalogCompletenessAvg: 80,
+          truthBoundaryStrictness: 'standard',
+          tier: 'Free Audit',
+          connectors: [],
+        },
+        [],
+        validCtx
+      );
+      assert.equal(
+        cleanAudit.findings.filter(
+          (f) => f.productId === trustedProd.id && f.ruleCode === 'RULE_UNVERIFIED_EVIDENCE_CLAIMS'
+        ).length,
+        0
+      );
+    });
   });
 });
+
