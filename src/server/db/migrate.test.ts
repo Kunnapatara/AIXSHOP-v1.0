@@ -1,10 +1,17 @@
 import test, { describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Pool } from 'pg';
-import { runMigrations, checkMigrationStatus } from './migrate';
+import {
+  runMigrations,
+  checkMigrationStatus,
+  computeMigrationChecksum,
+  getDefaultMigrationsDir,
+} from './migrate';
+import { getPostgresPoolConfig } from './index';
 
 interface TrackedClientRecord {
   id: number;
@@ -694,4 +701,325 @@ describe('Migration Runner Connection Safety & Poisoned Client Cleanup', () => {
       else process.env.DATABASE_URL = origUrl;
     }
   });
+});
+
+describe('Migration 020 Populated Shopify Provenance Backfill (Live PostgreSQL)', () => {
+  const hasLivePg = Boolean(process.env.DATABASE_URL || process.env.SQL_HOST || process.env.PGHOST);
+  const skipReason = hasLivePg
+    ? false
+    : 'Live PostgreSQL environment (DATABASE_URL / SQL_HOST / PGHOST) is not configured';
+
+  function copyMigrationSubset(targetDir: string, maxPrefix: number): string[] {
+    const sourceDir = getDefaultMigrationsDir();
+    const files = fs
+      .readdirSync(sourceDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort()
+      .filter((f) => {
+        const num = parseInt(f.slice(0, 3), 10);
+        return !Number.isNaN(num) && num >= 1 && num <= maxPrefix;
+      });
+    for (const file of files) {
+      fs.copyFileSync(path.join(sourceDir, file), path.join(targetDir, file));
+    }
+    return files;
+  }
+
+  async function createIsolatedSchemaPool(schemaName: string): Promise<{
+    adminPool: Pool;
+    isolatedPool: Pool;
+  }> {
+    const pgConfig = getPostgresPoolConfig();
+    assert.ok(pgConfig, 'Live PostgreSQL pool configuration must be available');
+    const adminPool = new Pool(pgConfig);
+    await adminPool.query(`CREATE SCHEMA "${schemaName}"`);
+
+    const isolatedPool = new Pool({
+      ...pgConfig,
+      options: `-c search_path=${schemaName}`,
+    });
+    const schemaCheck = await isolatedPool.query<{ schema: string }>('SELECT current_schema() AS schema');
+    assert.equal(
+      schemaCheck.rows[0]?.schema,
+      schemaName,
+      'Isolated test pool must execute strictly inside its disposable schema'
+    );
+    return { adminPool, isolatedPool };
+  }
+
+  test(
+    '16. Populated Shopify provenance backfill via Migration 020 preserves all records, exemptions, metadata, conflict rows, checksums, and idempotency',
+    { skip: skipReason },
+    async () => {
+      const schemaName = `aixshop_mig020_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const tempMigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aixshop-mig020-live-'));
+      const { adminPool, isolatedPool } = await createIsolatedSchemaPool(schemaName);
+
+      try {
+        // 1. Apply Migrations 001–019 in isolated schema (before 020 exists)
+        const files019 = copyMigrationSubset(tempMigDir, 19);
+        assert.equal(files019.length, 19, 'Expected exactly 19 pre-020 migration files');
+        const preRun = await runMigrations(isolatedPool, { migrationsDir: tempMigDir });
+        assert.equal(preRun.applied.length, 19);
+
+        // 2. Seed two distinct workspaces + representative populated Shopify provenance records
+        const wsA = 'ws_mig020_alpha';
+        const wsB = 'ws_mig020_beta';
+        await isolatedPool.query(
+          `INSERT INTO workspaces (id, name, slug) VALUES ($1, $2, $3), ($4, $5, $6)`,
+          [wsA, 'Alpha Shopify Store', 'alpha-mig020', wsB, 'Beta Shopify Store', 'beta-mig020']
+        );
+
+        const tsNormal = '2026-11-15T10:00:00.000Z';
+        const tsGift = '2026-11-16T11:15:00.000Z';
+        const tsConflict = '2026-11-17T12:30:00.000Z';
+        const tsBeta1 = '2026-11-18T08:45:00.000Z';
+        const tsBetaGift = '2026-11-19T09:05:00.000Z';
+
+        await isolatedPool.query(
+          `INSERT INTO shopify_product_provenance (
+            workspace_id, product_id, shop_domain, shopify_product_id, shopify_gid,
+            is_gift_card, source_type, shopify_updated_at, verified_at, created_at, updated_at
+          ) VALUES
+            ($1, 'prod_normal',   'alpha.myshopify.com', '1001', 'gid://shopify/Product/1001', FALSE, 'shopify_graphql_admin_api', '2026-11-15T10:00:00Z', $3, $3, $3),
+            ($1, 'prod_gift',     'alpha.myshopify.com', '1002', 'gid://shopify/Product/1002', TRUE,  'shopify_webhook',           NULL,                   $4, $4, $4),
+            ($1, 'prod_conflict', 'alpha.myshopify.com', '1003', 'gid://shopify/Product/1003', TRUE,  'shopify_graphql_admin_api', '2026-11-17T12:30:00Z', $5, $5, $5),
+            ($2, 'prod_b_1',      'beta.myshopify.com',  '2001', 'gid://shopify/Product/2001', FALSE, 'shopify_graphql_admin_api', '2026-11-18T08:45:00Z', $6, $6, $6),
+            ($2, 'prod_b_gift',   'beta.myshopify.com',  '2002', 'gid://shopify/Product/2002', TRUE,  'shopify_webhook',           NULL,                   $7, $7, $7)`,
+          [wsA, wsB, tsNormal, tsGift, tsConflict, tsBeta1, tsBetaGift]
+        );
+
+        // Pre-create product_provenance with a conflicting destination row to verify ON CONFLICT (workspace_id, product_id) DO NOTHING
+        await isolatedPool.query(`
+          CREATE TABLE IF NOT EXISTS product_provenance (
+            workspace_id VARCHAR(64) NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            product_id VARCHAR(64) NOT NULL,
+            platform VARCHAR(64) NOT NULL,
+            source_classification VARCHAR(64) NOT NULL,
+            external_product_id VARCHAR(255),
+            external_updated_at VARCHAR(64),
+            is_gift_card BOOLEAN NOT NULL DEFAULT FALSE,
+            is_virtual BOOLEAN NOT NULL DEFAULT FALSE,
+            is_downloadable BOOLEAN NOT NULL DEFAULT FALSE,
+            gtin_exempt BOOLEAN NOT NULL DEFAULT FALSE,
+            gtin_exempt_reason TEXT,
+            metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+            verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (workspace_id, product_id)
+          )
+        `);
+        await isolatedPool.query(
+          `INSERT INTO product_provenance (
+            workspace_id, product_id, platform, source_classification,
+            external_product_id, external_updated_at, is_gift_card, is_virtual,
+            is_downloadable, gtin_exempt, gtin_exempt_reason, metadata_json,
+            verified_at, created_at, updated_at
+          ) VALUES (
+            $1, 'prod_conflict', 'woocommerce', 'woocommerce_api',
+            'wc_sentinel_99', '2026-11-01T00:00:00Z', FALSE, TRUE,
+            TRUE, TRUE, 'Pre-existing Sentinel', '{"sentinel":true}'::jsonb,
+            '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'
+          )`,
+          [wsA]
+        );
+
+        // 3. Stage Migration 020 and execute through real runMigrations()
+        const files020 = copyMigrationSubset(tempMigDir, 20);
+        assert.ok(files020.includes('020_platform_neutral_provenance.sql'));
+        const sql020 = fs.readFileSync(path.join(tempMigDir, '020_platform_neutral_provenance.sql'), 'utf8');
+        const expectedChecksum020 = computeMigrationChecksum(sql020);
+
+        const run20 = await runMigrations(isolatedPool, { migrationsDir: tempMigDir });
+        assert.deepEqual(run20.applied, ['020_platform_neutral_provenance.sql']);
+        assert.equal(run20.alreadyApplied.length, 19);
+
+        // 4. Verify source shopify_product_provenance remains intact
+        const srcCountRes = await isolatedPool.query<{ cnt: string }>(
+          'SELECT COUNT(*)::text AS cnt FROM shopify_product_provenance'
+        );
+        assert.equal(Number(srcCountRes.rows[0].cnt), 5, 'Source shopify_product_provenance must stay untouched');
+
+        // 5. Verify destination product_provenance contents, mappings, conflict protection, and workspace isolation
+        const destRes = await isolatedPool.query<{
+          workspace_id: string;
+          product_id: string;
+          platform: string;
+          source_classification: string;
+          external_product_id: string | null;
+          external_updated_at: string | null;
+          is_gift_card: boolean;
+          is_virtual: boolean;
+          is_downloadable: boolean;
+          gtin_exempt: boolean;
+          gtin_exempt_reason: string | null;
+          metadata_json: Record<string, any>;
+          verified_at: Date;
+          created_at: Date;
+          updated_at: Date;
+        }>('SELECT * FROM product_provenance ORDER BY workspace_id ASC, product_id ASC');
+
+        assert.equal(destRes.rows.length, 5, 'Expected 4 backfilled rows + 1 preserved conflict row');
+        const byKey = new Map(destRes.rows.map((r) => [`${r.workspace_id}:${r.product_id}`, r]));
+
+        // Normal non-exempt product in wsA
+        const rowNormal = byKey.get(`${wsA}:prod_normal`)!;
+        assert.ok(rowNormal);
+        assert.equal(rowNormal.platform, 'shopify');
+        assert.equal(rowNormal.source_classification, 'shopify_oauth');
+        assert.equal(rowNormal.external_product_id, '1001');
+        assert.equal(rowNormal.external_updated_at, '2026-11-15T10:00:00Z');
+        assert.equal(rowNormal.is_gift_card, false);
+        assert.equal(rowNormal.is_virtual, false);
+        assert.equal(rowNormal.is_downloadable, false);
+        assert.equal(rowNormal.gtin_exempt, false);
+        assert.equal(rowNormal.gtin_exempt_reason, null);
+        assert.deepEqual(rowNormal.metadata_json, {
+          shopDomain: 'alpha.myshopify.com',
+          shopifyGid: 'gid://shopify/Product/1001',
+          sourceType: 'shopify_graphql_admin_api',
+        });
+        assert.equal(rowNormal.verified_at.toISOString(), tsNormal);
+        assert.equal(rowNormal.created_at.toISOString(), tsNormal);
+        assert.equal(rowNormal.updated_at.toISOString(), tsNormal);
+
+        // GTIN-exempt gift card in wsA with NULL shopify_updated_at & webhook sourceType
+        const rowGift = byKey.get(`${wsA}:prod_gift`)!;
+        assert.ok(rowGift);
+        assert.equal(rowGift.platform, 'shopify');
+        assert.equal(rowGift.source_classification, 'shopify_oauth');
+        assert.equal(rowGift.external_product_id, '1002');
+        assert.equal(rowGift.external_updated_at, null);
+        assert.equal(rowGift.is_gift_card, true);
+        assert.equal(rowGift.is_virtual, false);
+        assert.equal(rowGift.is_downloadable, false);
+        assert.equal(rowGift.gtin_exempt, true);
+        assert.equal(rowGift.gtin_exempt_reason, 'Shopify Admin Gift Card');
+        assert.deepEqual(rowGift.metadata_json, {
+          shopDomain: 'alpha.myshopify.com',
+          shopifyGid: 'gid://shopify/Product/1002',
+          sourceType: 'shopify_webhook',
+        });
+        assert.equal(rowGift.verified_at.toISOString(), tsGift);
+
+        // Conflicting destination row must NOT be overwritten (ON CONFLICT DO NOTHING)
+        const rowConflict = byKey.get(`${wsA}:prod_conflict`)!;
+        assert.ok(rowConflict);
+        assert.equal(rowConflict.platform, 'woocommerce');
+        assert.equal(rowConflict.source_classification, 'woocommerce_api');
+        assert.equal(rowConflict.external_product_id, 'wc_sentinel_99');
+        assert.equal(rowConflict.is_virtual, true);
+        assert.equal(rowConflict.is_downloadable, true);
+        assert.equal(rowConflict.gtin_exempt, true);
+        assert.equal(rowConflict.gtin_exempt_reason, 'Pre-existing Sentinel');
+        assert.deepEqual(rowConflict.metadata_json, { sentinel: true });
+
+        // Workspace B isolation and parity
+        const wsBRows = destRes.rows.filter((r) => r.workspace_id === wsB);
+        assert.equal(wsBRows.length, 2);
+        const rowBeta1 = byKey.get(`${wsB}:prod_b_1`)!;
+        assert.equal(rowBeta1.external_product_id, '2001');
+        assert.equal(rowBeta1.gtin_exempt, false);
+        assert.equal(rowBeta1.metadata_json.shopDomain, 'beta.myshopify.com');
+        const rowBetaGift = byKey.get(`${wsB}:prod_b_gift`)!;
+        assert.equal(rowBetaGift.external_product_id, '2002');
+        assert.equal(rowBetaGift.gtin_exempt, true);
+        assert.equal(rowBetaGift.gtin_exempt_reason, 'Shopify Admin Gift Card');
+        assert.equal(rowBetaGift.metadata_json.sourceType, 'shopify_webhook');
+
+        // 6. Verify schema_migrations checksum + repeated run idempotency + checkMigrationStatus
+        const migRowRes = await isolatedPool.query<{ id: string; checksum: string; checksum_verified_at: Date | null }>(
+          'SELECT id, checksum, checksum_verified_at FROM schema_migrations WHERE id = $1',
+          ['020_platform_neutral_provenance.sql']
+        );
+        assert.equal(migRowRes.rows.length, 1);
+        assert.equal(migRowRes.rows[0].checksum, expectedChecksum020);
+        assert.ok(migRowRes.rows[0].checksum_verified_at instanceof Date);
+
+        const repeatRun = await runMigrations(isolatedPool, { migrationsDir: tempMigDir });
+        assert.deepEqual(repeatRun.applied, [], 'Second runMigrations must be idempotent');
+        assert.equal(repeatRun.alreadyApplied.length, 20);
+        assert.ok(repeatRun.verifiedChecksums.includes('020_platform_neutral_provenance.sql'));
+
+        const countAfterRepeat = await isolatedPool.query<{ cnt: string }>(
+          'SELECT COUNT(*)::text AS cnt FROM product_provenance'
+        );
+        assert.equal(Number(countAfterRepeat.rows[0].cnt), 5, 'Idempotent re-run must not duplicate rows');
+
+        const status = await checkMigrationStatus(isolatedPool, { migrationsDir: tempMigDir });
+        assert.equal(status.isUpToDate, true);
+        assert.equal(status.integrityVerified, true);
+        assert.deepEqual(status.pendingMigrations, []);
+        assert.deepEqual(status.checksumMismatches, []);
+        assert.equal(status.appliedCount, 20);
+      } finally {
+        fs.rmSync(tempMigDir, { recursive: true, force: true });
+        await isolatedPool.end().catch(() => {});
+        await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`).catch(() => {});
+        await adminPool.end().catch(() => {});
+      }
+    }
+  );
+
+  test(
+    '17. Migration 020 failure rollback in isolated PostgreSQL schema leaves no partial DDL or schema_migrations entry',
+    { skip: skipReason },
+    async () => {
+      const schemaName = `aixshop_mig020_rb_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const tempMigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aixshop-mig020-rb-'));
+      const { adminPool, isolatedPool } = await createIsolatedSchemaPool(schemaName);
+
+      try {
+        copyMigrationSubset(tempMigDir, 19);
+        await runMigrations(isolatedPool, { migrationsDir: tempMigDir });
+
+        await isolatedPool.query(
+          `INSERT INTO workspaces (id, name, slug) VALUES ('ws_rb', 'Rollback Shop', 'rb-shop')`
+        );
+        await isolatedPool.query(
+          `INSERT INTO shopify_product_provenance (
+            workspace_id, product_id, shop_domain, shopify_product_id, shopify_gid, is_gift_card, source_type
+          ) VALUES ('ws_rb', 'prod_rb', 'rb.myshopify.com', '3001', 'gid://shopify/Product/3001', TRUE, 'shopify_graphql_admin_api')`
+        );
+
+        const real020 = fs.readFileSync(
+          path.join(getDefaultMigrationsDir(), '020_platform_neutral_provenance.sql'),
+          'utf8'
+        );
+        fs.writeFileSync(
+          path.join(tempMigDir, '020_platform_neutral_provenance.sql'),
+          `${real020}\n-- Deliberate post-backfill failure to verify transactional DDL/DML rollback\nINSERT INTO missing_rollback_sentinel_table VALUES (1);\n`,
+          'utf8'
+        );
+
+        await assert.rejects(
+          () => runMigrations(isolatedPool, { migrationsDir: tempMigDir }),
+          (err: any) => {
+            assert.match(err.message, /missing_rollback_sentinel_table/);
+            assert.equal(err.migrationDiagnostics?.transactionCommit, 'rolled_back');
+            return true;
+          }
+        );
+
+        const tableExistsRes = await isolatedPool.query<{ exists: boolean }>(`
+          SELECT EXISTS (
+            SELECT FROM information_schema.tables
+            WHERE table_schema = current_schema() AND table_name = 'product_provenance'
+          ) AS "exists"
+        `);
+        assert.equal(tableExistsRes.rows[0]?.exists, false, 'PostgreSQL rollback must revert product_provenance DDL');
+
+        const migRecordRes = await isolatedPool.query(
+          `SELECT id FROM schema_migrations WHERE id = '020_platform_neutral_provenance.sql'`
+        );
+        assert.equal(migRecordRes.rows.length, 0, 'Failed migration 020 must not be recorded in schema_migrations');
+      } finally {
+        fs.rmSync(tempMigDir, { recursive: true, force: true });
+        await isolatedPool.end().catch(() => {});
+        await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`).catch(() => {});
+        await adminPool.end().catch(() => {});
+      }
+    }
+  );
 });

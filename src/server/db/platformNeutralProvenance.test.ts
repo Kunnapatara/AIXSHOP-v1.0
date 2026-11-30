@@ -36,6 +36,18 @@ describe('Phase 1 Workstream A — Platform-Neutral Provenance & Migration 020',
     assert.ok(sql.includes('gtin_exempt BOOLEAN NOT NULL DEFAULT FALSE'));
     assert.ok(sql.includes('FROM shopify_product_provenance'));
     assert.ok(sql.includes('ON CONFLICT (workspace_id, product_id) DO NOTHING'));
+
+    const ciWorkflowPath = path.resolve(process.cwd(), '.github/workflows/ci.yml');
+    const ciWorkflow = fs.readFileSync(ciWorkflowPath, 'utf8');
+    assert.ok(
+      ciWorkflow.includes('name: Apply PostgreSQL migrations 001-020'),
+      'CI workflow must label the PostgreSQL migration step 001-020'
+    );
+    assert.equal(
+      ciWorkflow.includes('Apply PostgreSQL migrations 001-019'),
+      false,
+      'CI workflow must not carry stale 001-019 migration step label'
+    );
   });
 
   it('supports MemoryRepository product_provenance CRUD, Shopify mirroring, pruning, audit loading, and webhook rollback', async () => {
