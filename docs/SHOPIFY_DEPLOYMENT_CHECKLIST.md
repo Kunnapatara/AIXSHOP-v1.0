@@ -69,8 +69,9 @@ STRIPE_PRICE_STARTER="price_starter_..."
 STRIPE_PRICE_GROWTH="price_growth_..."
 STRIPE_PRICE_ENTERPRISE="price_enterprise_..."
 
-# Transactional Email / Password Reset & Billing Lifecycle SMTP (Optional in dev, required in production)
+# Transactional Email / Account Verification, Password Reset & Billing Lifecycle SMTP (Optional in dev, required in production)
 PASSWORD_RESET_TOKEN_TTL_MINUTES="30"
+REQUIRE_EMAIL_VERIFICATION_FOR_BILLING="false"
 SMTP_HOST="smtp.example.com"
 SMTP_PORT="587"
 SMTP_SECURE="false"
@@ -78,6 +79,8 @@ SMTP_STARTTLS="true"
 SMTP_USER="<smtp_username>"
 SMTP_PASS="<smtp_password>"
 SMTP_FROM="AIXSHOP <noreply@your-domain.com>"
+SUPPORT_EMAIL="support@your-domain.com"
+SMTP_EHLO_DOMAIN="your-domain.com"
 SMTP_REJECT_UNAUTHORIZED="true"
 
 # Server-Owned GTIN Exemption Compliance Reviewer Secret (min 32 chars when reviewer API is enabled)
@@ -115,6 +118,7 @@ Expected schema elements:
 - `workspace_operation_leases`: DB-backed workspace concurrency leases (`shopify_sync`, `demo_migrate`, etc.) enforcing `409 OPERATION_IN_PROGRESS` across multi-instance pods (Migration `014`).
 - `evidence_documents`, `evidence_review_audit_log`, & `shopify_product_provenance`: Server-controlled verification defaults (`status = 'pending'`, `verification_source`, `integrity_hash`), immutable review audit history, and synced Shopify `isGiftCard` provenance (Migration `015`).
 - `stores` & `products`: Traceable `source_classification`, `source_origin`, `acquisition_method`, `website_url`, `shopify_connected`, and `shopify_shop_domain` fields separating general merchant websites from authenticated Shopify OAuth connections and removing unbacked synthetic `.myshopify.com` defaults (Migration `016`).
+- `email_verification_tokens`, `users.email_verified_at`, `shopify_compliance_events`, & `shopify_webhook_events.next_retry_at`: Single-use SHA-256 account email verification ledger, idempotent Shopify GDPR compliance webhook ledger (`customers/data_request`, `customers/redact`, `shop/redact`), and exponential webhook retry backoff tracking (Migration `021`).
 
 ### Authentication, Commercial Model & SKU Quota Semantics
 
@@ -151,11 +155,16 @@ AIXSHOP v1.0 implements a multi-instance distributed refresh lock:
 
 ## 6. Webhook Setup & Live Verification
 
-AIXSHOP registers four mandatory webhook subscriptions via Admin GraphQL:
+AIXSHOP registers four workspace webhook subscriptions via Admin GraphQL:
 1. `PRODUCTS_CREATE`
 2. `PRODUCTS_UPDATE`
 3. `PRODUCTS_DELETE`
 4. `APP_UNINSTALLED`
+
+And exposes mandatory Shopify App Store GDPR compliance webhook endpoints (HMAC-SHA256 verified over raw bytes, configured in Shopify Partner Dashboard):
+1. `POST /api/shopify/webhooks/customers/data_request` (`customers/data_request`)
+2. `POST /api/shopify/webhooks/customers/redact` (`customers/redact`)
+3. `POST /api/shopify/webhooks/shop/redact` (`shop/redact`)
 
 ### Webhook Verification Workflow:
 1. In Settings > Connectors > Shopify:
@@ -189,7 +198,7 @@ AIXSHOP registers four mandatory webhook subscriptions via Admin GraphQL:
 | **AI Visibility Monitoring** | `DATA_SOURCE_NOT_CONNECTED` empty state & CSV ingestion deduplication | `visibilityRoutes.ts` / `AiVisibilityPage.tsx` / `workstreams.test.ts` | **PASS** |
 | **Billing & Stale Event Recovery** | Stripe webhook idempotency & >5m `processing` lock reclaim | `billingService.ts` / `postgresRepository.ts` / `workstreams.test.ts` | **PASS** |
 | **Real Shopify Store Live OAuth** | Live Admin GraphQL exchange with Shopify | Live merchant install flow | **BLOCKED — AWAITING CREDENTIALS** (Requires live Shopify store & partner app secrets) |
-| **Live PostgreSQL Production DB** | Production Cloud SQL instance (Migrations 001–019) | `DATABASE_URL` provisioned | **BLOCKED — AWAITING CREDENTIALS** (Passes via MemoryRepository & Postgres mock suite in dev/test) |
+| **Live PostgreSQL Production DB** | Production Cloud SQL instance (Migrations 001–021) | `DATABASE_URL` provisioned | **BLOCKED — AWAITING CREDENTIALS** (Passes via MemoryRepository & Postgres mock suite in dev/test) |
 
 ---
 
@@ -197,7 +206,7 @@ AIXSHOP registers four mandatory webhook subscriptions via Admin GraphQL:
 
 ### Pre-Deployment Preflight Gate
 1. Run `npm run config:check -- --strict` in the target Staging/Production environment to verify without logging secret values that `DATABASE_URL`, `APP_URL`, `SHOPIFY_TOKEN_ENCRYPTION_KEY`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `SHOPIFY_*` URLs, `TRUST_PROXY`, and `AUTH_RATE_LIMIT_FAILURE_MODE` are valid.
-2. Execute forward-only PostgreSQL migrations (`001..019`) before shifting traffic:
+2. Execute forward-only PostgreSQL migrations (`001..021`) before shifting traffic:
    ```bash
    npm run db:migrate
    npm run db:status
@@ -207,17 +216,17 @@ AIXSHOP registers four mandatory webhook subscriptions via Admin GraphQL:
 ### Reverse Proxy, TLS, Cookie & CORS Rules
 - **HTTPS Termination & Proxy**: Set `TRUST_PROXY="1"` behind Cloud Run / managed load balancers (never bare `"true"` in production). All public traffic (`APP_URL`, `SHOPIFY_APP_URL`, `ALLOWED_APP_ORIGINS`) must terminate TLS (`https://`).
 - **Session Cookies**: `aixshop_session` is issued `HttpOnly`, `SameSite=Lax`, and `Secure` (`NODE_ENV=production`). Browser API clients remain cookie-only without `Authorization: Bearer` tokens or hardcoded credentials.
-- **CSRF & Origin Validation**: State-changing endpoints enforce `Origin` / `Referer` matching trusted origins (`APP_URL` + `ALLOWED_APP_ORIGINS`) plus `X-Requested-With: XMLHttpRequest`, except webhook ingress routes (`/api/billing/webhook`, `/api/shopify/webhooks`) which require cryptographic HMAC signatures over raw request bytes.
-- **Referrer Privacy**: All server responses include `Referrer-Policy: no-referrer` so password-reset URL fragments (`/#reset_token=...`) never leak via outbound links.
+- **CSRF & Origin Validation**: State-changing endpoints enforce `Origin` / `Referer` matching trusted origins (`APP_URL` + `ALLOWED_APP_ORIGINS`) plus `X-Requested-With: XMLHttpRequest`, except webhook ingress routes (`/api/billing/webhook`, `/api/shopify/webhooks`, `/api/shopify/webhooks/customers/*`, `/api/shopify/webhooks/shop/redact`) which require cryptographic HMAC signatures over raw request bytes.
+- **Referrer Privacy**: All server responses include `Referrer-Policy: no-referrer` so password-reset and email-verification URL fragments (`/#reset_token=...`, `/#verify_email_token=...`) never leak via outbound links.
 
 ### Health & Readiness Probes
 - **Liveness**: `GET /api/health/live` -> `200 OK` (Node event loop responsive).
-- **Readiness**: `GET /api/health/ready` -> `200 OK` only when PostgreSQL connectivity passes, migrations `001..019` schema checks pass, and `validateProductionConfig().valid` is `true` in production (`503` otherwise).
+- **Readiness**: `GET /api/health/ready` -> `200 OK` only when PostgreSQL connectivity passes, migrations `001..021` schema checks pass, and `validateProductionConfig().valid` is `true` in production (`503` otherwise).
 
 ### Safe Rollback Procedure
-1. Migrations `001..019` are strictly **forward-only** (additive columns/tables and constraint hardening). Never drop tables, delete `schema_migrations` entries, or reset databases on rollback.
+1. Migrations `001..021` are strictly **forward-only** (additive columns/tables and constraint hardening). Never drop tables, delete `schema_migrations` entries, or reset databases on rollback.
 2. To roll back an application release cleanly:
    - Shift load balancer / Cloud Run revision traffic back to the prior known-good container digest while preserving the forward-migrated database schema.
    - Do **not** replay modified SQL migration files; `npm run db:status` verifies SHA-256 checksums and fails closed on drift.
-   - If webhook deliveries backed up during an incident, inspect and replay retryable events cleanly using `npm run billing:recover`.
+   - If webhook deliveries backed up during an incident, inspect and replay retryable events cleanly using `npm run billing:recover` or `POST /api/shopify/webhooks/recover`.
 

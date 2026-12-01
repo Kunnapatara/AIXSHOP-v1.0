@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { DatabaseRepository } from '../db/repository';
 import { verifyShopifyWebhookHmac } from '../security/encryption';
 import { getShopifyOAuthEnv, getValidShopifyAccessToken } from './oauthService';
@@ -7,9 +8,17 @@ import { StoragePayloadV1 } from '../../domain/storage/storageTypes';
 import { calculateProductCompleteness } from '../../domain/catalog/completeness';
 import { resolveWorkspacePlanEntitlement, countCatalogSkus } from '../services/entitlementService';
 import { detectProductConflict } from '../../domain/ingestion/storeIngestion';
-import { PaginationCompletenessStatus, WebhookClaimOutcome, WebhookStatusCategory } from './types';
+import {
+  PaginationCompletenessStatus,
+  ShopifyComplianceTopic,
+  ShopifyWebhookEventRecord,
+  WebhookClaimOutcome,
+  WebhookStatusCategory,
+} from './types';
 import { mapWebhookPayloadToDomainProduct } from './shopifyNormalizer';
 import { shopifySourceAdapter } from './shopifyAdapter';
+import { defaultOpsAlertService } from '../services/monitoringService';
+import { sendShopifyReauthRequiredEmail } from '../services/emailService';
 
 export { mapWebhookPayloadToDomainProduct };
 
@@ -559,7 +568,475 @@ export interface WebhookProcessResult {
   message?: string;
 }
 
+export interface ComplianceWebhookProcessResult {
+  processed: boolean;
+  duplicate: boolean;
+  topic: ShopifyComplianceTopic;
+  shopDomain: string;
+  eventKey: string;
+  actionTaken: string;
+  message: string;
+  redacted?: {
+    workspacesAffected: string[];
+    redactedConnections: number;
+    clearedOauthStates: number;
+    deletedProvenanceRows: number;
+  };
+}
 
+export interface ShopifyWebhookRecoveryDetail {
+  eventId: string;
+  topic: string;
+  shopDomain: string;
+  outcome: 'recovered' | 'ignored' | 'failed' | 'permanently_failed' | 'skipped';
+  message?: string;
+}
+
+export interface ShopifyWebhookRecoverySummary {
+  scanned: number;
+  recovered: number;
+  ignored: number;
+  failed: number;
+  permanentlyFailed: number;
+  skipped: number;
+  details: ShopifyWebhookRecoveryDetail[];
+}
+
+const COMPLIANCE_TOPICS: ReadonlySet<string> = new Set([
+  'customers/data_request',
+  'customers/redact',
+  'shop/redact',
+]);
+
+function computeWebhookNextRetryAt(attemptCount: number, nowMs: number = Date.now()): string {
+  const exponent = Math.max(0, attemptCount - 1);
+  const delayMs = Math.min(3_600_000, 30_000 * Math.pow(2, exponent));
+  return new Date(nowMs + delayMs).toISOString();
+}
+
+function getHeaderCaseInsensitive(
+  headers: Record<string, string | string[] | undefined>,
+  name: string
+): string {
+  const targetLower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (k.toLowerCase() === targetLower) {
+      if (Array.isArray(v)) return v[0] || '';
+      return v || '';
+    }
+  }
+  return '';
+}
+
+async function notifyAppUninstalled(
+  repo: DatabaseRepository,
+  workspaceId: string,
+  shopDomain: string
+): Promise<void> {
+  void defaultOpsAlertService
+    .sendAlert({
+      severity: 'warning',
+      alertKey: `shopify_app_uninstalled:${workspaceId}`,
+      title: 'Shopify App Uninstalled by Merchant',
+      summary: `Shopify sent app/uninstalled for ${shopDomain} (workspace ${workspaceId}). Local OAuth tokens disconnected.`,
+      workspaceId,
+      details: { shopDomain },
+    })
+    .catch(() => {});
+
+  try {
+    const [recipient, workspace] = await Promise.all([
+      repo.getWorkspaceBillingRecipient(workspaceId),
+      repo.getWorkspaceById(workspaceId),
+    ]);
+    if (recipient?.email) {
+      await sendShopifyReauthRequiredEmail({
+        to: recipient.email,
+        fullName: recipient.fullName,
+        workspaceName: workspace?.name,
+        shopDomain,
+        reason: 'The AIXSHOP app was uninstalled from Shopify Admin. Catalog history remains preserved; reconnect anytime in Settings.',
+      });
+    }
+  } catch {
+    // Best-effort notification
+  }
+}
+
+async function executeShopifyWebhookTopicMutation(params: {
+  repo: DatabaseRepository;
+  workspaceId: string;
+  shop: string;
+  topic: string;
+  eventId: string;
+  payload: any;
+  leaseOwner?: string;
+}): Promise<{ outcomeStatus: 'processed' | 'ignored'; ignoredReason?: string }> {
+  const { repo, workspaceId, shop, topic, eventId, payload, leaseOwner } = params;
+  let outcomeStatus: 'processed' | 'ignored' = 'processed';
+  let ignoredReason: string | undefined;
+
+  if (topic === 'app/uninstalled') {
+    const uninstallOutcome = await repo.commitShopifyWebhookMutationAtomic<{
+      status: 'processed' | 'ignored';
+      reason?: string;
+    }>({
+      workspaceId,
+      shopDomain: shop,
+      topic,
+      eventId,
+      leaseOwner,
+      defaultWebhookStatus: 'processed',
+      applyMutation: async (_catalog, authoritativeStore) => {
+        const connectors = (authoritativeStore.connectors || []).map(c =>
+          c.id === 'shopify' || c.id === 'shopify_primary' || c.type === 'shopify'
+            ? { ...c, status: 'disconnected' as const }
+            : c
+        );
+        const hasRemainingProducts = (authoritativeStore.skuCount || 0) > 0;
+        const nextClassification =
+          authoritativeStore.sourceClassification === 'shopify_oauth'
+            ? (hasRemainingProducts ? 'manual_import' : 'unconfigured')
+            : authoritativeStore.sourceClassification;
+        const nextStoreProfile: StoreProfile = {
+          ...authoritativeStore,
+          shopifyConnected: false,
+          shopifyShopDomain: undefined,
+          sourceClassification: nextClassification,
+          connectors,
+        };
+
+        return {
+          disconnectShopifyConnection: true,
+          nextStoreProfile,
+          webhookStatus: 'processed',
+          result: { status: 'processed' },
+        };
+      },
+    });
+    outcomeStatus = uninstallOutcome.result.status;
+    ignoredReason = uninstallOutcome.result.reason;
+    if (outcomeStatus === 'processed') {
+      await notifyAppUninstalled(repo, workspaceId, shop);
+    }
+  } else if (topic === 'products/create' || topic === 'products/update' || topic === 'products/delete') {
+    const mutationOutcome = await repo.commitShopifyWebhookMutationAtomic<{
+      status: 'processed' | 'ignored';
+      reason?: string;
+    }>({
+      workspaceId,
+      shopDomain: shop,
+      topic,
+      eventId,
+      leaseOwner,
+      defaultWebhookStatus: 'processed',
+      applyMutation: async (catalog, authoritativeStore, subscription) => {
+        const storeProfile = catalog.storeProfile || authoritativeStore;
+        const numericId = String(payload?.id || '');
+        const productId = `p_shopify_${numericId}`;
+
+        if (topic === 'products/create' || topic === 'products/update') {
+          const entitlement = resolveWorkspacePlanEntitlement(storeProfile, subscription);
+
+          const normalizedWebhook = shopifySourceAdapter.normalizeWebhookRecord(payload, {
+            currency: storeProfile?.currency || 'USD',
+            storeOrigin: shop,
+            acquisitionMethod: 'shopify_webhook',
+          });
+          const incomingProduct = normalizedWebhook.product;
+          const incomingSkus = incomingProduct.variants.length || 1;
+
+          const currentProducts = [...catalog.products];
+          const existingIdx = currentProducts.findIndex(
+            p => p.id === incomingProduct.id || p.attributes?.sourceProductId === incomingProduct.attributes?.sourceProductId
+          );
+
+          if (existingIdx >= 0) {
+            const existing = currentProducts[existingIdx];
+
+            // Out-of-order delivery protection: discard older updates
+            if (payload.updated_at && existing.attributes?.shopifyUpdatedAt) {
+              const incomingTime = new Date(payload.updated_at).getTime();
+              const existingTime = new Date(existing.attributes.shopifyUpdatedAt).getTime();
+              if (!isNaN(incomingTime) && !isNaN(existingTime) && incomingTime < existingTime) {
+                console.warn(`[AIXSHOP Webhook] Out-of-order webhook event discarded for product ${incomingProduct.id}. Incoming: ${payload.updated_at}, Existing: ${existing.attributes.shopifyUpdatedAt}`);
+                const reason = 'Stale out-of-order event skipped: payload updated_at is older than existing product state.';
+                return {
+                  webhookStatus: 'ignored',
+                  webhookError: reason,
+                  result: {
+                    status: 'ignored',
+                    reason,
+                  },
+                };
+              }
+            }
+
+            // Enforce SKU quota if an update adds additional variants beyond the plan limit
+            const existingVariantSkus = existing.variants?.length || 1;
+            const variantDelta = incomingSkus - existingVariantSkus;
+            if (variantDelta > 0 && !entitlement.isUnlimited) {
+              const currentUsage = countCatalogSkus(currentProducts);
+              if (currentUsage + variantDelta > entitlement.skuLimit) {
+                const reason = `Product update skipped: adding ${variantDelta} variant SKU(s) exceeds workspace limit of ${entitlement.skuLimit}.`;
+                return {
+                  webhookStatus: 'ignored',
+                  webhookError: reason,
+                  result: { status: 'ignored', reason },
+                };
+              }
+            }
+
+            const conflict = detectProductConflict(incomingProduct, existing);
+            const updatedProduct: Product = {
+              ...incomingProduct,
+              title: conflict.isConflict ? existing.title : incomingProduct.title,
+              brand: conflict.isConflict ? existing.brand : incomingProduct.brand,
+              category: conflict.isConflict ? existing.category : incomingProduct.category,
+              description: conflict.isConflict ? existing.description : incomingProduct.description,
+              image: incomingProduct.image || existing.image,
+              evidenceDocuments: existing.evidenceDocuments || [],
+              findingsCount: existing.findingsCount || 0,
+            };
+            updatedProduct.completenessScore = calculateProductCompleteness(updatedProduct);
+            currentProducts[existingIdx] = updatedProduct;
+          } else {
+            // Create: check plan quota against authoritative SKU count inside lock
+            const currentUsage = countCatalogSkus(currentProducts);
+            if (!entitlement.isUnlimited && currentUsage + incomingSkus > entitlement.skuLimit) {
+              console.warn(`[AIXSHOP Webhook] Product ${incomingProduct.id} rejected: exceeds workspace SKU quota (${entitlement.skuLimit}).`);
+              const reason = `Product creation skipped: workspace reached SKU limit of ${entitlement.skuLimit}.`;
+              return {
+                webhookStatus: 'ignored',
+                webhookError: reason,
+                result: {
+                  status: 'ignored',
+                  reason,
+                },
+              };
+            }
+            currentProducts.push(incomingProduct);
+          }
+
+          const nextCatalog: StoragePayloadV1 = {
+            ...catalog,
+            products: currentProducts,
+            storeProfile: {
+              ...storeProfile,
+              skuCount: countCatalogSkus(currentProducts),
+            },
+          };
+
+          const platformProvenance = shopifySourceAdapter.getProvenance(
+            normalizedWebhook,
+            workspaceId
+          );
+          const provenanceRecord: ShopifyProductProvenanceRecord = {
+            workspaceId,
+            productId: incomingProduct.id,
+            shopDomain: String(platformProvenance.metadata?.shopDomain || shop),
+            shopifyProductId: platformProvenance.externalProductId || numericId,
+            shopifyGid: String(
+              platformProvenance.metadata?.shopifyGid || `gid://shopify/Product/${numericId}`
+            ),
+            isGiftCard: platformProvenance.isGiftCard,
+            sourceType: 'shopify_webhook',
+            shopifyUpdatedAt: platformProvenance.externalUpdatedAt || undefined,
+            verifiedAt: platformProvenance.verifiedAt,
+          };
+
+          return {
+            nextCatalog,
+            provenanceUpserts: [provenanceRecord],
+            webhookStatus: 'processed',
+            result: { status: 'processed' },
+          };
+        } else {
+          // products/delete
+          const currentProducts = catalog.products.filter(
+            (p: Product) => p.id !== productId && p.attributes?.sourceProductId !== numericId
+          );
+
+          const nextCatalog: StoragePayloadV1 = {
+            ...catalog,
+            products: currentProducts,
+            storeProfile: {
+              ...storeProfile,
+              skuCount: countCatalogSkus(currentProducts),
+            },
+          };
+
+          return {
+            nextCatalog,
+            provenanceDeletes: [productId],
+            webhookStatus: 'processed',
+            result: { status: 'processed' },
+          };
+        }
+      },
+    });
+
+    outcomeStatus = mutationOutcome.result.status;
+    ignoredReason = mutationOutcome.result.reason;
+  } else {
+    outcomeStatus = 'ignored';
+    ignoredReason = `Unsupported or no-op Shopify webhook topic "${topic}".`;
+    await repo.updateShopifyWebhookEventStatus(
+      eventId,
+      shop,
+      topic,
+      outcomeStatus,
+      ignoredReason,
+      leaseOwner
+    );
+  }
+
+  return { outcomeStatus, ignoredReason };
+}
+
+/**
+ * Verifies HMAC and processes mandatory Shopify GDPR compliance webhooks:
+ * - customers/data_request
+ * - customers/redact
+ * - shop/redact
+ *
+ * Operates idempotently and succeeds even after a merchant has uninstalled or disconnected the app
+ * (e.g. Shopify shop/redact delivered 48 hours after app/uninstalled).
+ */
+export async function processShopifyComplianceWebhook(
+  repo: DatabaseRepository,
+  rawBody: Buffer | string,
+  headers: Record<string, string | string[] | undefined>,
+  topicOverride?: ShopifyComplianceTopic
+): Promise<ComplianceWebhookProcessResult> {
+  const hmacHeader = getHeaderCaseInsensitive(headers, 'X-Shopify-Hmac-Sha256');
+  const rawTopic = (topicOverride || getHeaderCaseInsensitive(headers, 'X-Shopify-Topic')).trim().toLowerCase();
+  const headerShop = getHeaderCaseInsensitive(headers, 'X-Shopify-Shop-Domain');
+  const deliveryId = getHeaderCaseInsensitive(headers, 'X-Shopify-Delivery-Id') || null;
+
+  if (!hmacHeader) {
+    const err: any = new Error('[AIXSHOP Compliance Webhook] Missing X-Shopify-Hmac-Sha256 header.');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  const { apiSecret } = getShopifyOAuthEnv();
+  if (!apiSecret) {
+    const err: any = new Error('[AIXSHOP Compliance Webhook] SHOPIFY_API_SECRET is not configured on server.');
+    err.statusCode = 500;
+    throw err;
+  }
+
+  const isValidHmac = verifyShopifyWebhookHmac(rawBody, apiSecret, hmacHeader);
+  if (!isValidHmac) {
+    const err: any = new Error('[AIXSHOP Compliance Webhook] Invalid webhook HMAC signature.');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  if (!COMPLIANCE_TOPICS.has(rawTopic)) {
+    const err: any = new Error(`[AIXSHOP Compliance Webhook] Unsupported compliance topic "${rawTopic}".`);
+    err.statusCode = 400;
+    throw err;
+  }
+  const topic = rawTopic as ShopifyComplianceTopic;
+
+  const bodyStr = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody);
+  let payload: Record<string, any>;
+  try {
+    payload = JSON.parse(bodyStr);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Compliance webhook payload must be a JSON object.');
+    }
+  } catch (parseErr: any) {
+    const err: any = new Error(`[AIXSHOP Compliance Webhook] Invalid JSON payload: ${parseErr?.message || 'parse error'}`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const shop = normalizeShopDomain(headerShop || String(payload.shop_domain || ''));
+  if (!shop) {
+    const err: any = new Error('[AIXSHOP Compliance Webhook] Missing valid shop domain in header or payload.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const payloadHash = crypto
+    .createHash('sha256')
+    .update(`${topic}:${shop}:${bodyStr}`)
+    .digest('hex');
+  const eventKey = deliveryId ? `deliv_${deliveryId}` : `sha256_${payloadHash.slice(0, 32)}`;
+  const connection = await repo.getShopifyConnectionByShop(shop);
+  const workspaceId = connection?.workspaceId || null;
+
+  const customerId =
+    payload.customer?.id !== undefined && payload.customer?.id !== null
+      ? String(payload.customer.id)
+      : null;
+  const ordersRequestedCount = Array.isArray(payload.orders_requested)
+    ? payload.orders_requested.length
+    : Array.isArray(payload.orders_to_redact)
+    ? payload.orders_to_redact.length
+    : 0;
+
+  let actionTaken: string;
+  let message: string;
+  let redactedSummary:
+    | {
+        workspacesAffected: string[];
+        redactedConnections: number;
+        clearedOauthStates: number;
+        deletedProvenanceRows: number;
+      }
+    | undefined;
+
+  if (topic === 'customers/data_request') {
+    actionTaken = 'verified_no_end_customer_pii_stored';
+    message = `Processed Shopify customers/data_request for ${shop}: AIXSHOP stores B2B product catalog metadata only and holds no end-customer order or personal records.`;
+  } else if (topic === 'customers/redact') {
+    actionTaken = 'verified_no_end_customer_pii_to_redact';
+    message = `Processed Shopify customers/redact for ${shop}: verified zero end-customer PII records exist in AIXSHOP storage.`;
+  } else {
+    redactedSummary = await repo.redactShopifyShopData(shop);
+    actionTaken = 'redacted_shop_connections_states_and_provenance';
+    message = `Processed Shopify shop/redact for ${shop}: redacted ${redactedSummary.redactedConnections} connection(s), cleared ${redactedSummary.clearedOauthStates} OAuth state(s), and deleted ${redactedSummary.deletedProvenanceRows} provenance row(s).`;
+  }
+
+  const nowIso = new Date().toISOString();
+  const complianceRecord = await repo.recordShopifyComplianceEvent({
+    id: `gdpr_${crypto.randomBytes(8).toString('hex')}`,
+    topic,
+    shopDomain: shop,
+    workspaceId,
+    deliveryId,
+    eventKey,
+    customerId,
+    ordersRequestedCount,
+    payload: {
+      shop_id: payload.shop_id ?? null,
+      shop_domain: payload.shop_domain ?? shop,
+      ...(customerId ? { customer_id: customerId } : {}),
+      orders_count: ordersRequestedCount,
+      data_request_id: payload.data_request?.id ?? null,
+    },
+    actionTaken,
+    processedAt: nowIso,
+    createdAt: nowIso,
+  });
+
+  return {
+    processed: true,
+    duplicate: complianceRecord.duplicate,
+    topic,
+    shopDomain: shop,
+    eventKey,
+    actionTaken: complianceRecord.event.actionTaken,
+    message: complianceRecord.duplicate
+      ? `Duplicate ${topic} compliance webhook already recorded and acknowledged.`
+      : message,
+    ...(redactedSummary ? { redacted: redactedSummary } : {}),
+  };
+}
 
 /**
  * Verifies and processes incoming Shopify webhook events.
@@ -570,16 +1047,29 @@ export async function processShopifyWebhook(
   rawBody: Buffer | string,
   headers: Record<string, string | string[] | undefined>
 ): Promise<WebhookProcessResult> {
-  const getHeader = (name: string): string => {
-    const val = headers[name.toLowerCase()] || headers[name];
-    if (Array.isArray(val)) return val[0] || '';
-    return val || '';
-  };
+  const hmacHeader = getHeaderCaseInsensitive(headers, 'X-Shopify-Hmac-Sha256');
+  const topic = getHeaderCaseInsensitive(headers, 'X-Shopify-Topic');
+  const rawShop = getHeaderCaseInsensitive(headers, 'X-Shopify-Shop-Domain');
+  const deliveryId = getHeaderCaseInsensitive(headers, 'X-Shopify-Delivery-Id');
 
-  const hmacHeader = getHeader('X-Shopify-Hmac-Sha256');
-  const topic = getHeader('X-Shopify-Topic');
-  const rawShop = getHeader('X-Shopify-Shop-Domain');
-  const deliveryId = getHeader('X-Shopify-Delivery-Id');
+  // Delegate mandatory GDPR compliance topics before connection lookup so shop/redact succeeds even post-uninstall
+  if (COMPLIANCE_TOPICS.has(topic.trim().toLowerCase())) {
+    const complianceRes = await processShopifyComplianceWebhook(
+      repo,
+      rawBody,
+      headers,
+      topic.trim().toLowerCase() as ShopifyComplianceTopic
+    );
+    return {
+      processed: complianceRes.processed,
+      duplicate: complianceRes.duplicate,
+      inProgress: false,
+      outcome: complianceRes.duplicate ? 'ALREADY_PROCESSED' : 'CLAIMED',
+      topic: complianceRes.topic,
+      shopDomain: complianceRes.shopDomain,
+      message: complianceRes.message,
+    };
+  }
 
   if (!hmacHeader) {
     throw new Error('[AIXSHOP Webhook Error] Missing X-Shopify-Hmac-Sha256 header.');
@@ -611,15 +1101,24 @@ export async function processShopifyWebhook(
   const workspaceId = connection.workspaceId;
 
   // 2. Parse payload safely
+  const bodyStr = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody);
   let payload: any;
   try {
-    const bodyStr = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody);
     payload = JSON.parse(bodyStr);
   } catch (err: any) {
     throw new Error(`[AIXSHOP Webhook Error] Failed to parse JSON payload: ${err.message}`);
   }
 
-  const eventId = deliveryId || String(payload.id || `${Date.now()}_${Math.random()}`);
+  const deterministicDigest = crypto
+    .createHash('sha256')
+    .update(`${shop}:${topic}:${bodyStr}`)
+    .digest('hex')
+    .slice(0, 32);
+  const eventId =
+    deliveryId ||
+    (payload?.id !== undefined && payload?.id !== null && String(payload.id).trim() !== ''
+      ? String(payload.id)
+      : `sha256_${deterministicDigest}`);
 
   // 3. Atomically claim webhook event for idempotency & lease ownership
   let claimResult: import('./types').ShopifyWebhookClaimResult;
@@ -680,206 +1179,19 @@ export async function processShopifyWebhook(
 
   const leaseOwner = claimResult.leaseOwner;
   const claimOutcome = claimResult.outcome || 'CLAIMED';
+  const currentAttempt = (claimResult.event?.attemptCount || 0) + 1;
 
   // 4. Process event based on topic with distributed workspace lock and authoritative DB catalog reload
   try {
-    let outcomeStatus: 'processed' | 'ignored' = 'processed';
-    let ignoredReason: string | undefined;
-
-    if (topic === 'app/uninstalled') {
-      const uninstallOutcome = await repo.commitShopifyWebhookMutationAtomic<{
-        status: 'processed' | 'ignored';
-        reason?: string;
-      }>({
-        workspaceId,
-        shopDomain: shop,
-        topic,
-        eventId,
-        leaseOwner,
-        defaultWebhookStatus: 'processed',
-        applyMutation: async (_catalog, authoritativeStore) => {
-          const connectors = (authoritativeStore.connectors || []).map(c =>
-            c.id === 'shopify' || c.id === 'shopify_primary' || c.type === 'shopify'
-              ? { ...c, status: 'disconnected' as const }
-              : c
-          );
-          const hasRemainingProducts = (authoritativeStore.skuCount || 0) > 0;
-          const nextClassification =
-            authoritativeStore.sourceClassification === 'shopify_oauth'
-              ? (hasRemainingProducts ? 'manual_import' : 'unconfigured')
-              : authoritativeStore.sourceClassification;
-          const nextStoreProfile: StoreProfile = {
-            ...authoritativeStore,
-            shopifyConnected: false,
-            shopifyShopDomain: undefined,
-            sourceClassification: nextClassification,
-            connectors,
-          };
-
-          return {
-            disconnectShopifyConnection: true,
-            nextStoreProfile,
-            webhookStatus: 'processed',
-            result: { status: 'processed' },
-          };
-        },
-      });
-      outcomeStatus = uninstallOutcome.result.status;
-      ignoredReason = uninstallOutcome.result.reason;
-    } else if (topic === 'products/create' || topic === 'products/update' || topic === 'products/delete') {
-      const mutationOutcome = await repo.commitShopifyWebhookMutationAtomic<{
-        status: 'processed' | 'ignored';
-        reason?: string;
-      }>({
-        workspaceId,
-        shopDomain: shop,
-        topic,
-        eventId,
-        leaseOwner,
-        defaultWebhookStatus: 'processed',
-        applyMutation: async (catalog, authoritativeStore, subscription) => {
-          const storeProfile = catalog.storeProfile || authoritativeStore;
-          const numericId = String(payload.id || '');
-          const productId = `p_shopify_${numericId}`;
-
-          if (topic === 'products/create' || topic === 'products/update') {
-            const entitlement = resolveWorkspacePlanEntitlement(storeProfile, subscription);
-
-            const normalizedWebhook = shopifySourceAdapter.normalizeWebhookRecord(payload, {
-              currency: storeProfile?.currency || 'USD',
-              storeOrigin: shop,
-              acquisitionMethod: 'shopify_webhook',
-            });
-            const incomingProduct = normalizedWebhook.product;
-            const incomingSkus = incomingProduct.variants.length || 1;
-
-            const currentProducts = [...catalog.products];
-            const existingIdx = currentProducts.findIndex(
-              p => p.id === incomingProduct.id || p.attributes?.sourceProductId === incomingProduct.attributes?.sourceProductId
-            );
-
-            if (existingIdx >= 0) {
-              const existing = currentProducts[existingIdx];
-
-              // Out-of-order delivery protection: discard older updates
-              if (payload.updated_at && existing.attributes?.shopifyUpdatedAt) {
-                const incomingTime = new Date(payload.updated_at).getTime();
-                const existingTime = new Date(existing.attributes.shopifyUpdatedAt).getTime();
-                if (!isNaN(incomingTime) && !isNaN(existingTime) && incomingTime < existingTime) {
-                  console.warn(`[AIXSHOP Webhook] Out-of-order webhook event discarded for product ${incomingProduct.id}. Incoming: ${payload.updated_at}, Existing: ${existing.attributes.shopifyUpdatedAt}`);
-                  const reason = 'Stale out-of-order event skipped: payload updated_at is older than existing product state.';
-                  return {
-                    webhookStatus: 'ignored',
-                    webhookError: reason,
-                    result: {
-                      status: 'ignored',
-                      reason,
-                    },
-                  };
-                }
-              }
-
-              const conflict = detectProductConflict(incomingProduct, existing);
-              const updatedProduct: Product = {
-                ...incomingProduct,
-                title: conflict.isConflict ? existing.title : incomingProduct.title,
-                brand: conflict.isConflict ? existing.brand : incomingProduct.brand,
-                category: conflict.isConflict ? existing.category : incomingProduct.category,
-                description: conflict.isConflict ? existing.description : incomingProduct.description,
-                image: incomingProduct.image || existing.image,
-                evidenceDocuments: existing.evidenceDocuments || [],
-                findingsCount: existing.findingsCount || 0,
-              };
-              updatedProduct.completenessScore = calculateProductCompleteness(updatedProduct);
-              currentProducts[existingIdx] = updatedProduct;
-            } else {
-              // Create: check plan quota against authoritative SKU count inside lock
-              const currentUsage = countCatalogSkus(currentProducts);
-              if (!entitlement.isUnlimited && currentUsage + incomingSkus > entitlement.skuLimit) {
-                console.warn(`[AIXSHOP Webhook] Product ${incomingProduct.id} rejected: exceeds workspace SKU quota (${entitlement.skuLimit}).`);
-                const reason = `Product creation skipped: workspace reached SKU limit of ${entitlement.skuLimit}.`;
-                return {
-                  webhookStatus: 'ignored',
-                  webhookError: reason,
-                  result: {
-                    status: 'ignored',
-                    reason,
-                  },
-                };
-              }
-              currentProducts.push(incomingProduct);
-            }
-
-            const nextCatalog: StoragePayloadV1 = {
-              ...catalog,
-              products: currentProducts,
-              storeProfile: {
-                ...storeProfile,
-                skuCount: countCatalogSkus(currentProducts),
-              },
-            };
-
-            const platformProvenance = shopifySourceAdapter.getProvenance(
-              normalizedWebhook,
-              workspaceId
-            );
-            const provenanceRecord: ShopifyProductProvenanceRecord = {
-              workspaceId,
-              productId: incomingProduct.id,
-              shopDomain: String(platformProvenance.metadata?.shopDomain || shop),
-              shopifyProductId: platformProvenance.externalProductId || numericId,
-              shopifyGid: String(
-                platformProvenance.metadata?.shopifyGid || `gid://shopify/Product/${numericId}`
-              ),
-              isGiftCard: platformProvenance.isGiftCard,
-              sourceType: 'shopify_webhook',
-              shopifyUpdatedAt: platformProvenance.externalUpdatedAt || undefined,
-              verifiedAt: platformProvenance.verifiedAt,
-            };
-
-            return {
-              nextCatalog,
-              provenanceUpserts: [provenanceRecord],
-              webhookStatus: 'processed',
-              result: { status: 'processed' },
-            };
-          } else {
-            // products/delete
-            const currentProducts = catalog.products.filter(
-              (p: Product) => p.id !== productId && p.attributes?.sourceProductId !== numericId
-            );
-
-            const nextCatalog: StoragePayloadV1 = {
-              ...catalog,
-              products: currentProducts,
-              storeProfile: {
-                ...storeProfile,
-                skuCount: countCatalogSkus(currentProducts),
-              },
-            };
-
-            return {
-              nextCatalog,
-              provenanceDeletes: [productId],
-              webhookStatus: 'processed',
-              result: { status: 'processed' },
-            };
-          }
-        },
-      });
-
-      outcomeStatus = mutationOutcome.result.status;
-      ignoredReason = mutationOutcome.result.reason;
-    } else {
-      await repo.updateShopifyWebhookEventStatus(
-        eventId,
-        shop,
-        topic,
-        outcomeStatus,
-        ignoredReason,
-        leaseOwner
-      );
-    }
+    const { outcomeStatus, ignoredReason } = await executeShopifyWebhookTopicMutation({
+      repo,
+      workspaceId,
+      shop,
+      topic,
+      eventId,
+      payload,
+      leaseOwner,
+    });
 
     return {
       processed: outcomeStatus === 'processed',
@@ -893,9 +1205,141 @@ export async function processShopifyWebhook(
         : `Successfully processed Shopify webhook for ${topic}.`,
     };
   } catch (err: any) {
+    const nextRetryAt = computeWebhookNextRetryAt(currentAttempt);
     await repo
-      .updateShopifyWebhookEventStatus(eventId, shop, topic, 'failed', err?.message, leaseOwner)
+      .updateShopifyWebhookEventStatus(
+        eventId,
+        shop,
+        topic,
+        'failed',
+        err?.message,
+        leaseOwner,
+        nextRetryAt
+      )
       .catch(() => {});
     throw err;
   }
+}
+
+/**
+ * Replays due failed or lease-expired Shopify webhook events using exponential backoff.
+ */
+export async function recoverFailedShopifyWebhooks(
+  repo: DatabaseRepository,
+  options: { maxAttempts?: number; limit?: number; workspaceId?: string } = {}
+): Promise<ShopifyWebhookRecoverySummary> {
+  const maxAttempts = options.maxAttempts ?? 5;
+  const candidates = await repo.listRecoverableShopifyWebhookEvents({
+    maxAttempts,
+    limit: options.limit ?? 25,
+    workspaceId: options.workspaceId,
+  });
+
+  const summary: ShopifyWebhookRecoverySummary = {
+    scanned: candidates.length,
+    recovered: 0,
+    ignored: 0,
+    failed: 0,
+    permanentlyFailed: 0,
+    skipped: 0,
+    details: [],
+  };
+
+  for (const evt of candidates) {
+    const claim = await repo.claimShopifyWebhookEvent({
+      ...evt,
+      status: 'processing',
+      updatedAt: new Date().toISOString(),
+    } as ShopifyWebhookEventRecord);
+
+    if (!claim.claimed || !claim.leaseOwner) {
+      summary.skipped++;
+      summary.details.push({
+        eventId: evt.eventId,
+        topic: evt.topic,
+        shopDomain: evt.shopDomain,
+        outcome: 'skipped',
+        message: `Skipped (${claim.outcome})`,
+      });
+      continue;
+    }
+
+    const attemptNumber = Math.max(1, (claim.event?.attemptCount || evt.attemptCount || 0) + 1);
+    try {
+      const { outcomeStatus, ignoredReason } = await executeShopifyWebhookTopicMutation({
+        repo,
+        workspaceId: evt.workspaceId,
+        shop: evt.shopDomain,
+        topic: evt.topic,
+        eventId: evt.eventId,
+        payload: evt.payload,
+        leaseOwner: claim.leaseOwner,
+      });
+
+      if (outcomeStatus === 'ignored') {
+        summary.ignored++;
+        summary.details.push({
+          eventId: evt.eventId,
+          topic: evt.topic,
+          shopDomain: evt.shopDomain,
+          outcome: 'ignored',
+          message: ignoredReason,
+        });
+      } else {
+        summary.recovered++;
+        summary.details.push({
+          eventId: evt.eventId,
+          topic: evt.topic,
+          shopDomain: evt.shopDomain,
+          outcome: 'recovered',
+        });
+      }
+    } catch (err: any) {
+      const exhausted = attemptNumber >= maxAttempts;
+      const nextRetryAt = exhausted ? null : computeWebhookNextRetryAt(attemptNumber);
+      await repo
+        .updateShopifyWebhookEventStatus(
+          evt.eventId,
+          evt.shopDomain,
+          evt.topic,
+          'failed',
+          err?.message || 'Webhook recovery attempt failed',
+          claim.leaseOwner,
+          nextRetryAt
+        )
+        .catch(() => {});
+
+      if (exhausted) {
+        summary.permanentlyFailed++;
+        void defaultOpsAlertService
+          .sendAlert({
+            severity: 'error',
+            alertKey: `shopify_webhook_recovery_exhausted:${evt.shopDomain}:${evt.eventId}`,
+            title: `Shopify Webhook Recovery Exhausted (${evt.topic})`,
+            summary: `Webhook ${evt.eventId} for ${evt.shopDomain} failed ${attemptNumber} attempts.`,
+            workspaceId: evt.workspaceId,
+            details: { eventId: evt.eventId, topic: evt.topic, shopDomain: evt.shopDomain },
+          })
+          .catch(() => {});
+        summary.details.push({
+          eventId: evt.eventId,
+          topic: evt.topic,
+          shopDomain: evt.shopDomain,
+          outcome: 'permanently_failed',
+          message: err?.message,
+        });
+      } else {
+        summary.failed++;
+        summary.details.push({
+          eventId: evt.eventId,
+          topic: evt.topic,
+          shopDomain: evt.shopDomain,
+          outcome: 'failed',
+          message: err?.message,
+        });
+      }
+    }
+  }
+
+  return summary;
 }

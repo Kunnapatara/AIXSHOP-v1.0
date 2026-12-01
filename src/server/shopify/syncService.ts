@@ -167,10 +167,20 @@ async function executeSyncShopifyCatalog(
           continue;
         }
 
-        // Check if adding this product exceeds the plan SKU limit
-        if (!isUnlimited && currentUsage + variantCount > skuLimit) {
+        const rawNumericId = extractShopifyNumericId(rawNode.id);
+        const lookupId = `p_shopify_${rawNumericId}`;
+        const existingMatchBefore =
+          existingProductMap.get(lookupId) ||
+          existingProductMap.get(`shopify_${rawNumericId}`);
+        const existingSkuCount = existingMatchBefore
+          ? (existingMatchBefore.variants?.length || 1)
+          : 0;
+        const variantDelta = variantCount - existingSkuCount;
+
+        // Check if adding this new product (or extra variants on an existing product) exceeds plan SKU quota
+        if (variantDelta > 0 && !isUnlimited && currentUsage + variantDelta > skuLimit) {
           planLimitHit = true;
-          excludedSkusCount += variantCount;
+          excludedSkusCount += variantDelta;
           continue;
         }
 
@@ -202,6 +212,7 @@ async function executeSyncShopifyCatalog(
           };
           preservedProduct.completenessScore = calculateProductCompleteness(preservedProduct);
           mergedProducts.push(preservedProduct);
+          currentUsage += variantDelta;
         } else {
           mergedProducts.push(mappedProduct);
           currentUsage += variantCount;
@@ -254,6 +265,13 @@ async function executeSyncShopifyCatalog(
       hasNextPage = pageResult.hasNextPage;
       cursor = pageResult.endCursor;
       if (cursor) seenCursors.add(cursor);
+
+      if (planLimitHit) {
+        if (hasNextPage && !productTerminationReason) {
+          productTerminationReason = `Stopped fetching additional Shopify pages after reaching ${entitlement.tier} plan SKU quota (${skuLimit} SKUs).`;
+        }
+        break;
+      }
 
       if (hasNextPage && pageCount >= maxPages) {
         productCompletenessStatus = 'incomplete_page_limit';

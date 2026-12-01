@@ -698,6 +698,20 @@ export function validateProductionConfig(): ProductionConfigValidationResult {
     }
   }
 
+  // 10. Optional support & EHLO domain hygiene
+  const rawSupportEmail = process.env.SUPPORT_EMAIL?.trim() || '';
+  if (rawSupportEmail) {
+    const simpleEmailRe = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+    const supportDomain = rawSupportEmail.split('@')[1]?.toLowerCase() || '';
+    if (!simpleEmailRe.test(rawSupportEmail) || (isProd && (!supportDomain || supportDomain.endsWith('.local') || supportDomain === 'example.com' || supportDomain.endsWith('.example.com')))) {
+      missingOrInvalid.push('SUPPORT_EMAIL (valid non-local email address required)');
+    }
+  }
+  const rawEhloDomain = process.env.SMTP_EHLO_DOMAIN?.trim() || '';
+  if (rawEhloDomain && (/[\s\r\n]/.test(rawEhloDomain) || (isProd && rawEhloDomain.toLowerCase().endsWith('.local')))) {
+    missingOrInvalid.push('SMTP_EHLO_DOMAIN (valid non-local hostname required)');
+  }
+
   return {
     valid: missingOrInvalid.length === 0,
     environment: env,

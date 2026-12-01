@@ -281,6 +281,8 @@ export function createAuthMiddleware(repo: DatabaseRepository) {
         id: user.id,
         email: user.email,
         fullName: user.fullName,
+        emailVerified: Boolean(user.emailVerifiedAt),
+        emailVerifiedAt: user.emailVerifiedAt ?? null,
       };
       req.workspace = {
         id: workspace.id,
@@ -568,6 +570,17 @@ export async function withWorkspaceOperationLease<T>(
  */
 export function csrfProtection(req: any, res: Response, next: NextFunction) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    return next();
+  }
+
+  const reqPath = String(req.path || req.originalUrl?.split('?')[0] || '');
+  if (
+    reqPath === '/api/billing/webhook' ||
+    reqPath === '/api/shopify/webhooks' ||
+    reqPath === '/api/shopify/webhooks/customers/data_request' ||
+    reqPath === '/api/shopify/webhooks/customers/redact' ||
+    reqPath === '/api/shopify/webhooks/shop/redact'
+  ) {
     return next();
   }
 

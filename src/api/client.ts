@@ -10,6 +10,8 @@ export interface AuthUser {
   id: string;
   email: string;
   fullName: string;
+  emailVerified?: boolean;
+  emailVerifiedAt?: string | null;
 }
 
 export interface WorkspaceSummary {
@@ -23,6 +25,7 @@ export interface AuthSessionResponse {
   user: AuthUser;
   workspace: WorkspaceSummary;
   workspaces?: WorkspaceSummary[];
+  emailVerificationSent?: boolean;
 }
 
 export type ReportAccessReasonCode =
@@ -143,6 +146,31 @@ class ApiClient {
     return this.request<{ success: boolean; message: string }>('/api/auth/reset-password', {
       method: 'POST',
       body: JSON.stringify({ token, newPassword }),
+    });
+  }
+
+  async verifyEmail(token: string): Promise<{
+    success: boolean;
+    verified: boolean;
+    userId?: string;
+    emailVerifiedAt?: string | null;
+    message: string;
+  }> {
+    return this.request('/api/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  async resendVerification(): Promise<{
+    success: boolean;
+    sent?: boolean;
+    alreadyVerified?: boolean;
+    emailVerifiedAt?: string | null;
+    message: string;
+  }> {
+    return this.request('/api/auth/resend-verification', {
+      method: 'POST',
     });
   }
 
@@ -502,6 +530,28 @@ class ApiClient {
     });
   }
 
+  async recoverShopifyWebhooks(options?: { limit?: number; maxAttempts?: number }): Promise<{
+    success: boolean;
+    scanned: number;
+    recovered: number;
+    ignored: number;
+    failed: number;
+    permanentlyFailed: number;
+    skipped: number;
+    details?: Array<{
+      eventId: string;
+      topic: string;
+      shopDomain: string;
+      outcome: string;
+      message?: string;
+    }>;
+  }> {
+    return this.request('/api/shopify/webhooks/recover', {
+      method: 'POST',
+      body: JSON.stringify(options || {}),
+    });
+  }
+
   async disconnectShopify(): Promise<{ success: boolean; message: string }> {
     return this.request<{ success: boolean; message: string }>('/api/shopify/disconnect', {
       method: 'POST',
@@ -590,12 +640,14 @@ export interface ShopifyStatusResponse {
   configured?: boolean;
   connected: boolean;
   status: 'connected' | 'disconnected' | 'revoked' | 'error' | 'not_connected' | 'not_configured' | 'reauth_required' | 'reauthorization_required';
+  reauthorizationRequired?: boolean;
   shopDomain: string | null;
   grantedScopes: string[];
   writeBackAuthorized?: boolean;
   installedAt: string | null;
   lastVerifiedAt: string | null;
   canResumeSync?: boolean;
+  failedWebhooksCount?: number;
   webhookStatus?: 'active' | 'not_configured' | 'pending' | 'inactive' | 'partially_registered' | 'registered_unverified' | 'unverified' | 'mismatch' | 'verification_incomplete' | 'verification_unavailable' | 'verification_failed' | 'error';
   activeWebhooks?: string[];
   webhookDetails?: {
@@ -631,12 +683,14 @@ export interface ShopifyStatusResponse {
     excludedByPlan: number;
     error: string | null;
   } | null;
+  recentSyncRuns?: any[];
   entitlement?: {
     tier: string;
-    skuLimit: number;
+    skuLimit: number | null;
     currentUsage: number;
-    remainingQuota: number;
+    remainingQuota: number | null;
     isUnlimited: boolean;
+    subscriptionStatus?: string;
   };
   webhooks?: {
     subscribedTopics: string[];

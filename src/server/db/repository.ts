@@ -192,6 +192,19 @@ export interface DatabaseRepository {
     newPasswordHash: string
   ): Promise<{ userId: string } | null>;
 
+  // Account Email Verification Tokens (Migration 021)
+  createEmailVerificationToken(data: {
+    id: string;
+    userId: string;
+    tokenHash: string;
+    expiresAt: string;
+    requestedIp?: string;
+  }): Promise<void>;
+  invalidateEmailVerificationToken(tokenId: string): Promise<void>;
+  consumeEmailVerificationToken(
+    tokenHash: string
+  ): Promise<{ userId: string; emailVerifiedAt: string } | null>;
+
   // Workspaces & Memberships
   createWorkspace(data: CreateWorkspaceData, ownerUserId: string): Promise<{ workspace: WorkspaceRecord; membership: WorkspaceMembershipRecord }>;
   getWorkspaceById(workspaceId: string): Promise<WorkspaceRecord | null>;
@@ -505,8 +518,29 @@ export interface DatabaseRepository {
     topic: string,
     status: 'processing' | 'processed' | 'failed' | 'ignored',
     error?: string,
-    leaseOwner?: string
+    leaseOwner?: string,
+    nextRetryAt?: string | null
   ): Promise<void>;
+  listRecoverableShopifyWebhookEvents(options?: {
+    maxAttempts?: number;
+    limit?: number;
+    workspaceId?: string;
+  }): Promise<import('../shopify/types').ShopifyWebhookEventRecord[]>;
+  countFailedShopifyWebhookEvents(workspaceId: string): Promise<number>;
+  recordShopifyComplianceEvent(
+    event: import('../shopify/types').ShopifyComplianceEventRecord
+  ): Promise<{
+    recorded: boolean;
+    duplicate: boolean;
+    event: import('../shopify/types').ShopifyComplianceEventRecord;
+  }>;
+  listShopifyComplianceEvents(shopDomain: string): Promise<import('../shopify/types').ShopifyComplianceEventRecord[]>;
+  redactShopifyShopData(shopDomain: string): Promise<{
+    workspacesAffected: string[];
+    redactedConnections: number;
+    clearedOauthStates: number;
+    deletedProvenanceRows: number;
+  }>;
   commitShopifyCatalogSyncAtomic(params: {
     workspaceId: string;
     syncRunId: string;

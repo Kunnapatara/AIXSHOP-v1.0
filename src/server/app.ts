@@ -68,8 +68,49 @@ export function createApp(
 
   app.use(createRequestCorrelationMiddleware());
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
+    const isProdEnv = process.env.NODE_ENV === 'production';
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+    const configuredAppHost = String(process.env.APP_URL || '').replace(/^https?:\/\//i, '').toLowerCase();
+    const isAiStudioPreviewHost =
+      /^ais-(dev|pre)-[^/]+\.run\.app(?::\d+)?$/i.test(requestHost) ||
+      /^ais-(dev|pre)-[^/]+\.run\.app(?::\d+)?$/i.test(configuredAppHost);
+    const allowPreviewIframe = !isProdEnv || isAiStudioPreviewHost;
+
     res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!allowPreviewIframe) {
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    if (isProdEnv) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    const scriptSrc = isProdEnv
+      ? "script-src 'self'"
+      : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
+    const connectSrc = isProdEnv
+      ? "connect-src 'self' https://checkout.stripe.com https://billing.stripe.com"
+      : "connect-src 'self' ws: wss: https://checkout.stripe.com https://billing.stripe.com";
+    const frameAncestors = allowPreviewIframe
+      ? "frame-ancestors 'self' https://aistudio.google.com https://*.aistudio.google.com"
+      : "frame-ancestors 'none'";
+    res.setHeader(
+      'Content-Security-Policy',
+      [
+        "default-src 'self'",
+        scriptSrc,
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com data:",
+        "img-src 'self' data: blob: https:",
+        connectSrc,
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self' https://checkout.stripe.com https://billing.stripe.com",
+        frameAncestors,
+      ].join('; ')
+    );
     next();
   });
 
@@ -133,11 +174,17 @@ export function createApp(
 
   // Narrowly scoped raw-body capture for billing and Shopify webhook routes
   // Scoped JSON body size limits: 256kb default, 5mb for /api/catalog, 2mb for /api/visibility/upload
+  const RAW_WEBHOOK_PATHS = new Set([
+    '/api/billing/webhook',
+    '/api/shopify/webhooks',
+    '/api/shopify/webhooks/customers/data_request',
+    '/api/shopify/webhooks/customers/redact',
+    '/api/shopify/webhooks/shop/redact',
+  ]);
+
   app.use((req, res, next) => {
     const reqPath = req.path || req.originalUrl?.split('?')[0] || '';
-    const isWebhook =
-      reqPath === '/api/billing/webhook' ||
-      reqPath === '/api/shopify/webhooks';
+    const isWebhook = RAW_WEBHOOK_PATHS.has(reqPath);
 
     if (isWebhook) {
       return express.raw({ type: '*/*', limit: '5mb' })(req, res, (err) => {
@@ -203,7 +250,9 @@ export function createApp(
         return {
           connected: true,
           schemaReady: false,
-          reason: schemaResult.error || 'Database schema incomplete or migrations pending',
+          reason: redactMonitoringText(
+            schemaResult.error || 'Database schema incomplete or migrations pending'
+          ),
         };
       }
 
@@ -212,7 +261,7 @@ export function createApp(
       return {
         connected: false,
         schemaReady: false,
-        reason: err.message || 'Database check failed',
+        reason: redactMonitoringText(err?.message || 'Database check failed'),
       };
     }
   }

@@ -83,6 +83,16 @@ export function createBillingRoutes(
       const workspaceId = req.workspace!.id;
       const { tier, successUrl, cancelUrl } = req.body || {};
 
+      if (
+        process.env.REQUIRE_EMAIL_VERIFICATION_FOR_BILLING === 'true' &&
+        !req.user?.emailVerified
+      ) {
+        return res.status(403).json({
+          error: 'Please verify your account email address before starting a paid subscription checkout.',
+          code: 'EMAIL_VERIFICATION_REQUIRED',
+        });
+      }
+
       if (!tier || typeof tier !== 'string') {
         return res.status(400).json({ error: 'Plan tier is required' });
       }

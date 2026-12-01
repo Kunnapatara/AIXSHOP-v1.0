@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
 import { BillingEmailEventType } from '../billing/types';
@@ -101,6 +102,32 @@ function extractEmailAddress(raw: string): string {
   const sanitized = sanitizeHeaderValue(raw);
   const bracketMatch = sanitized.match(/<([^<>]+)>$/);
   return (bracketMatch ? bracketMatch[1] : sanitized).trim();
+}
+
+export function resolveSmtpEhloDomain(fromAddress?: string): string {
+  const explicit = process.env.SMTP_EHLO_DOMAIN?.trim();
+  if (explicit && !/[\s\r\n]/.test(explicit)) {
+    return explicit.replace(/^\[|\]$/g, '');
+  }
+
+  const fromDomain = fromAddress?.split('@')[1]?.trim().toLowerCase() || '';
+  if (fromDomain && !fromDomain.endsWith('.local') && fromDomain !== 'localhost') {
+    return fromDomain;
+  }
+
+  const rawAppUrl = process.env.APP_URL?.trim();
+  if (rawAppUrl && rawAppUrl !== 'MY_APP_URL') {
+    try {
+      const host = new URL(rawAppUrl).hostname.toLowerCase();
+      if (host && host !== 'localhost' && !host.endsWith('.local') && host !== '127.0.0.1') {
+        return host;
+      }
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+
+  return 'aixshop.app';
 }
 
 export function sanitizeSmtpErrorMessage(err: unknown): string {
@@ -458,7 +485,7 @@ async function runSmtpSession(
           });
         }
 
-        const ehloHost = 'aixshop.local';
+        const ehloHost = resolveSmtpEhloDomain(fromAddress);
         let ehlo = await sendCommand(`EHLO ${ehloHost}`);
         if (ehlo.code >= 400) {
           return finish({
@@ -632,22 +659,48 @@ async function runSmtpSession(
           });
         }
 
-        const messageId = `<${Date.now()}.${Math.random().toString(36).slice(2)}@aixshop>`;
-        const escapedBody = email.text
-          .replace(/\r?\n/g, '\r\n')
-          .replace(/^\./gm, '..');
-        const payload = [
+        const messageId = `<${Date.now()}.${crypto.randomBytes(6).toString('hex')}@${ehloHost}>`;
+        const dotStuff = (raw: string) => raw.replace(/\r?\n/g, '\r\n').replace(/^\./gm, '..');
+        const commonHeaders = [
           `From: ${sanitizeHeaderValue(fromRaw)}`,
           `To: <${toAddress}>`,
           `Subject: ${sanitizeHeaderValue(email.subject)}`,
           `Message-ID: ${messageId}`,
           `Date: ${new Date().toUTCString()}`,
           'MIME-Version: 1.0',
-          'Content-Type: text/plain; charset=utf-8',
-          '',
-          escapedBody,
-          '.',
-        ].join('\r\n');
+        ];
+
+        let payloadLines: string[];
+        if (email.html && email.html.trim().length > 0) {
+          const boundary = `----=_AIXSHOP_${crypto.randomBytes(12).toString('hex')}`;
+          payloadLines = [
+            ...commonHeaders,
+            `Content-Type: multipart/alternative; boundary="${boundary}"`,
+            '',
+            `--${boundary}`,
+            'Content-Type: text/plain; charset=utf-8',
+            'Content-Transfer-Encoding: 8bit',
+            '',
+            dotStuff(email.text),
+            `--${boundary}`,
+            'Content-Type: text/html; charset=utf-8',
+            'Content-Transfer-Encoding: 8bit',
+            '',
+            dotStuff(email.html),
+            `--${boundary}--`,
+            '.',
+          ];
+        } else {
+          payloadLines = [
+            ...commonHeaders,
+            'Content-Type: text/plain; charset=utf-8',
+            '',
+            dotStuff(email.text),
+            '.',
+          ];
+        }
+
+        const payload = payloadLines.join('\r\n');
 
         const dataDone = await sendCommand(payload);
         if (dataDone.code >= 400) {
@@ -883,10 +936,102 @@ export async function sendPasswordResetEmail(params: {
     'If you did not request a password reset, you can safely ignore this email.',
   ].join('\n');
 
+  const html = [
+    `<div style="font-family:system-ui,-apple-system,sans-serif;max-width:600px;margin:0 auto;color:#1c1917;line-height:1.5;">`,
+    `  <h2 style="margin:0 0 12px;font-size:18px;color:#0c0a09;">Reset your AIXSHOP password</h2>`,
+    `  <p style="margin:0 0 12px;">Hello ${escapeHtml(safeName)},</p>`,
+    `  <p style="margin:0 0 12px;">We received a request to reset the password for your AIXSHOP account. Use the single-use link below within ${params.ttlMinutes} minutes:</p>`,
+    `  <p style="margin:16px 0;"><a href="${escapeHtml(params.resetUrl)}" style="display:inline-block;padding:10px 16px;background:#ea580c;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">Reset Password</a></p>`,
+    `  <p style="margin:0 0 12px;font-size:12px;color:#57534e;word-break:break-all;">Or copy and paste this URL: ${escapeHtml(params.resetUrl)}</p>`,
+    `  <p style="margin:16px 0 0;font-size:12px;color:#78716c;">If you did not request a password reset, you can safely ignore this email.</p>`,
+    `</div>`,
+  ].join('\n');
+
   return sendTransactionalEmail({
     to: params.to,
     subject,
     text,
+    html,
+  });
+}
+
+export async function sendAccountVerificationEmail(params: {
+  to: string;
+  fullName: string;
+  verifyUrl: string;
+  ttlHours: number;
+}): Promise<EmailDeliveryResult> {
+  const safeName = params.fullName?.trim() || 'Merchant';
+  const subject = 'Verify your AIXSHOP email address';
+  const text = [
+    `Hello ${safeName},`,
+    '',
+    'Welcome to AIXSHOP. Please confirm your email address so billing receipts and security alerts reach your inbox.',
+    `Verify within ${params.ttlHours} hours using the single-use link below:`,
+    '',
+    params.verifyUrl,
+    '',
+    'If you did not create an AIXSHOP account, you can safely ignore this message.',
+  ].join('\n');
+
+  const html = [
+    `<div style="font-family:system-ui,-apple-system,sans-serif;max-width:600px;margin:0 auto;color:#1c1917;line-height:1.5;">`,
+    `  <h2 style="margin:0 0 12px;font-size:18px;color:#0c0a09;">Verify your AIXSHOP email address</h2>`,
+    `  <p style="margin:0 0 12px;">Hello ${escapeHtml(safeName)},</p>`,
+    `  <p style="margin:0 0 12px;">Welcome to AIXSHOP. Confirm your email address to ensure billing receipts and store connection notifications reach your inbox.</p>`,
+    `  <p style="margin:16px 0;"><a href="${escapeHtml(params.verifyUrl)}" style="display:inline-block;padding:10px 16px;background:#ea580c;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">Verify Email Address</a></p>`,
+    `  <p style="margin:0 0 12px;font-size:12px;color:#57534e;word-break:break-all;">Or copy and paste this link within ${params.ttlHours} hours: ${escapeHtml(params.verifyUrl)}</p>`,
+    `  <p style="margin:16px 0 0;font-size:12px;color:#78716c;">If you did not create an AIXSHOP account, you can safely ignore this email.</p>`,
+    `</div>`,
+  ].join('\n');
+
+  return sendTransactionalEmail({
+    to: params.to,
+    subject,
+    text,
+    html,
+  });
+}
+
+export async function sendShopifyReauthRequiredEmail(params: {
+  to: string;
+  fullName?: string;
+  workspaceName?: string;
+  shopDomain: string;
+  settingsUrl?: string;
+  reason?: string;
+}): Promise<EmailDeliveryResult> {
+  const safeName = params.fullName?.trim() || 'Merchant';
+  const safeWorkspace = sanitizeHeaderValue(params.workspaceName || '') || 'Your workspace';
+  const baseAppUrl = (process.env.APP_URL || 'http://localhost:3000').trim().replace(/\/+$/, '');
+  const settingsUrl = params.settingsUrl || `${baseAppUrl}/?page=settings&tab=shopify`;
+  const reasonText = params.reason?.trim() || 'Your Shopify OAuth access token expired or was revoked.';
+  const subject = `AIXSHOP Action Required: Reconnect Shopify (${params.shopDomain})`;
+
+  const text = [
+    `Hello ${safeName},`,
+    '',
+    `Your Shopify connection for ${params.shopDomain} (workspace "${safeWorkspace}") requires reauthorization.`,
+    `Reason: ${reasonText}`,
+    '',
+    `Please reconnect your Shopify store in Settings: ${settingsUrl}`,
+  ].join('\n');
+
+  const html = [
+    `<div style="font-family:system-ui,-apple-system,sans-serif;max-width:600px;margin:0 auto;color:#1c1917;line-height:1.5;">`,
+    `  <h2 style="margin:0 0 12px;font-size:18px;color:#9a3412;">Shopify Store Reauthorization Required</h2>`,
+    `  <p style="margin:0 0 12px;">Hello ${escapeHtml(safeName)},</p>`,
+    `  <p style="margin:0 0 12px;">Your Shopify connection for <strong>${escapeHtml(params.shopDomain)}</strong> in workspace <strong>${escapeHtml(safeWorkspace)}</strong> requires reauthorization.</p>`,
+    `  <p style="margin:0 0 16px;padding:10px 12px;background:#fff7ed;border:1px solid #fed7aa;border-radius:6px;font-size:13px;">${escapeHtml(reasonText)}</p>`,
+    `  <p style="margin:16px 0;"><a href="${escapeHtml(settingsUrl)}" style="display:inline-block;padding:10px 16px;background:#ea580c;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">Reconnect Shopify Store</a></p>`,
+    `</div>`,
+  ].join('\n');
+
+  return sendTransactionalEmail({
+    to: params.to,
+    subject,
+    text,
+    html,
   });
 }
 

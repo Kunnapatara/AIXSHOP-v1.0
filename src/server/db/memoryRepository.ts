@@ -116,6 +116,8 @@ export class MemoryRepository implements DatabaseRepository {
   private shopifySyncRuns: Map<string, import('../shopify/types').ShopifySyncRunRecord> = new Map(); // id -> run
   private shopifyWebhookEvents: Map<string, import('../shopify/types').ShopifyWebhookEventRecord> = new Map(); // deliveryKey -> event
   private passwordResetTokens: Map<string, { id: string; userId: string; tokenHash: string; expiresAt: string; usedAt: string | null; requestedIp?: string; createdAt: string }> = new Map();
+  private emailVerificationTokens: Map<string, { id: string; userId: string; tokenHash: string; expiresAt: string; usedAt: string | null; requestedIp?: string; createdAt: string }> = new Map();
+  private shopifyComplianceEvents: Map<string, import('../shopify/types').ShopifyComplianceEventRecord> = new Map();
   private workspaceOperationLeases: Map<string, { workspaceId: string; operationKey: string; leaseOwner: string; leaseExpiresAt: number }> = new Map();
   private evidenceReviewAuditLog: Map<string, EvidenceReviewAuditEntry[]> = new Map(); // workspaceId -> entries
   private shopifyProductProvenance: Map<string, Map<string, ShopifyProductProvenanceRecord>> = new Map(); // workspaceId -> productId -> record
@@ -239,6 +241,8 @@ export class MemoryRepository implements DatabaseRepository {
           'guest_transfer_audit_log',
           'shopify_writeback_operations',
           'billing_email_deliveries',
+          'email_verification_tokens',
+          'shopify_compliance_events',
         ],
         appliedMigrations: [
           '001_initial_schema.sql',
@@ -248,6 +252,7 @@ export class MemoryRepository implements DatabaseRepository {
           '018_guest_transfer_authorizations.sql',
           '019_writeback_and_billing_emails.sql',
           '020_platform_neutral_provenance.sql',
+          '021_email_verification_and_compliance_events.sql',
         ],
       },
     };
@@ -268,6 +273,7 @@ export class MemoryRepository implements DatabaseRepository {
       email: emailNorm,
       passwordHash: data.user.passwordHash,
       fullName: data.user.fullName,
+      emailVerifiedAt: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -388,6 +394,7 @@ export class MemoryRepository implements DatabaseRepository {
       email: data.email,
       passwordHash: data.passwordHash,
       fullName: data.fullName,
+      emailVerifiedAt: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -614,6 +621,12 @@ export class MemoryRepository implements DatabaseRepository {
       }
     }
 
+    for (const [tokenHash, tok] of this.emailVerificationTokens.entries()) {
+      if (tok.userId === userId) {
+        this.emailVerificationTokens.delete(tokenHash);
+      }
+    }
+
     this.userPlatformGrants.delete(userId);
     for (const memId of membershipIdsToDelete) {
       this.memberships.delete(memId);
@@ -805,7 +818,7 @@ export class MemoryRepository implements DatabaseRepository {
   private async saveWorkspaceCatalogInternal(
     workspaceId: string,
     payload: StoragePayloadV1,
-    options?: { expectedVersion?: number }
+    options?: { expectedVersion?: number; subscription?: SubscriptionRecord | null }
   ): Promise<void> {
     // Validate workspace exists
     if (!this.workspaces.has(workspaceId)) {
@@ -856,7 +869,11 @@ export class MemoryRepository implements DatabaseRepository {
     };
 
     const proposedSkus = countCatalogSkus(payload.products);
-    const quotaCheck = checkPlanQuota(authoritativeStore, [], proposedSkus);
+    const activeSubscription =
+      options?.subscription !== undefined
+        ? options.subscription
+        : this.subscriptions.get(workspaceId) || null;
+    const quotaCheck = checkPlanQuota(authoritativeStore, [], proposedSkus, activeSubscription);
     if (!quotaCheck.allowed) {
       throw new PlanQuotaExceededError(quotaCheck);
     }
@@ -2010,7 +2027,8 @@ export class MemoryRepository implements DatabaseRepository {
     topic: string,
     status: 'processing' | 'processed' | 'failed' | 'ignored',
     error?: string,
-    leaseOwner?: string
+    leaseOwner?: string,
+    nextRetryAt?: string | null
   ): Promise<void> {
     const key = `${shopDomain}:${topic}:${eventId}`;
     const existing = this.shopifyWebhookEvents.get(key);
@@ -2030,9 +2048,178 @@ export class MemoryRepository implements DatabaseRepository {
     if (status !== 'processing') {
       existing.leaseExpiresAt = null;
     }
+    if (status !== 'failed') {
+      existing.nextRetryAt = null;
+    } else if (nextRetryAt !== undefined) {
+      existing.nextRetryAt = nextRetryAt;
+    }
     if (error !== undefined) existing.lastError = error;
     if (status === 'processed') existing.processedAt = new Date().toISOString();
     existing.updatedAt = new Date().toISOString();
+  }
+
+  async listRecoverableShopifyWebhookEvents(options?: {
+    maxAttempts?: number;
+    limit?: number;
+    workspaceId?: string;
+  }): Promise<import('../shopify/types').ShopifyWebhookEventRecord[]> {
+    const now = Date.now();
+    const maxAttempts = Math.max(1, options?.maxAttempts ?? 5);
+    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    const recoverable: import('../shopify/types').ShopifyWebhookEventRecord[] = [];
+
+    for (const ev of this.shopifyWebhookEvents.values()) {
+      if (options?.workspaceId && ev.workspaceId !== options.workspaceId) continue;
+      const attempts = ev.attemptCount ?? ev.retryCount ?? 0;
+      if (attempts >= maxAttempts) continue;
+
+      if (ev.status === 'failed') {
+        const retryDue = !ev.nextRetryAt || new Date(ev.nextRetryAt).getTime() <= now;
+        if (retryDue) {
+          recoverable.push(JSON.parse(JSON.stringify(ev)));
+        }
+      } else if (ev.status === 'processing') {
+        const leaseExpired = ev.leaseExpiresAt
+          ? new Date(ev.leaseExpiresAt).getTime() < now
+          : new Date(ev.updatedAt).getTime() < now - 5 * 60 * 1000;
+        if (leaseExpired) {
+          recoverable.push(JSON.parse(JSON.stringify(ev)));
+        }
+      }
+    }
+
+    recoverable.sort((a, b) => new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime());
+    return recoverable.slice(0, limit);
+  }
+
+  async countFailedShopifyWebhookEvents(workspaceId: string): Promise<number> {
+    let count = 0;
+    for (const ev of this.shopifyWebhookEvents.values()) {
+      if (ev.workspaceId === workspaceId && ev.status === 'failed') {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  async recordShopifyComplianceEvent(
+    event: import('../shopify/types').ShopifyComplianceEventRecord
+  ): Promise<{
+    recorded: boolean;
+    duplicate: boolean;
+    event: import('../shopify/types').ShopifyComplianceEventRecord;
+  }> {
+    const normShop = event.shopDomain.trim().toLowerCase();
+    const key = `${normShop}:${event.topic}:${event.eventKey}`;
+    const existing = this.shopifyComplianceEvents.get(key);
+    if (existing) {
+      return {
+        recorded: false,
+        duplicate: true,
+        event: JSON.parse(JSON.stringify(existing)),
+      };
+    }
+
+    const stored: import('../shopify/types').ShopifyComplianceEventRecord = {
+      ...JSON.parse(JSON.stringify(event)),
+      shopDomain: normShop,
+    };
+    this.shopifyComplianceEvents.set(key, stored);
+    return {
+      recorded: true,
+      duplicate: false,
+      event: JSON.parse(JSON.stringify(stored)),
+    };
+  }
+
+  async listShopifyComplianceEvents(shopDomain: string): Promise<import('../shopify/types').ShopifyComplianceEventRecord[]> {
+    const normShop = shopDomain.trim().toLowerCase();
+    return Array.from(this.shopifyComplianceEvents.values())
+      .filter((e) => e.shopDomain.toLowerCase() === normShop)
+      .sort((a, b) => new Date(b.processedAt).getTime() - new Date(a.processedAt).getTime())
+      .map((e) => JSON.parse(JSON.stringify(e)));
+  }
+
+  async redactShopifyShopData(shopDomain: string): Promise<{
+    workspacesAffected: string[];
+    redactedConnections: number;
+    clearedOauthStates: number;
+    deletedProvenanceRows: number;
+  }> {
+    const normShop = shopDomain.trim().toLowerCase();
+    const affectedSet = new Set<string>();
+    let redactedConnections = 0;
+    let clearedOauthStates = 0;
+    let deletedProvenanceRows = 0;
+    const nowIso = new Date().toISOString();
+
+    for (const [wsId, conn] of this.shopifyConnections.entries()) {
+      if (conn.shopDomain.toLowerCase() === normShop) {
+        affectedSet.add(wsId);
+        conn.status = 'disconnected';
+        conn.accessTokenEncrypted = '';
+        conn.refreshTokenEncrypted = null;
+        conn.webhookSubscriptions = [];
+        conn.webhookVerificationDetails = { redactedAt: nowIso, reason: 'shop/redact' };
+        conn.webhookVerificationStatus = 'not_configured';
+        conn.updatedAt = nowIso;
+        redactedConnections++;
+      }
+    }
+
+    for (const [stateId, state] of this.shopifyOAuthStates.entries()) {
+      if (state.shopDomain.toLowerCase() === normShop || affectedSet.has(state.workspaceId)) {
+        affectedSet.add(state.workspaceId);
+        this.shopifyOAuthStates.delete(stateId);
+        clearedOauthStates++;
+      }
+    }
+
+    for (const wsId of affectedSet) {
+      const prov = this.shopifyProductProvenance.get(wsId);
+      if (prov) {
+        for (const [pid, rec] of prov.entries()) {
+          if (rec.shopDomain.toLowerCase() === normShop) {
+            prov.delete(pid);
+            deletedProvenanceRows++;
+          }
+        }
+      }
+      const neutral = this.productProvenance.get(wsId);
+      if (neutral) {
+        for (const [pid, rec] of neutral.entries()) {
+          if (rec.platform === 'shopify') {
+            neutral.delete(pid);
+          }
+        }
+      }
+      const store = this.stores.get(wsId);
+      if (store) {
+        store.shopifyConnected = false;
+        store.shopifyShopDomain = undefined;
+        store.connectors = (store.connectors || []).map((c) =>
+          c.type === 'shopify'
+            ? {
+                ...c,
+                status: 'not_configured',
+                writeBackAuthorized: false,
+                missingReason: 'Shop data redacted per Shopify shop/redact compliance request.',
+              }
+            : c
+        );
+        const cat = this.catalogs.get(wsId);
+        if (cat) {
+          cat.storeProfile = { ...store };
+        }
+      }
+    }
+
+    return {
+      workspacesAffected: Array.from(affectedSet),
+      redactedConnections,
+      clearedOauthStates,
+      deletedProvenanceRows,
+    };
   }
 
   private shopifyRefreshLocks = new Map<string, Promise<any>>();
@@ -2468,6 +2655,65 @@ export class MemoryRepository implements DatabaseRepository {
     user.updatedAt = nowIso;
     await this.deleteUserSessions(record.userId);
     return { userId: record.userId };
+  }
+
+  async createEmailVerificationToken(data: {
+    id: string;
+    userId: string;
+    tokenHash: string;
+    expiresAt: string;
+    requestedIp?: string;
+  }): Promise<void> {
+    const nowIso = new Date().toISOString();
+    for (const token of this.emailVerificationTokens.values()) {
+      if (token.userId === data.userId && token.usedAt === null) {
+        token.usedAt = nowIso;
+      }
+    }
+    this.emailVerificationTokens.set(data.tokenHash, {
+      id: data.id,
+      userId: data.userId,
+      tokenHash: data.tokenHash,
+      expiresAt: data.expiresAt,
+      usedAt: null,
+      requestedIp: data.requestedIp,
+      createdAt: nowIso,
+    });
+  }
+
+  async invalidateEmailVerificationToken(tokenId: string): Promise<void> {
+    const nowIso = new Date().toISOString();
+    for (const token of this.emailVerificationTokens.values()) {
+      if (token.id === tokenId && token.usedAt === null) {
+        token.usedAt = nowIso;
+      }
+    }
+  }
+
+  async consumeEmailVerificationToken(
+    tokenHash: string
+  ): Promise<{ userId: string; emailVerifiedAt: string } | null> {
+    const record = this.emailVerificationTokens.get(tokenHash);
+    if (!record || record.usedAt !== null) {
+      return null;
+    }
+    if (new Date(record.expiresAt).getTime() <= Date.now()) {
+      return null;
+    }
+    const user = this.users.get(record.userId);
+    if (!user) {
+      return null;
+    }
+    const nowIso = new Date().toISOString();
+    record.usedAt = nowIso;
+    for (const token of this.emailVerificationTokens.values()) {
+      if (token.userId === record.userId && token.usedAt === null) {
+        token.usedAt = nowIso;
+      }
+    }
+    user.emailVerifiedAt = user.emailVerifiedAt || nowIso;
+    user.updatedAt = nowIso;
+    return { userId: record.userId, emailVerifiedAt: user.emailVerifiedAt };
   }
 
   async acquireWorkspaceOperationLease(
@@ -3141,7 +3387,8 @@ export class MemoryRepository implements DatabaseRepository {
           if (nextCatalog.catalogVersion === undefined) {
             nextCatalog.catalogVersion = currentVersion;
           }
-          await this.saveWorkspaceCatalogInternal(params.workspaceId, nextCatalog);
+          const subscription = await this.getSubscriptionByWorkspace(params.workspaceId);
+          await this.saveWorkspaceCatalogInternal(params.workspaceId, nextCatalog, { subscription });
         }
 
         for (const provRecord of provenanceRecords) {
@@ -3277,7 +3524,7 @@ export class MemoryRepository implements DatabaseRepository {
           if (mutation.nextCatalog.catalogVersion === undefined) {
             mutation.nextCatalog.catalogVersion = currentVersion;
           }
-          await this.saveWorkspaceCatalogInternal(params.workspaceId, mutation.nextCatalog);
+          await this.saveWorkspaceCatalogInternal(params.workspaceId, mutation.nextCatalog, { subscription });
         }
 
         for (const provRecord of mutation.provenanceUpserts || []) {

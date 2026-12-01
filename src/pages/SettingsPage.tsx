@@ -268,6 +268,9 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
     activeWorkspace,
     workspaces,
     isAuthenticated,
+    emailVerificationNotice,
+    clearEmailVerificationNotice,
+    resendVerification,
     openAuthModal,
     switchWorkspace
   } = useAuth();
@@ -280,6 +283,7 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
   const [isDiagnosticsUnlocked, setIsDiagnosticsUnlocked] = useState(false);
   const [isMigratingDemo, setIsMigratingDemo] = useState(false);
   const [confirmingDemoOverwrite, setConfirmingDemoOverwrite] = useState(false);
+  const [isResendingVerification, setIsResendingVerification] = useState(false);
 
   // Shopify Integration State
   const [shopifyStatus, setShopifyStatus] = useState<ShopifyStatusResponse | null>(null);
@@ -292,6 +296,7 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
   const [isResumingShopify, setIsResumingShopify] = useState(false);
   const [isVerifyingWebhooks, setIsVerifyingWebhooks] = useState(false);
   const [isRegisteringWebhooks, setIsRegisteringWebhooks] = useState(false);
+  const [isRecoveringWebhooks, setIsRecoveringWebhooks] = useState(false);
   const [isDisconnectingShopify, setIsDisconnectingShopify] = useState(false);
   const [confirmingShopifyDisconnect, setConfirmingShopifyDisconnect] = useState(false);
   const [shopifyShopInput, setShopifyShopInput] = useState('');
@@ -745,6 +750,39 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
     }
   };
 
+  const handleRecoverWebhooks = async () => {
+    setIsRecoveringWebhooks(true);
+    try {
+      const res = await apiClient.recoverShopifyWebhooks();
+      addToast(
+        'Webhook Recovery Completed',
+        `Scanned ${res.scanned} webhook event(s): ${res.recovered} recovered, ${res.permanentlyFailed} permanently failed.`,
+        res.permanentlyFailed > 0 ? 'warning' : 'success'
+      );
+      await fetchShopifyStatus();
+      await reloadWorkspaceCatalog();
+    } catch (err: any) {
+      addToast('Recovery Failed', err.message || 'Failed to recover Shopify webhooks.', 'error');
+    } finally {
+      setIsRecoveringWebhooks(false);
+    }
+  };
+
+  const handleResendEmailVerification = async () => {
+    if (!resendVerification) return;
+    setIsResendingVerification(true);
+    try {
+      const res = await resendVerification();
+      if (res.success) {
+        addToast('Verification Email', res.message || 'Verification email sent.', 'success');
+      } else {
+        addToast('Verification Email Failed', res.error || 'Could not send verification email.', 'error');
+      }
+    } finally {
+      setIsResendingVerification(false);
+    }
+  };
+
   const handleDisconnectShopify = async () => {
     setIsDisconnectingShopify(true);
     try {
@@ -1015,9 +1053,54 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
                 </div>
                 <div>
                   <span className="text-stone-500 block font-medium">Account Email</span>
-                  <span className="text-stone-900 font-mono">{user?.email}</span>
+                  <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                    <span className="text-stone-900 font-mono">{user?.email}</span>
+                    {user?.emailVerified ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-semibold">
+                        <Check className="w-2.5 h-2.5" />
+                        <span>Verified</span>
+                      </span>
+                    ) : (
+                      <>
+                        <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">
+                          Unverified
+                        </span>
+                        {resendVerification && (
+                          <button
+                            type="button"
+                            disabled={isResendingVerification}
+                            onClick={() => void handleResendEmailVerification()}
+                            className="text-[11px] font-semibold text-orange-700 hover:text-orange-800 underline cursor-pointer disabled:opacity-50"
+                          >
+                            {isResendingVerification ? 'Sending...' : 'Resend verification email'}
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
+
+              {emailVerificationNotice && (
+                <div
+                  className={`p-3 rounded-lg border text-xs flex items-center justify-between gap-3 ${
+                    emailVerificationNotice.status === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  <span>{emailVerificationNotice.message}</span>
+                  {clearEmailVerificationNotice && (
+                    <button
+                      type="button"
+                      onClick={clearEmailVerificationNotice}
+                      className="text-[11px] font-semibold underline cursor-pointer shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              )}
 
               {workspaces.length > 1 && (
                 <div className="pt-3 border-t border-stone-200/60">
@@ -1145,6 +1228,49 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
                 )}
               </div>
             </div>
+
+            {/* Reauthorization Required Alert */}
+            {isAuthenticated &&
+              (shopifyStatus?.reauthorizationRequired ||
+                shopifyStatus?.status === 'reauthorization_required' ||
+                shopifyStatus?.status === 'reauth_required') && (
+                <div
+                  role="alert"
+                  className="bg-red-50 border border-red-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold text-red-900 block">
+                        Shopify Reauthorization Required
+                      </span>
+                      <p className="text-red-800 mt-0.5 leading-relaxed">
+                        The Shopify OAuth token for {shopifyStatus.shopDomain || 'this store'} expired or was revoked. Re-authorize your Shopify connection to resume catalog synchronization and live webhook verification.
+                      </p>
+                    </div>
+                  </div>
+                  {shopifyStatus?.shopDomain && (
+                    <button
+                      type="button"
+                      disabled={isConnectingShopify}
+                      onClick={() => {
+                        setShopifyShopInput(shopifyStatus.shopDomain || '');
+                        void apiClient
+                          .connectShopify(shopifyStatus.shopDomain!, {
+                            writeAccess: requestWriteBackAccess || shopifyStatus.writeBackAuthorized,
+                          })
+                          .then((res) => redirectBrowser(res.authUrl))
+                          .catch((err: any) =>
+                            setConnectError(err?.message || 'Unable to restart Shopify OAuth authorization.')
+                          );
+                      }}
+                      className="px-3.5 py-2 bg-red-700 hover:bg-red-800 text-white font-semibold rounded-lg shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      Reconnect Shopify Store
+                    </button>
+                  )}
+                </div>
+              )}
 
             {/* If Not Authenticated into a Workspace */}
             {!isAuthenticated ? (
@@ -1317,9 +1443,17 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
                     <div className="bg-stone-50 p-3 rounded-lg border border-stone-200/80">
                       <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider block">Plan Quota</span>
                       <span className="text-base font-bold text-stone-900 mt-0.5 block">
-                        {shopifyStatus.entitlement?.isUnlimited ? 'Unlimited' : `${shopifyStatus.entitlement?.skuLimit ?? 2500} SKUs`}
+                        {shopifyStatus.entitlement?.isUnlimited
+                          ? 'Unlimited'
+                          : typeof shopifyStatus.entitlement?.skuLimit === 'number'
+                          ? `${shopifyStatus.entitlement.skuLimit} SKUs`
+                          : typeof storeProfile.skuLimit === 'number'
+                          ? `${storeProfile.skuLimit} SKUs`
+                          : 'Not set'}
                       </span>
-                      <span className="text-[10px] text-stone-500">{shopifyStatus.entitlement?.tier ?? 'Growth'} tier</span>
+                      <span className="text-[10px] text-stone-500">
+                        {shopifyStatus.entitlement?.tier || storeProfile.tier || 'Free Audit'} tier
+                      </span>
                     </div>
 
                     <div className="bg-stone-50 p-3 rounded-lg border border-stone-200/80">
@@ -1385,7 +1519,23 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 self-start sm:self-auto">
+                    <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                      {(shopifyStatus.failedWebhooksCount ?? 0) > 0 && (
+                        <button
+                          disabled={isRecoveringWebhooks}
+                          onClick={handleRecoverWebhooks}
+                          className="px-2.5 py-1 bg-amber-50 border border-amber-300 hover:bg-amber-100 text-amber-900 text-xs font-semibold rounded-lg shadow-2xs transition-colors flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                          title="Retry recoverable failed Shopify webhook deliveries"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${isRecoveringWebhooks ? 'animate-spin' : ''}`} />
+                          <span>
+                            {isRecoveringWebhooks
+                              ? 'Recovering...'
+                              : `Recover Failed Webhooks (${shopifyStatus.failedWebhooksCount})`}
+                          </span>
+                        </button>
+                      )}
+
                       <button
                         disabled={isVerifyingWebhooks}
                         onClick={handleVerifyWebhooks}

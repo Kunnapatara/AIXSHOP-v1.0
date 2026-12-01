@@ -17,6 +17,7 @@ import { getTrustedBaseUrl } from '../config/productionConfig';
 import {
   checkEmailTransportAvailability,
   sanitizeSmtpErrorMessage,
+  sendAccountVerificationEmail,
   sendPasswordResetEmail,
   verifySmtpConnection,
 } from '../services/emailService';
@@ -150,11 +151,53 @@ export function createAuthRoutes(repo: DatabaseRepository): Router {
 
       setSessionCookie(res, rawToken);
 
+      // Best-effort account email verification issuance (non-blocking for registration)
+      let emailVerificationSent = false;
+      const transport = checkEmailTransportAvailability();
+      if (transport.available) {
+        const rawVerifyToken = generateSessionToken();
+        const verifyTokenHash = hashSessionToken(rawVerifyToken);
+        const verifyTokenId = `emv_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+        const ttlHours = 24;
+        const verifyExpiresAt = new Date(Date.now() + ttlHours * 60 * 60 * 1000).toISOString();
+        const baseUrl = getTrustedBaseUrl(req);
+        const verifyUrl = `${baseUrl}/#verify_email_token=${encodeURIComponent(rawVerifyToken)}`;
+
+        try {
+          await repo.createEmailVerificationToken({
+            id: verifyTokenId,
+            userId: user.id,
+            tokenHash: verifyTokenHash,
+            expiresAt: verifyExpiresAt,
+            requestedIp: req.ip,
+          });
+          const delivery = await sendAccountVerificationEmail({
+            to: user.email,
+            fullName: user.fullName,
+            verifyUrl,
+            ttlHours,
+          });
+          if (delivery.delivered) {
+            emailVerificationSent = true;
+          } else {
+            await repo.invalidateEmailVerificationToken(verifyTokenId).catch(() => {});
+          }
+        } catch (verifyErr) {
+          await repo.invalidateEmailVerificationToken(verifyTokenId).catch(() => {});
+          console.warn(
+            '[AIXSHOP Auth] Registration email verification skipped:',
+            sanitizeSmtpErrorMessage(verifyErr)
+          );
+        }
+      }
+
       return res.status(201).json({
         user: {
           id: user.id,
           email: user.email,
           fullName: user.fullName,
+          emailVerified: Boolean(user.emailVerifiedAt),
+          emailVerifiedAt: user.emailVerifiedAt ?? null,
         },
         workspace: {
           id: workspace.id,
@@ -162,6 +205,7 @@ export function createAuthRoutes(repo: DatabaseRepository): Router {
           slug: workspace.slug,
           role: 'owner',
         },
+        emailVerificationSent,
       });
     } catch (err: any) {
       console.error('[AIXSHOP Auth] Registration error:', err);
@@ -220,6 +264,8 @@ export function createAuthRoutes(repo: DatabaseRepository): Router {
           id: user.id,
           email: user.email,
           fullName: user.fullName,
+          emailVerified: Boolean(user.emailVerifiedAt),
+          emailVerifiedAt: user.emailVerifiedAt ?? null,
         },
         workspace: {
           id: activeWorkspace.id,
@@ -377,6 +423,124 @@ export function createAuthRoutes(repo: DatabaseRepository): Router {
       } catch (err: any) {
         console.error('[AIXSHOP Auth] Reset password error:', err);
         return res.status(500).json({ error: 'Unable to reset password' });
+      }
+    }
+  );
+
+  // POST /api/auth/verify-email — Single-use account email verification
+  router.post(
+    '/verify-email',
+    authRateLimiter(20, 15 * 60 * 1000, repo, { keyPrefix: 'verify_email' }),
+    async (req, res) => {
+      try {
+        const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+        if (!rawToken) {
+          return res.status(400).json({
+            error: 'Verification token is required',
+            code: 'INVALID_VERIFICATION_TOKEN',
+          });
+        }
+
+        const tokenHash = hashSessionToken(rawToken);
+        const verified = await repo.consumeEmailVerificationToken(tokenHash);
+        if (!verified) {
+          return res.status(400).json({
+            error: 'Email verification link is invalid, expired, or has already been used.',
+            code: 'INVALID_VERIFICATION_TOKEN',
+          });
+        }
+
+        return res.json({
+          success: true,
+          verified: true,
+          userId: verified.userId,
+          emailVerifiedAt: verified.emailVerifiedAt,
+          message: 'Email address verified successfully.',
+        });
+      } catch (err: any) {
+        console.error('[AIXSHOP Auth] Email verification error:', sanitizeSmtpErrorMessage(err));
+        return res.status(500).json({ error: 'Unable to verify email address' });
+      }
+    }
+  );
+
+  // POST /api/auth/resend-verification — Authenticated single-use verification resend
+  router.post(
+    '/resend-verification',
+    requireAuth,
+    authRateLimiter(5, 15 * 60 * 1000, repo, { keyPrefix: 'resend_verify' }),
+    async (req: AuthRequest, res) => {
+      try {
+        const user = await repo.getUserById(req.user!.id);
+        if (!user) {
+          return res.status(404).json({ error: 'User account not found', code: 'USER_NOT_FOUND' });
+        }
+
+        if (user.emailVerifiedAt) {
+          return res.json({
+            success: true,
+            alreadyVerified: true,
+            emailVerifiedAt: user.emailVerifiedAt,
+            message: 'Your email address is already verified.',
+          });
+        }
+
+        const transport = checkEmailTransportAvailability();
+        if (!transport.available) {
+          return res.status(503).json({
+            error: 'Verification email service is temporarily unavailable. Please try again later.',
+            code: 'EMAIL_SERVICE_UNAVAILABLE',
+          });
+        }
+
+        const rawVerifyToken = generateSessionToken();
+        const verifyTokenHash = hashSessionToken(rawVerifyToken);
+        const verifyTokenId = `emv_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+        const ttlHours = 24;
+        const verifyExpiresAt = new Date(Date.now() + ttlHours * 60 * 60 * 1000).toISOString();
+        const baseUrl = getTrustedBaseUrl(req);
+        const verifyUrl = `${baseUrl}/#verify_email_token=${encodeURIComponent(rawVerifyToken)}`;
+
+        await repo.createEmailVerificationToken({
+          id: verifyTokenId,
+          userId: user.id,
+          tokenHash: verifyTokenHash,
+          expiresAt: verifyExpiresAt,
+          requestedIp: req.ip,
+        });
+
+        let delivery;
+        try {
+          delivery = await sendAccountVerificationEmail({
+            to: user.email,
+            fullName: user.fullName,
+            verifyUrl,
+            ttlHours,
+          });
+        } catch (sendErr: any) {
+          delivery = {
+            delivered: false,
+            mode: 'smtp' as const,
+            error: sanitizeSmtpErrorMessage(sendErr),
+          };
+        }
+
+        if (!delivery.delivered) {
+          await repo.invalidateEmailVerificationToken(verifyTokenId).catch(() => {});
+          return res.status(503).json({
+            error: 'Unable to send verification email right now. Please try again later.',
+            code: 'EMAIL_DELIVERY_FAILED',
+          });
+        }
+
+        return res.json({
+          success: true,
+          sent: true,
+          message: 'Verification email sent. Check your inbox and follow the single-use verification link.',
+        });
+      } catch (err: any) {
+        console.error('[AIXSHOP Auth] Resend verification error:', sanitizeSmtpErrorMessage(err));
+        return res.status(500).json({ error: 'Unable to resend verification email' });
       }
     }
   );

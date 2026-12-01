@@ -1,9 +1,17 @@
 import crypto from 'node:crypto';
 import { DatabaseRepository } from '../db/repository';
 import { ShopifyConnectionRecord } from './types';
-import { isValidShopDomain, normalizeShopDomain, verifyShopifyConnection } from './client';
+import { isValidShopDomain, normalizeShopDomain, verifyShopifyConnection, executeShopifyGraphQL } from './client';
 import { encryptCredential, decryptCredential, verifyHmacSha256 } from '../security/encryption';
 import { getTrustedShopifyUrls } from '../config/productionConfig';
+import { defaultOpsAlertService } from '../services/monitoringService';
+import { sendShopifyReauthRequiredEmail } from '../services/emailService';
+import {
+  DEFAULT_SHOPIFY_WEBHOOK_TOPICS,
+  getShopifyWebhookSubscriptionsWithStatus,
+  registerShopifyWebhookSubscriptions,
+  WebhookRegistrationResult,
+} from './webhookService';
 
 export const DEFAULT_SHOPIFY_SCOPES = 'read_products';
 
@@ -110,6 +118,13 @@ export async function initiateShopifyConnect(
  * 4. Compute SHA256 HMAC using SHOPIFY_API_SECRET.
  * 5. Compare in constant time with provided `hmac`.
  */
+function formatShopifyHmacParamValue(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(v => JSON.stringify(String(v ?? ''))).join(', ')}]`;
+  }
+  return String(value ?? '');
+}
+
 export function verifyShopifyCallbackHmac(
   queryParams: Record<string, any>,
   apiSecret: string
@@ -124,7 +139,7 @@ export function verifyShopifyCallbackHmac(
     .sort();
 
   const message = keys
-    .map(key => `${key}=${queryParams[key]}`)
+    .map(key => `${key}=${formatShopifyHmacParamValue(queryParams[key])}`)
     .join('&');
 
   return verifyHmacSha256(message, apiSecret, providedHmac);
@@ -135,6 +150,7 @@ export interface CallbackExchangeResult {
   shopDomain: string;
   grantedScopes: string;
   shopName?: string;
+  webhookRegistration?: WebhookRegistrationResult[];
 }
 
 /**
@@ -149,9 +165,9 @@ export interface CallbackExchangeResult {
 export async function handleShopifyCallback(
   repo: DatabaseRepository,
   queryParams: Record<string, any>,
-  options: { customFetch?: typeof fetch } = {}
+  options: { customFetch?: typeof fetch; skipAutoWebhookRegistration?: boolean } = {}
 ): Promise<CallbackExchangeResult> {
-  const { apiSecret, apiKey } = getShopifyOAuthEnv();
+  const { apiSecret, apiKey, webhookUrl } = getShopifyOAuthEnv();
   if (!apiSecret || !apiKey) {
     throw new Error('[AIXSHOP Shopify OAuth] SHOPIFY_API_KEY or SHOPIFY_API_SECRET is not configured.');
   }
@@ -283,7 +299,51 @@ export async function handleShopifyCallback(
     updatedAt: nowIso,
   };
 
-  const savedConnection = await repo.saveShopifyConnection(connection);
+  let savedConnection = await repo.saveShopifyConnection(connection);
+  let webhookRegistration: WebhookRegistrationResult[] | undefined;
+
+  // 6. Best-effort automatic webhook subscription registration upon successful OAuth installation.
+  // Never fails OAuth installation if webhook registration is partial or unavailable in an offline test mock.
+  if (!options.skipAutoWebhookRegistration && webhookUrl) {
+    try {
+      const regResults = await registerShopifyWebhookSubscriptions(
+        shop,
+        rawAccessToken,
+        webhookUrl,
+        DEFAULT_SHOPIFY_WEBHOOK_TOPICS,
+        { customFetch: fetchFn }
+      );
+      webhookRegistration = regResults;
+      const successfulResults = regResults.filter(r => r.success);
+      if (successfulResults.length > 0) {
+        const regIso = new Date().toISOString();
+        savedConnection = await repo.saveShopifyConnection({
+          ...savedConnection,
+          webhookSubscriptions: successfulResults.map(r => ({
+            id: r.id || `registered_${r.topic}`,
+            topic: r.topic,
+            callbackUrl: webhookUrl,
+            active: false,
+            status: 'unverified' as const,
+          })),
+          webhookVerificationStatus: 'registered_unverified',
+          webhookVerificationDetails: {
+            registeredAt: regIso,
+            registeredTopics: successfulResults.map(r => r.topic),
+            expectedCallbackUrl: webhookUrl,
+            verificationMode: 'cached',
+            autoRegisteredOnInstall: true,
+          },
+          updatedAt: regIso,
+        });
+      }
+    } catch (webhookRegErr: any) {
+      console.warn(
+        '[AIXSHOP Shopify OAuth] Best-effort webhook auto-registration on callback failed:',
+        webhookRegErr?.message || 'Unknown error'
+      );
+    }
+  }
 
   // Update store profile connector status & truthful Shopify OAuth identity
   const storeProfile = await repo.getStoreByWorkspace(workspaceId);
@@ -336,6 +396,7 @@ export async function handleShopifyCallback(
     shopDomain: shop,
     grantedScopes,
     shopName: verifyResult.shopName,
+    ...(webhookRegistration ? { webhookRegistration } : {}),
   };
 }
 
@@ -352,6 +413,42 @@ const refreshLocks = new Map<string, Promise<any>>();
  * serializes concurrent refresh calls with a workspace lock, and marks reauthorization_required
  * if the refresh token has expired or been revoked.
  */
+async function notifyShopifyReauthRequired(
+  repo: DatabaseRepository,
+  workspaceId: string,
+  shopDomain: string,
+  reason: string
+): Promise<void> {
+  void defaultOpsAlertService
+    .sendAlert({
+      severity: 'warning',
+      alertKey: `shopify_reauth_required:${workspaceId}`,
+      title: 'Shopify Reauthorization Required',
+      summary: `Workspace ${workspaceId} (${shopDomain}) requires Shopify OAuth reauthorization: ${reason}`,
+      workspaceId,
+      details: { shopDomain, reason },
+    })
+    .catch(() => {});
+
+  try {
+    const [recipient, workspace] = await Promise.all([
+      repo.getWorkspaceBillingRecipient(workspaceId),
+      repo.getWorkspaceById(workspaceId),
+    ]);
+    if (recipient?.email) {
+      await sendShopifyReauthRequiredEmail({
+        to: recipient.email,
+        fullName: recipient.fullName,
+        workspaceName: workspace?.name,
+        shopDomain,
+        reason,
+      });
+    }
+  } catch {
+    // Best-effort merchant notification; never mask underlying refresh error
+  }
+}
+
 export async function refreshShopifyToken(
   repo: DatabaseRepository,
   workspaceId: string,
@@ -378,8 +475,18 @@ export async function refreshShopifyToken(
       }
 
       if (!connection.refreshTokenEncrypted) {
+        const wasAlreadyReauthRequired =
+          connection.status === 'reauthorization_required' || connection.status === 'reauth_required';
         connection.status = 'reauthorization_required';
         await saveConnection(connection);
+        if (!wasAlreadyReauthRequired) {
+          await notifyShopifyReauthRequired(
+            repo,
+            workspaceId,
+            connection.shopDomain,
+            'No Shopify OAuth refresh token was available.'
+          );
+        }
         throw new Error(
           `[AIXSHOP Shopify Refresh] No refresh token available for store ${connection.shopDomain}. Reauthorization required.`
         );
@@ -419,8 +526,18 @@ export async function refreshShopifyToken(
       if (!response.ok) {
         const errText = typeof response.text === 'function' ? await response.text() : '';
         if (response.status === 400 || response.status === 401) {
+          const wasAlreadyReauthRequired =
+            connection.status === 'reauthorization_required' || connection.status === 'reauth_required';
           connection.status = 'reauthorization_required';
           await saveConnection(connection);
+          if (!wasAlreadyReauthRequired) {
+            await notifyShopifyReauthRequired(
+              repo,
+              workspaceId,
+              connection.shopDomain,
+              `Shopify rejected token refresh with HTTP ${response.status}.`
+            );
+          }
           throw new Error(
             `[AIXSHOP Shopify Refresh] Merchant reauthorization required: refresh token expired or revoked for ${connection.shopDomain}.`
           );
@@ -511,11 +628,94 @@ export async function getValidShopifyAccessToken(
  */
 export async function disconnectShopify(
   repo: DatabaseRepository,
-  workspaceId: string
-): Promise<{ success: boolean; message: string }> {
+  workspaceId: string,
+  options: { customFetch?: typeof fetch; revokeRemote?: boolean } = {}
+): Promise<{
+  success: boolean;
+  message: string;
+  remoteWebhooksRemoved?: number;
+  remoteRevoked?: boolean;
+  warning?: string;
+}> {
   const connection = await repo.getShopifyConnection(workspaceId);
   if (!connection) {
     return { success: true, message: 'No Shopify connection existed for workspace.' };
+  }
+
+  let remoteWebhooksRemoved = 0;
+  let remoteRevoked = false;
+  let remoteWarning: string | undefined;
+
+  const shouldAttemptRemoteCleanup =
+    Boolean(connection.accessTokenEncrypted) &&
+    options.revokeRemote !== false &&
+    (Boolean(options.customFetch) ||
+      options.revokeRemote === true ||
+      process.env.NODE_ENV === 'production');
+
+  if (shouldAttemptRemoteCleanup) {
+    try {
+      const accessToken = decryptCredential(connection.accessTokenEncrypted);
+      const fetchFn = options.customFetch || fetch;
+      const { webhookUrl } = getShopifyOAuthEnv();
+
+      // Best-effort remote webhook subscription deletion
+      try {
+        const liveSubs = await getShopifyWebhookSubscriptionsWithStatus(
+          connection.shopDomain,
+          accessToken,
+          { customFetch: fetchFn, maxPages: 5 }
+        );
+        const idsToDelete = liveSubs.subscriptions
+          .filter(s => !webhookUrl || !s.callbackUrl || s.callbackUrl === webhookUrl)
+          .map(s => s.id);
+
+        const deleteMutation = `
+          mutation webhookSubscriptionDelete($id: ID!) {
+            webhookSubscriptionDelete(id: $id) {
+              deletedWebhookSubscriptionId
+              userErrors { field message }
+            }
+          }
+        `;
+        for (const subId of idsToDelete) {
+          try {
+            const delRes = await executeShopifyGraphQL<{
+              webhookSubscriptionDelete: { deletedWebhookSubscriptionId: string | null };
+            }>(connection.shopDomain, accessToken, deleteMutation, { id: subId }, { customFetch: fetchFn, maxRetries: 0, timeoutMs: 5000 });
+            if (delRes.data?.webhookSubscriptionDelete?.deletedWebhookSubscriptionId) {
+              remoteWebhooksRemoved++;
+            }
+          } catch {
+            // Continue revoking access token even if individual webhook delete fails
+          }
+        }
+      } catch {
+        // Proceed with remote token revocation
+      }
+
+      // Best-effort Shopify Admin API permission revocation (REST api_permissions/current.json)
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+      try {
+        const revokeRes = await fetchFn(
+          `https://${connection.shopDomain}/admin/api_permissions/current.json`,
+          {
+            method: 'DELETE',
+            headers: {
+              'X-Shopify-Access-Token': accessToken,
+              'Accept': 'application/json',
+            },
+            signal: controller ? controller.signal : undefined,
+          }
+        );
+        remoteRevoked = revokeRes.ok || revokeRes.status === 200 || revokeRes.status === 204;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch (err: any) {
+      remoteWarning = `Local credentials were deleted, though remote Shopify cleanup encountered an error: ${err?.message || 'network unavailable'}`;
+    }
   }
 
   await repo.deleteShopifyConnection(workspaceId);
@@ -544,6 +744,11 @@ export async function disconnectShopify(
 
   return {
     success: true,
-    message: `Successfully removed stored credentials and disconnected Shopify store ${connection.shopDomain} locally. Catalog data and audit history preserved. To completely remove AIXSHOP permissions, uninstall the app from Shopify Admin > Apps settings.`,
+    remoteWebhooksRemoved,
+    remoteRevoked,
+    ...(remoteWarning ? { warning: remoteWarning } : {}),
+    message: remoteRevoked
+      ? `Successfully revoked Shopify access token, removed ${remoteWebhooksRemoved} remote webhook(s), and disconnected ${connection.shopDomain}. Catalog data and audit history preserved.`
+      : `Successfully removed stored credentials and disconnected Shopify store ${connection.shopDomain} locally. Catalog data and audit history preserved. To completely remove AIXSHOP permissions, uninstall the app from Shopify Admin > Apps settings.`,
   };
 }

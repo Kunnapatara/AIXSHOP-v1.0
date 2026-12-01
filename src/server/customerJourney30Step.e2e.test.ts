@@ -509,6 +509,10 @@ describe('Task E — Complete 30-Step Commercial Customer Journey E2E (PASS — 
     assert.ok(cookieA);
     const regABody = await regA.json();
     const wsA = regABody.workspace.id;
+    assert.equal(smtpServer.messages.length, 1);
+    assert.match(smtpServer.messages[0].subject, /Verify your AIXSHOP email address/i);
+    assert.match(smtpServer.messages[0].rawData, /#verify_email_token=([^\s\r\n]+)/);
+    smtpServer.messages.length = 0;
 
     const authHeaders = (extra: Record<string, string> = {}) => ({
       Cookie: `aixshop_session=${cookieA}`,

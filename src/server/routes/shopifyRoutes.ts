@@ -19,11 +19,14 @@ import {
 import { syncShopifyCatalog, resumeShopifySync } from '../shopify/syncService';
 import { 
   processShopifyWebhook, 
+  processShopifyComplianceWebhook,
+  recoverFailedShopifyWebhooks,
   registerShopifyWebhookSubscriptions,
   verifyShopifyWebhookSubscriptionsLive 
 } from '../shopify/webhookService';
 import { executeShopifyWriteBack, ShopifyWriteBackError } from '../shopify/writeBackService';
-import { ShopifyPublicStatus } from '../shopify/types';
+import { ShopifyComplianceTopic, ShopifyPublicStatus } from '../shopify/types';
+import { resolveWorkspacePlanEntitlement } from '../services/entitlementService';
 import { getTrustedBaseUrl, resolveTrustedRedirectUrl } from '../config/productionConfig';
 
 export function createShopifyRoutes(repo: DatabaseRepository): Router {
@@ -52,17 +55,54 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
   router.get('/status', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const workspaceId = req.workspace!.id;
-      const connection = await repo.getShopifyConnection(workspaceId);
-      const latestSync = await repo.getLatestShopifySyncRun(workspaceId);
+      const [
+        connection,
+        latestSync,
+        recentSyncRuns,
+        storeProfile,
+        subscription,
+        failedWebhooksCount,
+      ] = await Promise.all([
+        repo.getShopifyConnection(workspaceId),
+        repo.getLatestShopifySyncRun(workspaceId),
+        repo.getShopifySyncRuns(workspaceId, 5),
+        repo.getStoreByWorkspace(workspaceId),
+        repo.getSubscriptionByWorkspace(workspaceId),
+        repo.countFailedShopifyWebhookEvents(workspaceId),
+      ]);
 
       const canResumeSync = Boolean(
         latestSync?.status === 'partially_completed' && latestSync?.cursorResumed
       );
 
+      const resolvedEntitlement = resolveWorkspacePlanEntitlement(storeProfile, subscription);
+      const currentUsage = storeProfile?.skuCount || 0;
+      const numericLimit = resolvedEntitlement.isUnlimited ? null : resolvedEntitlement.skuLimit;
+      const entitlementSummary: ShopifyPublicStatus['entitlement'] = {
+        tier: resolvedEntitlement.tier,
+        skuLimit: numericLimit,
+        currentUsage,
+        remainingQuota: numericLimit === null ? null : Math.max(0, numericLimit - currentUsage),
+        isUnlimited: resolvedEntitlement.isUnlimited,
+        subscriptionStatus: resolvedEntitlement.subscriptionStatus,
+      };
+      const lastSyncSummary: ShopifyPublicStatus['lastSync'] = latestSync
+        ? {
+            status: latestSync.status,
+            completedAt: latestSync.completedAt || null,
+            productsDiscovered: latestSync.productsDiscovered,
+            productsImported: latestSync.productsImported,
+            variantsImported: latestSync.variantsImported,
+            excludedByPlan: latestSync.excludedByPlan,
+            error: latestSync.errorMessage || null,
+          }
+        : null;
+
       if (!connection || connection.status === 'disconnected') {
         const status: ShopifyPublicStatus = {
           connected: false,
           status: 'not_connected',
+          reauthorizationRequired: false,
           shopDomain: connection?.shopDomain || null,
           grantedScopes: [],
           writeBackAuthorized: false,
@@ -72,7 +112,11 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
           refreshTokenExpiresAt: null,
           webhookStatus: 'not_configured',
           activeWebhooks: [],
+          failedWebhooksCount,
           latestSync,
+          lastSync: lastSyncSummary,
+          entitlement: entitlementSummary,
+          recentSyncRuns,
           canResumeSync,
           webhookDetails: {
             verificationMode: 'cached',
@@ -94,9 +138,13 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
         const liveResult = await verifyShopifyWebhookSubscriptionsLive(repo, workspaceId);
         const refreshedConnection = (await repo.getShopifyConnection(workspaceId)) || connection;
         const activeWebhooks = liveResult.liveSubscriptions.map(w => w.topic);
+        const isReauthReq =
+          refreshedConnection.status === 'reauthorization_required' ||
+          refreshedConnection.status === 'reauth_required';
         const status: ShopifyPublicStatus = {
           connected: refreshedConnection.status === 'connected',
           status: refreshedConnection.status,
+          reauthorizationRequired: isReauthReq,
           shopDomain: refreshedConnection.shopDomain,
           grantedScopes: refreshedConnection.grantedScopes.split(',').map(s => s.trim()).filter(Boolean),
           writeBackAuthorized:
@@ -108,7 +156,11 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
           refreshTokenExpiresAt: refreshedConnection.refreshTokenExpiresAt || null,
           webhookStatus: liveResult.status,
           activeWebhooks,
+          failedWebhooksCount,
           latestSync,
+          lastSync: lastSyncSummary,
+          entitlement: entitlementSummary,
+          recentSyncRuns,
           canResumeSync,
           webhookDetails: {
             verificationMode: 'live',
@@ -149,9 +201,13 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
       }
 
       const details = connection.webhookVerificationDetails || {};
+      const isReauthReq =
+        connection.status === 'reauthorization_required' ||
+        connection.status === 'reauth_required';
       const status: ShopifyPublicStatus = {
         connected: connection.status === 'connected',
         status: connection.status,
+        reauthorizationRequired: isReauthReq,
         shopDomain: connection.shopDomain,
         grantedScopes: connection.grantedScopes.split(',').map(s => s.trim()).filter(Boolean),
         writeBackAuthorized:
@@ -163,7 +219,11 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
         refreshTokenExpiresAt: connection.refreshTokenExpiresAt || null,
         webhookStatus: cachedWebhookStatus,
         activeWebhooks,
+        failedWebhooksCount,
         latestSync,
+        lastSync: lastSyncSummary,
+        entitlement: entitlementSummary,
+        recentSyncRuns,
         canResumeSync,
         webhookDetails: {
           verificationMode: 'cached',
@@ -425,6 +485,18 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
     }
   });
 
+  // 4c-bis. POST /api/shopify/webhooks/recover — Replays failed webhooks for this workspace
+  router.post('/webhooks/recover', requireAuth, requireRole(['owner', 'admin']), shopifyControlLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const workspaceId = req.workspace!.id;
+      const summary = await recoverFailedShopifyWebhooks(repo, { workspaceId });
+      return res.json({ success: true, ...summary });
+    } catch (err: any) {
+      console.error('[AIXSHOP Shopify Webhooks] Recovery error:', err);
+      return res.status(500).json({ error: err.message || 'Failed to recover failed Shopify webhooks' });
+    }
+  });
+
   // 4d. GET /api/shopify/sync/runs — Lists recent sync runs for UI operational monitoring
   router.get('/sync/runs', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
@@ -483,6 +555,39 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
       return res.status(status).json({ error: err.message || 'Webhook processing failed' });
     }
   });
+
+  // 6a. Mandatory Shopify GDPR Compliance Webhooks (HMAC-verified raw body)
+  const complianceRoutes: Array<{ path: string; topic: ShopifyComplianceTopic }> = [
+    { path: '/webhooks/customers/data_request', topic: 'customers/data_request' },
+    { path: '/webhooks/customers/redact', topic: 'customers/redact' },
+    { path: '/webhooks/shop/redact', topic: 'shop/redact' },
+  ];
+
+  for (const routeCfg of complianceRoutes) {
+    router.post(routeCfg.path, async (req, res) => {
+      try {
+        const rawBody = (req as any).rawBody || req.body;
+        if (!rawBody) {
+          return res.status(400).json({ error: 'Missing raw request body for compliance webhook HMAC verification' });
+        }
+
+        const result = await processShopifyComplianceWebhook(repo, rawBody, req.headers, routeCfg.topic);
+        return res.status(200).json({
+          success: true,
+          ...result,
+        });
+      } catch (err: any) {
+        console.error(`[AIXSHOP Shopify Compliance Webhook ${routeCfg.topic}] Error:`, err.message);
+        const status =
+          typeof err.statusCode === 'number'
+            ? err.statusCode
+            : err.message?.includes('HMAC')
+            ? 401
+            : 500;
+        return res.status(status).json({ error: err.message || 'Compliance webhook processing failed' });
+      }
+    });
+  }
 
   // 7. POST /api/shopify/write-back/:actionId — Executes approved remediation write-back to Shopify Admin API with read-back verification
   router.post(

@@ -625,6 +625,10 @@ describe('AIXSHOP v1.0 — Commercial Paywall, Workstream B (Auth/Recovery) & Wo
 
     test('Forgot/Reset Password enforces non-enumeration, fragment reset_token, Referrer-Policy, single-use/expiry validation, and full session revocation', async () => {
       const m = await registerMerchant('recover-user@example.com', 'Recovery Shop', 'InitialPass123!');
+      const regOutbox = getDevEmailOutbox();
+      assert.equal(regOutbox.length, 1);
+      assert.match(regOutbox[0].subject, /Verify your AIXSHOP email address/i);
+      clearDevEmailOutbox();
 
       // Check HTML meta no-referrer and HTTP Referrer-Policy header
       const indexHtml = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf8');

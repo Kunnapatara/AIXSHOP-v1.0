@@ -73,12 +73,14 @@ pg_restore \
 echo "[AIXSHOP Restore Verify] Checking schema_migrations and core table integrity..."
 psql "$SCRATCH_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
 SELECT COUNT(*) AS migration_count FROM schema_migrations;
-SELECT filename FROM schema_migrations WHERE filename = '019_writeback_and_billing_emails.sql';
+SELECT filename FROM schema_migrations WHERE filename = '021_email_verification_and_compliance_events.sql';
 SELECT
   (SELECT COUNT(*) FROM workspaces) AS workspaces_count,
   (SELECT COUNT(*) FROM stores) AS stores_count,
   (SELECT COUNT(*) FROM subscriptions) AS subscriptions_count,
   (SELECT COUNT(*) FROM billing_email_deliveries) AS billing_email_deliveries_count,
+  (SELECT COUNT(*) FROM email_verification_tokens) AS email_verification_tokens_count,
+  (SELECT COUNT(*) FROM shopify_compliance_events) AS shopify_compliance_events_count,
   (SELECT COUNT(*) FROM shopify_connections) AS shopify_connections_count;
 SQL
 

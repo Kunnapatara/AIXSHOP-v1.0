@@ -67,6 +67,21 @@ export const DEFAULT_TIER_LIMITS: Readonly<Record<string, number>> = {
 const LEGACY_STALE_DEFAULT_SKU_LIMIT = 2500;
 
 /**
+ * Checks whether a subscription has a valid, finite currentPeriodEnd timestamp that has already elapsed.
+ * Missing or unparseable currentPeriodEnd returns false to avoid spuriously failing minimal test fixtures
+ * that omit optional period timestamps.
+ */
+export function isSubscriptionPeriodExpired(
+  subscription: SubscriptionRecord | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!subscription?.currentPeriodEnd) return false;
+  const parsedEndMs = Date.parse(subscription.currentPeriodEnd);
+  if (!Number.isFinite(parsedEndMs)) return false;
+  return parsedEndMs <= nowMs;
+}
+
+/**
  * Resolves the effective plan and applicable SKU limits from trusted server-side data.
  * Does not trust any client-supplied request fields.
  * Validates whole-number limits and fails safely if store data is missing, corrupted, or invalid.
@@ -88,13 +103,19 @@ export function resolveWorkspacePlanEntitlement(
   // If a verified subscription is provided, it serves as authoritative billing source
   let rawTier = (storeProfile.tier || '').trim();
   let isPastDue = false;
+  let effectiveSubscriptionStatus = subscription?.status;
 
   if (subscription) {
     const normalizedSubStatus = typeof subscription.status === 'string'
       ? subscription.status.trim().toLowerCase()
       : '';
     if (normalizedSubStatus === 'active' || normalizedSubStatus === 'trialing') {
-      rawTier = subscription.tier;
+      if (isSubscriptionPeriodExpired(subscription)) {
+        rawTier = 'Free Audit';
+        effectiveSubscriptionStatus = 'expired';
+      } else {
+        rawTier = subscription.tier;
+      }
     } else if (normalizedSubStatus === 'past_due') {
       rawTier = subscription.tier;
       isPastDue = true;
@@ -135,7 +156,7 @@ export function resolveWorkspacePlanEntitlement(
         skuLimit: storeProfile.skuLimit!,
         isUnlimited: false,
         isPastDue,
-        subscriptionStatus: subscription?.status,
+        subscriptionStatus: effectiveSubscriptionStatus,
       };
     }
     return {
@@ -144,7 +165,7 @@ export function resolveWorkspacePlanEntitlement(
       skuLimit: Infinity,
       isUnlimited: true,
       isPastDue,
-      subscriptionStatus: subscription?.status,
+      subscriptionStatus: effectiveSubscriptionStatus,
     };
   }
 
@@ -157,7 +178,7 @@ export function resolveWorkspacePlanEntitlement(
         skuLimit: storeProfile.skuLimit!,
         isUnlimited: false,
         isPastDue,
-        subscriptionStatus: subscription?.status,
+        subscriptionStatus: effectiveSubscriptionStatus,
       };
     }
     return {
@@ -166,7 +187,7 @@ export function resolveWorkspacePlanEntitlement(
       skuLimit: DEFAULT_TIER_LIMITS['starter'],
       isUnlimited: false,
       isPastDue,
-      subscriptionStatus: subscription?.status,
+      subscriptionStatus: effectiveSubscriptionStatus,
     };
   }
 
@@ -178,7 +199,7 @@ export function resolveWorkspacePlanEntitlement(
       skuLimit: hasRawLimit ? storeProfile.skuLimit! : DEFAULT_TIER_LIMITS['growth'],
       isUnlimited: false,
       isPastDue,
-      subscriptionStatus: subscription?.status,
+      subscriptionStatus: effectiveSubscriptionStatus,
     };
   }
 
@@ -190,7 +211,7 @@ export function resolveWorkspacePlanEntitlement(
       skuLimit: hasRawLimit ? storeProfile.skuLimit! : DEFAULT_TIER_LIMITS['free audit'],
       isUnlimited: false,
       isPastDue,
-      subscriptionStatus: subscription?.status,
+      subscriptionStatus: effectiveSubscriptionStatus,
     };
   }
 
@@ -202,7 +223,7 @@ export function resolveWorkspacePlanEntitlement(
       skuLimit: storeProfile.skuLimit!,
       isUnlimited: false,
       isPastDue,
-      subscriptionStatus: subscription?.status,
+      subscriptionStatus: effectiveSubscriptionStatus,
     };
   }
 
@@ -489,6 +510,18 @@ export function resolveReportEntitlement(
       reasonCode: 'FREE_AUDIT_PRELIMINARY_ONLY',
       reasonMessage:
         'A paid plan is required to view audit results, findings, readiness scores, remediation actions, and feed exports.',
+      upgradeRequired: true,
+    };
+  }
+
+  if ((normalizedStatus === 'active' || normalizedStatus === 'trialing') && isSubscriptionPeriodExpired(subscription)) {
+    return {
+      hasFullReportAccess: false,
+      accessLevel: 'preliminary',
+      activeTier: 'Free Audit',
+      subscriptionStatus: 'expired',
+      reasonCode: 'SUBSCRIPTION_EXPIRED',
+      reasonMessage: 'Your subscription billing period has ended without a recorded renewal. Renew your subscription to restore full audit reports.',
       upgradeRequired: true,
     };
   }

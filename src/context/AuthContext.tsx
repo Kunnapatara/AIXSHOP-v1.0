@@ -46,13 +46,16 @@ interface AuthContextType {
   authModalOpen: boolean;
   authModalMode: AuthModalMode;
   pendingResetToken?: string | null;
+  emailVerificationNotice?: { status: 'success' | 'error'; message: string } | null;
   openAuthModal: (mode?: AuthModalMode) => void;
   closeAuthModal: () => void;
   clearPendingResetToken?: () => void;
+  clearEmailVerificationNotice?: () => void;
   login: (email: string, pass: string) => Promise<{ success: boolean; error?: string }>;
   register: (data: { email: string; password: string; fullName: string; workspaceName: string }) => Promise<{ success: boolean; error?: string }>;
   forgotPassword?: (email: string) => Promise<{ success: boolean; message?: string; error?: string }>;
   resetPassword?: (token: string, newPassword: string) => Promise<{ success: boolean; message?: string; error?: string }>;
+  resendVerification?: () => Promise<{ success: boolean; message?: string; error?: string }>;
   logout: () => Promise<void>;
   switchWorkspace: (workspaceId: string) => Promise<boolean>;
 }
@@ -67,6 +70,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('login');
   const [pendingResetToken, setPendingResetToken] = useState<string | null>(null);
+  const [emailVerificationNotice, setEmailVerificationNotice] = useState<{
+    status: 'success' | 'error';
+    message: string;
+  } | null>(null);
   const userRef = useRef<AuthUser | null>(null);
   const syncInFlightRef = useRef<boolean>(false);
 
@@ -74,22 +81,24 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     userRef.current = user;
   }, [user]);
 
-  const stripResetTokenFromUrl = () => {
+  const stripTokenParamsFromUrl = (paramNames: string[] = ['reset_token', 'verify_email_token']) => {
     if (typeof window !== 'undefined' && window.location && typeof window.history?.replaceState === 'function') {
       try {
         const url = new URL(window.location.href);
         let modified = false;
-        if (url.searchParams.has('reset_token')) {
-          url.searchParams.delete('reset_token');
-          modified = true;
-        }
-        if (url.hash && url.hash.includes('reset_token=')) {
-          const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
-          if (hashParams.has('reset_token')) {
-            hashParams.delete('reset_token');
-            const remainingHash = hashParams.toString();
-            url.hash = remainingHash ? `#${remainingHash}` : '';
+        for (const paramName of paramNames) {
+          if (url.searchParams.has(paramName)) {
+            url.searchParams.delete(paramName);
             modified = true;
+          }
+          if (url.hash && url.hash.includes(`${paramName}=`)) {
+            const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
+            if (hashParams.has(paramName)) {
+              hashParams.delete(paramName);
+              const remainingHash = hashParams.toString();
+              url.hash = remainingHash ? `#${remainingHash}` : '';
+              modified = true;
+            }
           }
         }
         if (modified) {
@@ -106,20 +115,53 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   useEffect(() => {
     if (typeof window !== 'undefined' && window.location) {
       try {
-        let token: string | null = null;
+        let resetToken: string | null = null;
+        let verifyEmailToken: string | null = null;
         if (typeof window.location.hash === 'string' && window.location.hash.length > 1) {
           const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-          token = hashParams.get('reset_token');
+          resetToken = hashParams.get('reset_token');
+          verifyEmailToken = hashParams.get('verify_email_token');
         }
-        if (!token && typeof window.location.search === 'string' && window.location.search.length > 1) {
+        if (!resetToken && typeof window.location.search === 'string' && window.location.search.length > 1) {
           const searchParams = new URLSearchParams(window.location.search);
-          token = searchParams.get('reset_token');
+          resetToken = searchParams.get('reset_token');
         }
-        if (token && token.trim()) {
-          setPendingResetToken(token.trim());
+        if (!verifyEmailToken && typeof window.location.search === 'string' && window.location.search.length > 1) {
+          const searchParams = new URLSearchParams(window.location.search);
+          verifyEmailToken = searchParams.get('verify_email_token');
+        }
+        if (resetToken && resetToken.trim()) {
+          setPendingResetToken(resetToken.trim());
           setAuthModalMode('reset');
           setAuthModalOpen(true);
-          stripResetTokenFromUrl();
+          stripTokenParamsFromUrl(['reset_token']);
+        }
+        if (verifyEmailToken && verifyEmailToken.trim()) {
+          const cleanVerifyToken = verifyEmailToken.trim();
+          stripTokenParamsFromUrl(['verify_email_token']);
+          void apiClient
+            .verifyEmail(cleanVerifyToken)
+            .then((res) => {
+              setEmailVerificationNotice({
+                status: 'success',
+                message: res.message || 'Email address verified successfully.',
+              });
+              setUser((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      emailVerified: true,
+                      emailVerifiedAt: res.emailVerifiedAt || new Date().toISOString(),
+                    }
+                  : prev
+              );
+            })
+            .catch((err: any) => {
+              setEmailVerificationNotice({
+                status: 'error',
+                message: err?.message || 'Email verification link is invalid or expired.',
+              });
+            });
         }
       } catch {
         // Ignore restricted URL environments
@@ -208,7 +250,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const clearPendingResetToken = () => {
     setPendingResetToken(null);
-    stripResetTokenFromUrl();
+    stripTokenParamsFromUrl(['reset_token']);
+  };
+
+  const clearEmailVerificationNotice = () => {
+    setEmailVerificationNotice(null);
   };
 
   const openAuthModal = (mode: AuthModalMode = 'login') => {
@@ -268,6 +314,26 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
+  const resendVerification = async () => {
+    try {
+      const res = await apiClient.resendVerification();
+      if (res.alreadyVerified) {
+        setUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                emailVerified: true,
+                emailVerifiedAt: res.emailVerifiedAt || prev.emailVerifiedAt || new Date().toISOString(),
+              }
+            : prev
+        );
+      }
+      return { success: true, message: res.message };
+    } catch (err: any) {
+      return { success: false, error: err.message || 'Unable to resend verification email' };
+    }
+  };
+
   const logout = async () => {
     try {
       await apiClient.logout();
@@ -302,13 +368,16 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         authModalOpen,
         authModalMode,
         pendingResetToken,
+        emailVerificationNotice,
         openAuthModal,
         closeAuthModal,
         clearPendingResetToken,
+        clearEmailVerificationNotice,
         login,
         register,
         forgotPassword,
         resetPassword,
+        resendVerification,
         logout,
         switchWorkspace,
       }}

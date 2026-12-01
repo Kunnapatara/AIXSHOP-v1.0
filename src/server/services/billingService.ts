@@ -1308,8 +1308,12 @@ export class BillingService {
         }
 
         // Verify Price ID if present against authoritative catalog
+        const providerPriceMap =
+          typeof (this.provider as any).getPlanPriceMap === 'function'
+            ? (this.provider as any).getPlanPriceMap()
+            : undefined;
         const priceId = dataObj.line_items?.data?.[0]?.price?.id || dataObj.priceId || dataObj.metadata?.priceId;
-        let planFromPrice = priceId ? findPlanByPriceId(priceId) : null;
+        let planFromPrice = priceId ? findPlanByPriceId(String(priceId), providerPriceMap) : null;
         if (priceId && !planFromPrice && isStripe) {
           const err: any = new Error(`[Billing] Configured price ID "${priceId}" is not associated with an authoritative plan.`);
           err.statusCode = 400;
@@ -1451,7 +1455,54 @@ export class BillingService {
           };
         }
 
-        const tier: PlanTier = dataObj.metadata?.tier || dataObj.tier || existingSub?.tier || 'Starter';
+        // Resolve authoritative plan tier from Stripe Price ID first (handles Customer Portal plan changes
+        // where subscription metadata.tier may be stale or absent). Fail closed if an unrecognized Price ID
+        // arrives while Stripe price configuration is active.
+        const providerPriceMap =
+          typeof (this.provider as any).getPlanPriceMap === 'function'
+            ? (this.provider as any).getPlanPriceMap()
+            : undefined;
+        const itemPriceId =
+          dataObj.items?.data?.[0]?.price?.id ||
+          dataObj.items?.data?.[0]?.plan?.id ||
+          dataObj.plan?.id ||
+          dataObj.priceId;
+        const hasConfiguredStripePrices = Boolean(
+          process.env.STRIPE_PRICE_STARTER ||
+          process.env.STRIPE_PRICE_ID_STARTER ||
+          process.env.STRIPE_PRICE_GROWTH ||
+          process.env.STRIPE_PRICE_ID_GROWTH ||
+          process.env.STRIPE_PRICE_ENTERPRISE ||
+          process.env.STRIPE_PRICE_ID_ENTERPRISE ||
+          (providerPriceMap && Object.keys(providerPriceMap).length > 0)
+        );
+
+        let resolvedTier: PlanTier | undefined;
+        if (itemPriceId) {
+          const planFromPrice = findPlanByPriceId(String(itemPriceId), providerPriceMap);
+          if (planFromPrice) {
+            resolvedTier = planFromPrice.tier;
+          } else if (this.provider.providerName === 'stripe' || hasConfiguredStripePrices) {
+            const msg = `[Billing] Unrecognized Stripe Price ID "${itemPriceId}" in ${event.type} for workspace ${workspaceId}; refusing unverified tier elevation.`;
+            void defaultOpsAlertService
+              .sendAlert({
+                severity: 'error',
+                alertKey: `billing_unrecognized_price_id:${String(itemPriceId)}`,
+                title: 'Unrecognized Stripe Price ID on Subscription Update',
+                summary: msg,
+                workspaceId,
+                details: { eventId: event.id, eventType: event.type, priceId: String(itemPriceId) },
+              })
+              .catch(() => {});
+            return {
+              success: false,
+              action: 'ignored',
+              message: msg,
+            };
+          }
+        }
+
+        const tier: PlanTier = resolvedTier || dataObj.metadata?.tier || dataObj.tier || existingSub?.tier || 'Starter';
         const statusEval = normalizeStripeSubscriptionStatus(dataObj.status);
         const status: SubscriptionRecord['status'] = statusEval.status;
         const cancelAtPeriodEnd = Boolean(dataObj.cancel_at_period_end);

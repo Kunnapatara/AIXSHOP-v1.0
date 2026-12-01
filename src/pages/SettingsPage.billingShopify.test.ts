@@ -359,11 +359,35 @@ function renderSettings(
     initialTab?: 'profile' | 'workspace' | 'connectors' | 'subscription';
     isAuthenticated?: boolean;
     appOverrides?: Partial<AppContextType>;
+    authOverrides?: {
+      user?: {
+        id: string;
+        email: string;
+        fullName: string;
+        emailVerified?: boolean;
+        emailVerifiedAt?: string | null;
+      } | null;
+      emailVerificationNotice?: { status: 'success' | 'error'; message: string } | null;
+      clearEmailVerificationNotice?: () => void;
+      resendVerification?: () => Promise<{
+        success: boolean;
+        sent?: boolean;
+        alreadyVerified?: boolean;
+        message?: string;
+        error?: string;
+      }>;
+    };
   } = {}
 ) {
   const authed = opts.isAuthenticated ?? true;
   const authModalCalls: string[] = [];
   const root: Root = createRoot(dom.container);
+  const resolvedUser =
+    opts.authOverrides?.user !== undefined
+      ? opts.authOverrides.user
+      : authed
+      ? { id: 'u1', email: 'merchant@store.com', fullName: 'Merchant Owner', emailVerified: true }
+      : null;
 
   const renderPromise = act(async () => {
     root.render(
@@ -371,13 +395,16 @@ function renderSettings(
         AuthContext.Provider,
         {
           value: {
-            user: authed ? { id: 'u1', email: 'merchant@store.com', fullName: 'Merchant Owner' } : null,
+            user: resolvedUser,
             activeWorkspace: authed ? { id: 'ws_1', name: 'Solstice WS', slug: 'solstice-ws', role: 'owner' } : null,
             workspaces: authed ? [{ id: 'ws_1', name: 'Solstice WS', slug: 'solstice-ws', role: 'owner' }] : [],
             isAuthenticated: authed,
             isLoading: false,
             authModalOpen: false,
             authModalMode: 'login',
+            emailVerificationNotice: opts.authOverrides?.emailVerificationNotice ?? null,
+            clearEmailVerificationNotice: opts.authOverrides?.clearEmailVerificationNotice,
+            resendVerification: opts.authOverrides?.resendVerification,
             openAuthModal: (mode = 'login') => authModalCalls.push(mode),
             closeAuthModal: () => {},
             login: async () => ({ success: true }),
@@ -409,6 +436,7 @@ describe('Task C3, C4 & C5: SettingsPage Billing & Shopify OAuth Integration', (
   let origShopifyStatus: typeof apiClient.getShopifyStatus;
   let origShopifyRuns: typeof apiClient.getShopifySyncRuns;
   let origConnectShopify: typeof apiClient.connectShopify;
+  let origRecoverWebhooks: typeof apiClient.recoverShopifyWebhooks;
 
   beforeEach(() => {
     prevWindow = (globalThis as any).window;
@@ -423,6 +451,7 @@ describe('Task C3, C4 & C5: SettingsPage Billing & Shopify OAuth Integration', (
     origShopifyStatus = apiClient.getShopifyStatus;
     origShopifyRuns = apiClient.getShopifySyncRuns;
     origConnectShopify = apiClient.connectShopify;
+    origRecoverWebhooks = apiClient.recoverShopifyWebhooks;
   });
 
   afterEach(() => {
@@ -433,6 +462,7 @@ describe('Task C3, C4 & C5: SettingsPage Billing & Shopify OAuth Integration', (
     apiClient.getShopifyStatus = origShopifyStatus;
     apiClient.getShopifySyncRuns = origShopifyRuns;
     apiClient.connectShopify = origConnectShopify;
+    apiClient.recoverShopifyWebhooks = origRecoverWebhooks;
 
     (globalThis as any).window = prevWindow;
     (globalThis as any).document = prevDocument;
@@ -1011,6 +1041,212 @@ describe('Task C3, C4 & C5: SettingsPage Billing & Shopify OAuth Integration', (
 
       await act(async () => {
         root.unmount();
+      });
+    });
+
+    test('renders Shopify Reauthorization Required banner, authentic Starter/250 quota, and triggers Recover Failed Webhooks', async () => {
+      const dom = createUiTestDom();
+      (globalThis as any).window = dom.win;
+      (globalThis as any).document = dom.doc;
+
+      // 1. Reauthorization Required banner even when connected=false
+      const reconnectDomains: string[] = [];
+      apiClient.getShopifyStatus = async () => ({
+        connected: false,
+        status: 'reauthorization_required',
+        reauthorizationRequired: true,
+        shopDomain: 'reauth-needed.myshopify.com',
+        grantedScopes: ['read_products'],
+        installedAt: '2026-11-01T00:00:00.000Z',
+        lastVerifiedAt: '2026-11-15T00:00:00.000Z',
+      });
+      apiClient.getShopifySyncRuns = async () => ({ success: true, syncRuns: [] });
+      apiClient.connectShopify = async (shop) => {
+        reconnectDomains.push(shop);
+        return {
+          success: true,
+          authUrl: 'https://reauth-needed.myshopify.com/admin/oauth/authorize?client_id=cid&state=st_r',
+          state: 'st_r',
+          shopDomain: shop,
+        };
+      };
+
+      const reauthRender = renderSettings(dom, { initialTab: 'connectors' });
+      await reauthRender.renderPromise;
+
+      assert.match(dom.container.textContent, /Shopify Reauthorization Required/);
+      assert.match(dom.container.textContent, /reauth-needed\.myshopify\.com/);
+      const reconnectBtn = findButtonByText(dom.container, 'Reconnect Shopify Store');
+      assert.ok(reconnectBtn, 'Reconnect Shopify Store button should render on reauthorization_required');
+
+      await act(async () => {
+        getReactProps(reconnectBtn).onClick?.();
+      });
+      assert.deepEqual(reconnectDomains, ['reauth-needed.myshopify.com']);
+      assert.equal(
+        dom.locationStub.href,
+        'https://reauth-needed.myshopify.com/admin/oauth/authorize?client_id=cid&state=st_r'
+      );
+
+      await act(async () => {
+        reauthRender.root.unmount();
+      });
+
+      // 2. Connected state with Starter 250 SKU entitlement (never Growth/2500 fallback) + failedWebhooksCount=2 recovery button
+      const dom2 = createUiTestDom();
+      (globalThis as any).window = dom2.win;
+      (globalThis as any).document = dom2.doc;
+      let recoverCalls = 0;
+
+      apiClient.getShopifyStatus = async () => ({
+        connected: true,
+        status: 'connected',
+        reauthorizationRequired: false,
+        shopDomain: 'starter-store.myshopify.com',
+        grantedScopes: ['read_products'],
+        installedAt: '2026-11-01T00:00:00.000Z',
+        lastVerifiedAt: '2026-11-20T00:00:00.000Z',
+        failedWebhooksCount: 2,
+        entitlement: {
+          tier: 'Starter',
+          skuLimit: 250,
+          currentUsage: 40,
+          remainingQuota: 210,
+          isUnlimited: false,
+          subscriptionStatus: 'active',
+        },
+        webhookStatus: 'registered_unverified',
+        activeWebhooks: ['PRODUCTS_CREATE', 'PRODUCTS_UPDATE'],
+      });
+      apiClient.recoverShopifyWebhooks = async () => {
+        recoverCalls += 1;
+        return {
+          success: true,
+          scanned: 2,
+          recovered: 2,
+          ignored: 0,
+          failed: 0,
+          permanentlyFailed: 0,
+          skipped: 0,
+          details: [],
+        };
+      };
+
+      const connectedRender = renderSettings(dom2, {
+        initialTab: 'connectors',
+        appOverrides: {
+          storeProfile: {
+            ...initialStoreProfile,
+            tier: 'Starter',
+            skuCount: 40,
+            skuLimit: 250,
+          },
+        },
+      });
+      await connectedRender.renderPromise;
+
+      const text2 = dom2.container.textContent;
+      assert.match(text2, /250 SKUs/);
+      assert.match(text2, /Starter tier/);
+      assert.doesNotMatch(text2, /Growth tier/, 'Must never fall back to hardcoded Growth tier');
+
+      const recoverBtn = findButtonByText(dom2.container, 'Recover Failed Webhooks (2)');
+      assert.ok(recoverBtn, 'Recover Failed Webhooks button should appear when failedWebhooksCount > 0');
+
+      await act(async () => {
+        getReactProps(recoverBtn).onClick?.();
+      });
+      assert.equal(recoverCalls, 1);
+
+      await act(async () => {
+        connectedRender.root.unmount();
+      });
+    });
+  });
+
+  describe('Phase 1 Commercial Readiness: Workspace Email Verification UI', () => {
+    test('displays Unverified badge, triggers resendVerification, renders emailVerificationNotice, and displays Verified badge when verified', async () => {
+      const dom = createUiTestDom();
+      (globalThis as any).window = dom.win;
+      (globalThis as any).document = dom.doc;
+
+      let resendCount = 0;
+      let dismissCount = 0;
+      const toasts: Array<{ title: string; message: string }> = [];
+
+      const unverifiedRender = renderSettings(dom, {
+        initialTab: 'workspace',
+        appOverrides: {
+          addToast: (title, message) => toasts.push({ title, message }),
+        },
+        authOverrides: {
+          user: {
+            id: 'u_unv',
+            email: 'new-merchant@store.com',
+            fullName: 'New Merchant',
+            emailVerified: false,
+            emailVerifiedAt: null,
+          },
+          emailVerificationNotice: {
+            status: 'error',
+            message: 'Email verification link has expired.',
+          },
+          clearEmailVerificationNotice: () => {
+            dismissCount += 1;
+          },
+          resendVerification: async () => {
+            resendCount += 1;
+            return { success: true, sent: true, message: 'Verification email sent to your inbox.' };
+          },
+        },
+      });
+      await unverifiedRender.renderPromise;
+
+      const text = dom.container.textContent;
+      assert.match(text, /Unverified/);
+      assert.match(text, /Email verification link has expired/);
+
+      const resendBtn = findButtonByText(dom.container, 'Resend verification email');
+      assert.ok(resendBtn);
+      await act(async () => {
+        getReactProps(resendBtn).onClick?.();
+      });
+      assert.equal(resendCount, 1);
+      assert.ok(toasts.some(t => t.title === 'Verification Email'));
+
+      const dismissBtn = findButtonByText(dom.container, 'Dismiss');
+      assert.ok(dismissBtn);
+      await act(async () => {
+        getReactProps(dismissBtn).onClick?.();
+      });
+      assert.equal(dismissCount, 1);
+
+      await act(async () => {
+        unverifiedRender.root.unmount();
+      });
+
+      const domVerified = createUiTestDom();
+      (globalThis as any).window = domVerified.win;
+      (globalThis as any).document = domVerified.doc;
+      const verifiedRender = renderSettings(domVerified, {
+        initialTab: 'workspace',
+        authOverrides: {
+          user: {
+            id: 'u_ver',
+            email: 'verified@store.com',
+            fullName: 'Verified Owner',
+            emailVerified: true,
+            emailVerifiedAt: '2026-12-01T00:00:00.000Z',
+          },
+        },
+      });
+      await verifiedRender.renderPromise;
+
+      assert.match(domVerified.container.textContent, /Verified/);
+      assert.equal(findButtonByText(domVerified.container, 'Resend verification email'), undefined);
+
+      await act(async () => {
+        verifiedRender.root.unmount();
       });
     });
   });

@@ -101,7 +101,7 @@ export const TermsOfServicePage: React.FC = () => {
               <span>3. Subscriptions, Free Audit Limits &amp; Billing</span>
             </h2>
             <p className="text-xs sm:text-sm text-stone-600">
-              Free Audit workspaces enforce paywall restrictions on full diagnostic audit outputs until an active paid subscription is verified through Stripe. Recurring subscription fees, renewals, upgrades, and cancellations are managed via Stripe Checkout and the Stripe Customer Billing Portal according to the active workspace plan.
+              Free Audit workspaces enforce paywall restrictions on full diagnostic audit outputs until an active paid subscription is verified through Stripe. Recurring subscription fees, renewals, upgrades, period expirations, and cancellations are managed via Stripe Checkout and the Stripe Customer Billing Portal according to the active workspace plan. Where enabled, merchant email verification is required prior to initiating paid checkout.
             </p>
           </section>
 

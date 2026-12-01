@@ -117,7 +117,7 @@ export const PrivacyPolicyPage: React.FC = () => {
                 <strong>Shopify Admin API:</strong> Synchronizes merchant-authorized product catalog fields when OAuth is connected.
               </li>
               <li>
-                <strong>SMTP Transactional Mail Provider:</strong> Delivers password recovery and billing lifecycle notifications.
+                <strong>SMTP Transactional Mail Provider:</strong> Delivers account email verification, password recovery, Shopify reconnection notices, and billing lifecycle notifications.
               </li>
             </ul>
           </section>
@@ -125,10 +125,10 @@ export const PrivacyPolicyPage: React.FC = () => {
           <section className="space-y-2.5 text-sm text-stone-700 leading-relaxed">
             <h2 className="text-base font-bold text-stone-950 flex items-center gap-2">
               <FileText className="w-4 h-4 text-orange-600" />
-              <span>4. Data Retention, Deletion &amp; Contact Placeholder</span>
+              <span>4. Data Retention, Deletion, Shopify GDPR Webhooks &amp; Contact Placeholder</span>
             </h2>
             <p className="text-xs sm:text-sm text-stone-600">
-              Authenticated merchants may delete their account and solely owned workspaces from Settings. Specific retention periods, Data Processing Addendum (DPA) terms, GDPR/CCPA rights workflows, and verified privacy contact details (<code className="font-mono">[INSERT LEGAL ENTITY &amp; PRIVACY CONTACT EMAIL]</code>) must be finalized by legal counsel prior to production launch.
+              Authenticated merchants may delete their account and solely owned workspaces from Settings. AIXSHOP also exposes HMAC-verified Shopify compliance webhook handlers (<code className="font-mono">customers/data_request</code>, <code className="font-mono">customers/redact</code>, and <code className="font-mono">shop/redact</code>) to record compliance requests and purge connected Shopify credentials and synced store metadata upon shop redaction. Specific retention periods, Data Processing Addendum (DPA) terms, GDPR/CCPA rights workflows, and verified privacy contact details (<code className="font-mono">[INSERT LEGAL ENTITY &amp; PRIVACY CONTACT EMAIL]</code>) must be finalized by legal counsel prior to production launch.
             </p>
           </section>
         </div>

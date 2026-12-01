@@ -113,9 +113,27 @@ export interface ShopifyWebhookEventRecord {
   leaseExpiresAt?: string | null;
   attemptCount?: number;
   lastError?: string | null;
+  nextRetryAt?: string | null;
   processedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export type ShopifyComplianceTopic = 'customers/data_request' | 'customers/redact' | 'shop/redact';
+
+export interface ShopifyComplianceEventRecord {
+  id: string;
+  topic: ShopifyComplianceTopic;
+  shopDomain: string;
+  workspaceId?: string | null;
+  deliveryId?: string | null;
+  eventKey: string;
+  customerId?: string | null;
+  ordersRequestedCount: number;
+  payload: Record<string, any>;
+  actionTaken: string;
+  processedAt: string;
+  createdAt: string;
 }
 
 export interface ShopifyWebhookClaimResult {
@@ -137,16 +155,35 @@ export interface ShopifyOAuthStateRecord {
 export interface ShopifyPublicStatus {
   connected: boolean;
   status: 'not_connected' | 'connected' | 'reauth_required' | 'reauthorization_required' | 'disconnected';
+  reauthorizationRequired?: boolean;
   shopDomain: string | null;
   grantedScopes: string[];
   writeBackAuthorized?: boolean;
   installedAt: string | null;
   lastVerifiedAt: string | null;
   latestSync: ShopifySyncRunRecord | null;
+  lastSync?: {
+    status: string;
+    completedAt: string | null;
+    productsDiscovered: number;
+    productsImported: number;
+    variantsImported: number;
+    excludedByPlan: number;
+    error: string | null;
+  } | null;
+  entitlement?: {
+    tier: string;
+    skuLimit: number | null;
+    currentUsage: number;
+    remainingQuota: number | null;
+    isUnlimited: boolean;
+    subscriptionStatus?: string;
+  };
   tokenExpiresAt?: string | null;
   refreshTokenExpiresAt?: string | null;
   webhookStatus: WebhookStatusCategory;
   activeWebhooks: string[];
+  failedWebhooksCount?: number;
   canResumeSync: boolean;
   webhookDetails?: {
     verificationMode: 'live' | 'cached';

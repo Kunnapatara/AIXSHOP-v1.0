@@ -17,6 +17,7 @@ export interface UserRecord {
   email: string;
   passwordHash: string;
   fullName: string;
+  emailVerifiedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -69,6 +70,8 @@ export interface AuthenticatedUser {
   id: string;
   email: string;
   fullName: string;
+  emailVerified: boolean;
+  emailVerifiedAt?: string | null;
 }
 
 export interface AuthenticatedWorkspace {

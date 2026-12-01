@@ -6,7 +6,7 @@
 
 ## 1. Managed PostgreSQL Capabilities & Provider Matrix
 
-AIXSHOP v1.0 uses forward-only PostgreSQL migrations (`001` through `019`) tracked in `schema_migrations` with SHA-256 integrity checksums. For commercial deployment, use a managed PostgreSQL provider with native automated snapshots and Write-Ahead Log (WAL) Point-in-Time Recovery (PITR):
+AIXSHOP v1.0 uses forward-only PostgreSQL migrations (`001` through `021`) tracked in `schema_migrations` with SHA-256 integrity checksums. For commercial deployment, use a managed PostgreSQL provider with native automated snapshots and Write-Ahead Log (WAL) Point-in-Time Recovery (PITR):
 
 | Managed Provider | Automated Daily Backups | Continuous WAL Archiving (PITR) | Clone / Restore Target Model |
 |:---|:---|:---|:---|
@@ -33,13 +33,13 @@ AIXSHOP v1.0 uses forward-only PostgreSQL migrations (`001` through `019`) track
 ## 3. Critical Tables Covered
 
 Restore verification must confirm presence and row-readiness of all AIXSHOP core tenant, security, billing, and sync tables:
-- `users`, `workspaces`, `workspace_memberships`, `sessions`, `password_reset_tokens`
+- `users`, `workspaces`, `workspace_memberships`, `sessions`, `password_reset_tokens`, `email_verification_tokens`
 - `stores`, `workspace_operation_leases`, `auth_rate_limits`
-- `shopify_connections`, `shopify_sync_runs`, `shopify_webhook_events`, `shopify_product_provenance`, `shopify_writeback_operations`
+- `shopify_connections`, `shopify_sync_runs`, `shopify_webhook_events`, `shopify_compliance_events`, `shopify_product_provenance`, `shopify_writeback_operations`
 - `subscriptions`, `billing_events`, `billing_email_deliveries`
 - `audit_runs`, `audit_history_snapshots`, `evidence_documents`, `evidence_review_audit_log`
 - `ai_visibility_imports`, `ai_visibility_metrics`, `ai_visibility_observation_history`
-- `schema_migrations` (`001_initial_schema.sql` through `019_writeback_and_billing_emails.sql`)
+- `schema_migrations` (`001_initial_schema.sql` through `021_email_verification_and_compliance_events.sql`)
 
 ---
 
@@ -68,7 +68,7 @@ Safety guards built into `restore-verify-postgres.sh`:
 2. Refuses if `NODE_ENV="production"`.
 3. Refuses if `SCRATCH_DATABASE_URL` matches `DATABASE_URL` or contains production identifiers (`prod`, `live`, `primary`) instead of explicit scratch/test markers (`scratch`, `restore_verify`, `drill`, `test`, or `localhost`/`127.0.0.1` scratch DB).
 4. Verifies `.sha256` checksum (if present) before restoring.
-5. Runs `pg_restore` into the isolated scratch DB and executes read-only verification queries checking `schema_migrations` count (`>= 19`, including `019_writeback_and_billing_emails.sql`), core table existence (`workspaces`, `stores`, `subscriptions`, `billing_email_deliveries`, `shopify_connections`), and row counts.
+5. Runs `pg_restore` into the isolated scratch DB and executes read-only verification queries checking `schema_migrations` count (`>= 21`, including `021_email_verification_and_compliance_events.sql`), core table existence (`workspaces`, `stores`, `subscriptions`, `billing_email_deliveries`, `email_verification_tokens`, `shopify_compliance_events`, `shopify_connections`), and row counts.
 
 ---
 
@@ -80,7 +80,7 @@ Safety guards built into `restore-verify-postgres.sh`:
    ```bash
    DATABASE_URL="<new-restored-instance-url>" npm run db:status
    ```
-   Confirm `001`–`019` checksums report valid and inspect recent rows in `billing_events`, `billing_email_deliveries`, and `shopify_sync_runs`.
+   Confirm `001`–`021` checksums report valid and inspect recent rows in `billing_events`, `billing_email_deliveries`, and `shopify_sync_runs`.
 4. **Update Connection Secret & Validate:** Point staging/canary or production `DATABASE_URL` secret to the verified restored instance, restart the server, and verify:
    - `GET /api/health/ready` returns `HTTP 200`
    - `npm run billing:recover` sweeps any pending webhook leases safely

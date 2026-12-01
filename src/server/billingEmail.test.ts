@@ -122,6 +122,9 @@ describe('Task D: Checkout Confirmation & Billing Lifecycle Emails (PASS — SIM
 
     try {
       const ws = await registerUserWorkspace('checkout-verify-first');
+      assert.equal(sent.length, 1);
+      assert.match(sent[0].subject, /Verify your AIXSHOP email address/i);
+      sent.length = 0;
       const sessionId = `cs_test_${crypto.randomBytes(4).toString('hex')}`;
       const provider = makeMockCheckoutProvider({
         workspaceId: ws.workspaceId,
@@ -191,6 +194,9 @@ describe('Task D: Checkout Confirmation & Billing Lifecycle Emails (PASS — SIM
 
     try {
       const ws = await registerUserWorkspace('webhook-first');
+      assert.equal(sent.length, 1);
+      assert.match(sent[0].subject, /Verify your AIXSHOP email address/i);
+      sent.length = 0;
       const sessionId = `cs_rev_${crypto.randomBytes(4).toString('hex')}`;
       const sharedSubId = `sub_rev_${sessionId}`;
       const provider = makeMockCheckoutProvider({
@@ -235,6 +241,9 @@ describe('Task D: Checkout Confirmation & Billing Lifecycle Emails (PASS — SIM
 
     try {
       const ws = await registerUserWorkspace('lifecycle');
+      assert.equal(sent.length, 1);
+      assert.match(sent[0].subject, /Verify your AIXSHOP email address/i);
+      sent.length = 0;
       const provider = new SandboxBillingProvider();
       const billingService = new BillingService(repo, provider);
       const baseTs = Math.floor(Date.now() / 1000);

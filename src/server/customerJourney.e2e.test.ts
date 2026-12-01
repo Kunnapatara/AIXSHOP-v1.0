@@ -214,6 +214,8 @@ describe('AIXSHOP v1.0 — Full Customer Journey E2E & Negative Paths (Local Tes
     assert.ok(regCookie);
     const regBody = await regRes.json();
     const workspaceId = regBody.workspace.id;
+    assert.equal(smtpServer.messages.length, 1);
+    assert.match(smtpServer.messages[0].rawData, /#verify_email_token=([^\s\r\n]+)/);
 
     // CSRF rejection: cookie auth POST without X-Requested-With fails closed
     const csrfRejectRes = await fetch(`${baseUrl}/api/audit/run`, {
@@ -230,9 +232,9 @@ describe('AIXSHOP v1.0 — Full Customer Journey E2E & Negative Paths (Local Tes
       body: JSON.stringify({ email }),
     });
     assert.equal(forgotRes.status, 200);
-    assert.equal(smtpServer.messages.length, 1);
-    assert.equal(smtpServer.messages[0].authSeen, true);
-    const resetTokenMatch = smtpServer.messages[0].rawData.match(/#reset_token=([^\s\r\n]+)/);
+    assert.equal(smtpServer.messages.length, 2);
+    assert.equal(smtpServer.messages[1].authSeen, true);
+    const resetTokenMatch = smtpServer.messages[1].rawData.match(/#reset_token=([^\s\r\n]+)/);
     assert.ok(resetTokenMatch?.[1], 'SMTP email must contain reset_token URL fragment');
     const resetToken = decodeURIComponent(resetTokenMatch[1]);
 

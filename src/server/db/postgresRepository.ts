@@ -280,6 +280,8 @@ export class PostgresRepository implements DatabaseRepository {
       'guest_transfer_audit_log',
       'shopify_writeback_operations',
       'billing_email_deliveries',
+      'email_verification_tokens',
+      'shopify_compliance_events',
     ];
 
     try {
@@ -523,6 +525,7 @@ export class PostgresRepository implements DatabaseRepository {
           '018_guest_transfer_authorizations.sql',
           '019_writeback_and_billing_emails.sql',
           '020_platform_neutral_provenance.sql',
+          '021_email_verification_and_compliance_events.sql',
         ];
         const pendingMigrations = requiredMigrations.filter(m => !appliedMigrations.includes(m));
 
@@ -873,7 +876,7 @@ export class PostgresRepository implements DatabaseRepository {
       const userRes = await client.query(
         `INSERT INTO users (id, email, password_hash, full_name, created_at, updated_at)
          VALUES ($1, $2, $3, $4, NOW(), NOW())
-         RETURNING id, email, password_hash AS "passwordHash", full_name AS "fullName", created_at AS "createdAt", updated_at AS "updatedAt"`,
+         RETURNING id, email, password_hash AS "passwordHash", full_name AS "fullName", email_verified_at AS "emailVerifiedAt", created_at AS "createdAt", updated_at AS "updatedAt"`,
         [data.user.id, data.user.email, data.user.passwordHash, data.user.fullName]
       );
       const user: UserRecord = userRes.rows[0];
@@ -958,7 +961,7 @@ export class PostgresRepository implements DatabaseRepository {
     const query = `
       INSERT INTO users (id, email, password_hash, full_name, created_at, updated_at)
       VALUES ($1, $2, $3, $4, NOW(), NOW())
-      RETURNING id, email, password_hash AS "passwordHash", full_name AS "fullName", created_at AS "createdAt", updated_at AS "updatedAt"
+      RETURNING id, email, password_hash AS "passwordHash", full_name AS "fullName", email_verified_at AS "emailVerifiedAt", created_at AS "createdAt", updated_at AS "updatedAt"
     `;
     const res = await this.query(query, [data.id, data.email, data.passwordHash, data.fullName]);
     return res.rows[0];
@@ -966,7 +969,7 @@ export class PostgresRepository implements DatabaseRepository {
 
   async getUserByEmail(email: string): Promise<UserRecord | null> {
     const query = `
-      SELECT id, email, password_hash AS "passwordHash", full_name AS "fullName", created_at AS "createdAt", updated_at AS "updatedAt"
+      SELECT id, email, password_hash AS "passwordHash", full_name AS "fullName", email_verified_at AS "emailVerifiedAt", created_at AS "createdAt", updated_at AS "updatedAt"
       FROM users
       WHERE LOWER(email) = LOWER($1)
       LIMIT 1
@@ -977,7 +980,7 @@ export class PostgresRepository implements DatabaseRepository {
 
   async getUserById(id: string): Promise<UserRecord | null> {
     const query = `
-      SELECT id, email, password_hash AS "passwordHash", full_name AS "fullName", created_at AS "createdAt", updated_at AS "updatedAt"
+      SELECT id, email, password_hash AS "passwordHash", full_name AS "fullName", email_verified_at AS "emailVerifiedAt", created_at AS "createdAt", updated_at AS "updatedAt"
       FROM users
       WHERE id = $1
       LIMIT 1
@@ -4070,6 +4073,7 @@ export class PostgresRepository implements DatabaseRepository {
         delivery_id = COALESCE(EXCLUDED.delivery_id, shopify_webhook_events.delivery_id),
         lease_owner = EXCLUDED.lease_owner,
         lease_expires_at = clock_timestamp() + ($9 * INTERVAL '1 millisecond'),
+        next_retry_at = NULL,
         attempt_count = COALESCE(shopify_webhook_events.attempt_count, 0) + 1,
         retry_count = COALESCE(shopify_webhook_events.retry_count, 0) + 1,
         updated_at = clock_timestamp()
@@ -4086,6 +4090,7 @@ export class PostgresRepository implements DatabaseRepository {
         payload_json AS "payload", status, retry_count AS "retryCount",
         lease_owner AS "leaseOwner", lease_expires_at AS "leaseExpiresAt",
         attempt_count AS "attemptCount", last_error AS "lastError",
+        next_retry_at AS "nextRetryAt",
         processed_at AS "processedAt", created_at AS "createdAt", updated_at AS "updatedAt"`,
       [
         event.id,
@@ -4110,6 +4115,7 @@ export class PostgresRepository implements DatabaseRepository {
         event: {
           ...row,
           leaseExpiresAt: row.leaseExpiresAt ? new Date(row.leaseExpiresAt).toISOString() : null,
+          nextRetryAt: row.nextRetryAt ? new Date(row.nextRetryAt).toISOString() : null,
           processedAt: row.processedAt ? new Date(row.processedAt).toISOString() : null,
           createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : event.createdAt,
           updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : event.updatedAt,
@@ -4124,6 +4130,7 @@ export class PostgresRepository implements DatabaseRepository {
         payload_json AS "payload", status, retry_count AS "retryCount",
         lease_owner AS "leaseOwner", lease_expires_at AS "leaseExpiresAt",
         attempt_count AS "attemptCount", last_error AS "lastError",
+        next_retry_at AS "nextRetryAt",
         processed_at AS "processedAt", created_at AS "createdAt", updated_at AS "updatedAt"
        FROM shopify_webhook_events
        WHERE shop_domain = $1 AND topic = $2 AND event_id = $3`,
@@ -4150,7 +4157,8 @@ export class PostgresRepository implements DatabaseRepository {
     topic: string,
     status: 'processing' | 'processed' | 'failed' | 'ignored',
     error?: string,
-    leaseOwner?: string
+    leaseOwner?: string,
+    nextRetryAt?: string | null
   ): Promise<void> {
     return this.updateShopifyWebhookEventStatusWithClient(
       { query: (text: string, params?: any[]) => this.query(text, params) },
@@ -4159,7 +4167,8 @@ export class PostgresRepository implements DatabaseRepository {
       topic,
       status,
       error,
-      leaseOwner
+      leaseOwner,
+      nextRetryAt
     );
   }
 
@@ -4170,9 +4179,10 @@ export class PostgresRepository implements DatabaseRepository {
     topic: string,
     status: 'processing' | 'processed' | 'failed' | 'ignored',
     error?: string,
-    leaseOwner?: string
+    leaseOwner?: string,
+    nextRetryAt?: string | null
   ): Promise<void> {
-    const params: any[] = [shopDomain, topic, eventId, status, error || null];
+    const params: any[] = [shopDomain, topic, eventId, status, error || null, nextRetryAt || null];
     let whereClause = 'WHERE shop_domain = $1 AND topic = $2 AND event_id = $3';
     if (leaseOwner) {
       params.push(leaseOwner);
@@ -4189,6 +4199,7 @@ export class PostgresRepository implements DatabaseRepository {
       `UPDATE shopify_webhook_events
        SET status = CAST($4 AS VARCHAR(32)),
            last_error = $5,
+           next_retry_at = CASE WHEN CAST($4 AS VARCHAR(32)) = 'failed' THEN COALESCE($6::timestamptz, next_retry_at) ELSE NULL END,
            lease_expires_at = CASE WHEN CAST($4 AS VARCHAR(32)) <> 'processing' THEN NULL ELSE lease_expires_at END,
            processed_at = CASE WHEN CAST($4 AS VARCHAR(32)) = 'processed' THEN clock_timestamp() ELSE processed_at END,
            updated_at = clock_timestamp()
@@ -4201,6 +4212,217 @@ export class PostgresRepository implements DatabaseRepository {
         `Shopify webhook lease ownership lost or expired for event ${eventId}: stale worker "${leaseOwner}" rejected.`
       );
     }
+  }
+
+  async listRecoverableShopifyWebhookEvents(options?: {
+    maxAttempts?: number;
+    limit?: number;
+    workspaceId?: string;
+  }): Promise<import('../shopify/types').ShopifyWebhookEventRecord[]> {
+    const maxAttempts = Math.max(1, options?.maxAttempts ?? 5);
+    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    const res = await this.query<any>(
+      `SELECT id, workspace_id AS "workspaceId", shop_domain AS "shopDomain",
+              event_id AS "eventId", topic, delivery_id AS "deliveryId",
+              payload_json AS "payload", status, retry_count AS "retryCount",
+              lease_owner AS "leaseOwner", lease_expires_at AS "leaseExpiresAt",
+              attempt_count AS "attemptCount", last_error AS "lastError",
+              next_retry_at AS "nextRetryAt",
+              processed_at AS "processedAt", created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM shopify_webhook_events
+       WHERE ($1::varchar IS NULL OR workspace_id = $1)
+         AND COALESCE(attempt_count, retry_count, 0) < $2
+         AND (
+           (status = 'failed' AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp()))
+           OR (
+             status = 'processing' AND (
+               (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
+               OR (lease_expires_at IS NULL AND updated_at < clock_timestamp() - INTERVAL '5 minutes')
+             )
+           )
+         )
+       ORDER BY updated_at ASC
+       LIMIT $3`,
+      [options?.workspaceId || null, maxAttempts, limit]
+    );
+    return res.rows.map((row: any) => ({
+      ...row,
+      payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload || {},
+      leaseExpiresAt: row.leaseExpiresAt ? new Date(row.leaseExpiresAt).toISOString() : null,
+      nextRetryAt: row.nextRetryAt ? new Date(row.nextRetryAt).toISOString() : null,
+      processedAt: row.processedAt ? new Date(row.processedAt).toISOString() : null,
+      createdAt: new Date(row.createdAt).toISOString(),
+      updatedAt: new Date(row.updatedAt).toISOString(),
+    }));
+  }
+
+  async countFailedShopifyWebhookEvents(workspaceId: string): Promise<number> {
+    const res = await this.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM shopify_webhook_events WHERE workspace_id = $1 AND status = 'failed'`,
+      [workspaceId]
+    );
+    return Number(res.rows[0]?.count ?? 0);
+  }
+
+  private mapShopifyComplianceRow(r: any): import('../shopify/types').ShopifyComplianceEventRecord {
+    return {
+      id: r.id,
+      topic: r.topic,
+      shopDomain: r.shopDomain,
+      workspaceId: r.workspaceId ?? null,
+      deliveryId: r.deliveryId ?? null,
+      eventKey: r.eventKey,
+      customerId: r.customerId ?? null,
+      ordersRequestedCount: Number(r.ordersRequestedCount ?? 0),
+      payload: typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload || {},
+      actionTaken: r.actionTaken,
+      processedAt: new Date(r.processedAt).toISOString(),
+      createdAt: new Date(r.createdAt).toISOString(),
+    };
+  }
+
+  async recordShopifyComplianceEvent(
+    event: import('../shopify/types').ShopifyComplianceEventRecord
+  ): Promise<{
+    recorded: boolean;
+    duplicate: boolean;
+    event: import('../shopify/types').ShopifyComplianceEventRecord;
+  }> {
+    const normShop = event.shopDomain.trim().toLowerCase();
+    const insRes = await this.query<any>(
+      `INSERT INTO shopify_compliance_events (
+         id, topic, shop_domain, workspace_id, delivery_id, event_key,
+         customer_id, orders_requested_count, payload_json, action_taken, processed_at, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, COALESCE($11::timestamptz, NOW()), NOW())
+       ON CONFLICT (shop_domain, topic, event_key) DO NOTHING
+       RETURNING
+         id, topic, shop_domain AS "shopDomain", workspace_id AS "workspaceId",
+         delivery_id AS "deliveryId", event_key AS "eventKey", customer_id AS "customerId",
+         orders_requested_count AS "ordersRequestedCount", payload_json AS "payload",
+         action_taken AS "actionTaken", processed_at AS "processedAt", created_at AS "createdAt"`,
+      [
+        event.id,
+        event.topic,
+        normShop,
+        event.workspaceId ?? null,
+        event.deliveryId ?? null,
+        event.eventKey,
+        event.customerId ?? null,
+        event.ordersRequestedCount ?? 0,
+        JSON.stringify(event.payload || {}),
+        event.actionTaken,
+        event.processedAt || null,
+      ]
+    );
+    if (insRes.rows.length > 0) {
+      return {
+        recorded: true,
+        duplicate: false,
+        event: this.mapShopifyComplianceRow(insRes.rows[0]),
+      };
+    }
+
+    const existingRes = await this.query<any>(
+      `SELECT
+         id, topic, shop_domain AS "shopDomain", workspace_id AS "workspaceId",
+         delivery_id AS "deliveryId", event_key AS "eventKey", customer_id AS "customerId",
+         orders_requested_count AS "ordersRequestedCount", payload_json AS "payload",
+         action_taken AS "actionTaken", processed_at AS "processedAt", created_at AS "createdAt"
+       FROM shopify_compliance_events
+       WHERE shop_domain = $1 AND topic = $2 AND event_key = $3
+       LIMIT 1`,
+      [normShop, event.topic, event.eventKey]
+    );
+    return {
+      recorded: false,
+      duplicate: true,
+      event: existingRes.rows[0] ? this.mapShopifyComplianceRow(existingRes.rows[0]) : { ...event, shopDomain: normShop },
+    };
+  }
+
+  async listShopifyComplianceEvents(shopDomain: string): Promise<import('../shopify/types').ShopifyComplianceEventRecord[]> {
+    const res = await this.query<any>(
+      `SELECT
+         id, topic, shop_domain AS "shopDomain", workspace_id AS "workspaceId",
+         delivery_id AS "deliveryId", event_key AS "eventKey", customer_id AS "customerId",
+         orders_requested_count AS "ordersRequestedCount", payload_json AS "payload",
+         action_taken AS "actionTaken", processed_at AS "processedAt", created_at AS "createdAt"
+       FROM shopify_compliance_events
+       WHERE LOWER(shop_domain) = LOWER($1)
+       ORDER BY processed_at DESC`,
+      [shopDomain.trim().toLowerCase()]
+    );
+    return res.rows.map((r: any) => this.mapShopifyComplianceRow(r));
+  }
+
+  async redactShopifyShopData(shopDomain: string): Promise<{
+    workspacesAffected: string[];
+    redactedConnections: number;
+    clearedOauthStates: number;
+    deletedProvenanceRows: number;
+  }> {
+    const normShop = shopDomain.trim().toLowerCase();
+    return this.withTransaction(async (client) => {
+      const wsRes = await client.query<{ workspace_id: string }>(
+        `SELECT DISTINCT workspace_id FROM (
+           SELECT workspace_id FROM shopify_connections WHERE LOWER(shop_domain) = $1
+           UNION
+           SELECT workspace_id FROM shopify_oauth_states WHERE LOWER(shop_domain) = $1
+           UNION
+           SELECT workspace_id FROM shopify_product_provenance WHERE LOWER(shop_domain) = $1
+           UNION
+           SELECT workspace_id FROM stores WHERE LOWER(shopify_shop_domain) = $1
+         ) affected`,
+        [normShop]
+      );
+      const workspacesAffected = wsRes.rows.map((r) => r.workspace_id).filter(Boolean);
+
+      const redactedAt = new Date().toISOString();
+      const connRes = await client.query(
+        `UPDATE shopify_connections
+         SET status = 'disconnected',
+             access_token_encrypted = '',
+             refresh_token_encrypted = NULL,
+             webhook_subscriptions_json = '[]'::jsonb,
+             webhook_verification_status = 'not_configured',
+             webhook_verification_details = $2::jsonb,
+             updated_at = NOW()
+         WHERE LOWER(shop_domain) = $1`,
+        [normShop, JSON.stringify({ redactedAt, reason: 'shop/redact' })]
+      );
+
+      const stateRes = await client.query(
+        `DELETE FROM shopify_oauth_states WHERE LOWER(shop_domain) = $1`,
+        [normShop]
+      );
+
+      const provRes = await client.query(
+        `DELETE FROM shopify_product_provenance WHERE LOWER(shop_domain) = $1`,
+        [normShop]
+      );
+
+      if (workspacesAffected.length > 0) {
+        await client.query(
+          `DELETE FROM product_provenance WHERE workspace_id = ANY($1::varchar[]) AND platform = 'shopify'`,
+          [workspacesAffected]
+        );
+        await client.query(
+          `UPDATE stores
+           SET shopify_connected = FALSE,
+               shopify_shop_domain = NULL,
+               updated_at = NOW()
+           WHERE workspace_id = ANY($1::varchar[])`,
+          [workspacesAffected]
+        );
+      }
+
+      return {
+        workspacesAffected,
+        redactedConnections: Number(connRes.rowCount || 0),
+        clearedOauthStates: Number(stateRes.rowCount || 0),
+        deletedProvenanceRows: Number(provRes.rowCount || 0),
+      };
+    });
   }
 
   async withShopifyRefreshLock<T>(
@@ -4951,6 +5173,77 @@ export class PostgresRepository implements DatabaseRepository {
       );
 
       return { userId: claimed.userId };
+    });
+  }
+
+  async createEmailVerificationToken(data: {
+    id: string;
+    userId: string;
+    tokenHash: string;
+    expiresAt: string;
+    requestedIp?: string;
+  }): Promise<void> {
+    await this.withTransaction(async (client) => {
+      await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [data.userId]);
+      await client.query(
+        `UPDATE email_verification_tokens
+         SET used_at = NOW()
+         WHERE user_id = $1 AND used_at IS NULL`,
+        [data.userId]
+      );
+      await client.query(
+        `INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at, requested_ip, created_at)
+         VALUES ($1, $2, $3, $4, $5, NOW())`,
+        [data.id, data.userId, data.tokenHash, data.expiresAt, data.requestedIp || null]
+      );
+    });
+  }
+
+  async invalidateEmailVerificationToken(tokenId: string): Promise<void> {
+    await this.query(
+      `UPDATE email_verification_tokens
+       SET used_at = COALESCE(used_at, NOW())
+       WHERE id = $1`,
+      [tokenId]
+    );
+  }
+
+  async consumeEmailVerificationToken(
+    tokenHash: string
+  ): Promise<{ userId: string; emailVerifiedAt: string } | null> {
+    return this.withTransaction(async (client) => {
+      const claimRes = await client.query<{ id: string; userId: string }>(
+        `UPDATE email_verification_tokens
+         SET used_at = NOW()
+         WHERE token_hash = $1
+           AND used_at IS NULL
+           AND expires_at > NOW()
+         RETURNING id, user_id AS "userId"`,
+        [tokenHash]
+      );
+      const claimed = claimRes.rows[0];
+      if (!claimed) {
+        return null;
+      }
+
+      const userRes = await client.query<{ emailVerifiedAt: string }>(
+        `UPDATE users
+         SET email_verified_at = COALESCE(email_verified_at, NOW()), updated_at = NOW()
+         WHERE id = $1
+         RETURNING email_verified_at AS "emailVerifiedAt"`,
+        [claimed.userId]
+      );
+      await client.query(
+        `UPDATE email_verification_tokens
+         SET used_at = NOW()
+         WHERE user_id = $1 AND used_at IS NULL`,
+        [claimed.userId]
+      );
+
+      const verifiedAt = userRes.rows[0]?.emailVerifiedAt
+        ? new Date(userRes.rows[0].emailVerifiedAt).toISOString()
+        : new Date().toISOString();
+      return { userId: claimed.userId, emailVerifiedAt: verifiedAt };
     });
   }
 
@@ -6180,8 +6473,17 @@ export class PostgresRepository implements DatabaseRepository {
 
       let persistedVersion: number | undefined = catalog.catalogVersion;
       if (nextCatalog) {
+        const subRes = await client.query<any>(
+          `SELECT id, workspace_id AS "workspaceId", provider, customer_id AS "customerId", subscription_id AS "subscriptionId",
+                  tier, status, current_period_start AS "currentPeriodStart", current_period_end AS "currentPeriodEnd",
+                  cancel_at_period_end AS "cancelAtPeriodEnd", last_event_created AS "lastEventCreated",
+                  created_at AS "createdAt", updated_at AS "updatedAt"
+           FROM subscriptions WHERE workspace_id = $1 LIMIT 1`,
+          [params.workspaceId]
+        );
+        const subscription: SubscriptionRecord | null = subRes.rows[0] || null;
         const proposedSkus = countCatalogSkus(nextCatalog.products);
-        const quotaCheck = checkPlanQuota(authoritativeStore, [], proposedSkus);
+        const quotaCheck = checkPlanQuota(authoritativeStore, [], proposedSkus, subscription);
         if (!quotaCheck.allowed) {
           throw new PlanQuotaExceededError(quotaCheck);
         }
@@ -6274,7 +6576,7 @@ export class PostgresRepository implements DatabaseRepository {
         }
       } else if (mutation.nextCatalog) {
         const proposedSkus = countCatalogSkus(mutation.nextCatalog.products);
-        const quotaCheck = checkPlanQuota(authoritativeStore, [], proposedSkus);
+        const quotaCheck = checkPlanQuota(authoritativeStore, [], proposedSkus, subscription);
         if (!quotaCheck.allowed) {
           throw new PlanQuotaExceededError(quotaCheck);
         }
@@ -6679,6 +6981,7 @@ export class PostgresRepository implements DatabaseRepository {
       const deletedSessionsCount = Number(sessDel.rowCount || 0);
 
       await client.query(`DELETE FROM password_reset_tokens WHERE user_id = $1`, [userId]);
+      await client.query(`DELETE FROM email_verification_tokens WHERE user_id = $1`, [userId]);
       await client.query(`DELETE FROM workspace_memberships WHERE user_id = $1`, [userId]);
 
       if (deletedWorkspaceIds.length > 0) {
