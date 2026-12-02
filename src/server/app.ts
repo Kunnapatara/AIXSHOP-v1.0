@@ -73,7 +73,35 @@ function extractStrictHostname(rawHostHeader: string | string[] | undefined): st
   }
 }
 
-export function resolvePreviewIframePolicy(req: Pick<express.Request, 'headers' | 'app'>): {
+function isImmediateProxyPeerTrusted(
+  req: Pick<express.Request, 'headers' | 'app'> & { socket?: { remoteAddress?: string } }
+): boolean {
+  const trustProxy = req.app?.get?.('trust proxy');
+  if (
+    trustProxy === undefined ||
+    trustProxy === null ||
+    trustProxy === false ||
+    trustProxy === 0 ||
+    trustProxy === '0' ||
+    trustProxy === 'false' ||
+    trustProxy === true
+  ) {
+    return false;
+  }
+
+  const trustProxyFn = req.app?.get?.('trust proxy fn');
+  const peerIp = String(req.socket?.remoteAddress || '').trim();
+  if (typeof trustProxyFn === 'function') {
+    if (!peerIp) return false;
+    return Boolean(trustProxyFn(peerIp, 0));
+  }
+
+  return false;
+}
+
+export function resolvePreviewIframePolicy(
+  req: Pick<express.Request, 'headers' | 'app'> & { socket?: { remoteAddress?: string } }
+): {
   isProdEnv: boolean;
   allowPreviewIframe: boolean;
 } {
@@ -106,9 +134,14 @@ export function resolvePreviewIframePolicy(req: Pick<express.Request, 'headers' 
     return { isProdEnv, allowPreviewIframe: false };
   }
 
-  const trustProxy = req.app?.get?.('trust proxy');
-  const isProxyTrusted =
-    Boolean(trustProxy) && trustProxy !== 'false' && trustProxy !== '0';
+  const isProxyTrusted = isImmediateProxyPeerTrusted(req);
+  if (isProxyTrusted && req.headers['x-forwarded-proto'] !== undefined) {
+    const rawProto = req.headers['x-forwarded-proto'];
+    const proto = typeof rawProto === 'string' ? rawProto.split(',')[0].trim().toLowerCase() : '';
+    if (proto !== 'https') {
+      return { isProdEnv, allowPreviewIframe: false };
+    }
+  }
 
   const requestHostname =
     isProxyTrusted && req.headers['x-forwarded-host'] !== undefined
