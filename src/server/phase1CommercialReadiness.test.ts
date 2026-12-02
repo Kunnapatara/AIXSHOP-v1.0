@@ -1089,7 +1089,10 @@ describe('AIXSHOP v1.0 — Phase 1 Commercial Readiness Remediation Suite', () =
         delete process.env.ALLOW_AISTUDIO_PREVIEW_IFRAME;
         await withTempServer(async (srvUrl) => {
           const previewRes = await fetch(`${srvUrl}/api/health/live`, {
-            headers: { 'X-Forwarded-Host': 'ais-pre-sample123.asia-southeast1.run.app' },
+            headers: {
+              'X-Forwarded-Host': 'ais-pre-sample123.asia-southeast1.run.app',
+              'X-Forwarded-Proto': 'https',
+            },
           });
           assert.equal(previewRes.status, 200);
           assert.equal(previewRes.headers.get('x-frame-options'), null);
