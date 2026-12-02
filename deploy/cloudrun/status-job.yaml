@@ -1,0 +1,45 @@
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: aixshop-db-status
+  labels:
+    app.kubernetes.io/name: aixshop
+    app.kubernetes.io/component: db-status
+    cloud.googleapis.com/location: REGION
+  annotations:
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    spec:
+      taskCount: 1
+      template:
+        metadata:
+          annotations:
+            run.googleapis.com/execution-environment: gen2
+            # Uncomment and set when connecting via Cloud SQL Auth Proxy unix socket:
+            # run.googleapis.com/cloudsql-instances: PROJECT_ID:REGION:CLOUD_SQL_INSTANCE
+        spec:
+          maxRetries: 0
+          timeoutSeconds: 120
+          serviceAccountName: aixshop-migrator@PROJECT_ID.iam.gserviceaccount.com
+          containers:
+            - name: aixshop-db-status
+              image: REGION-docker.pkg.dev/PROJECT_ID/aixshop/aixshop:IMAGE_TAG
+              command: ["npm"]
+              args: ["run", "db:status"]
+              resources:
+                limits:
+                  cpu: "500m"
+                  memory: "256Mi"
+              env:
+                - name: NODE_ENV
+                  value: "production"
+                - name: DATABASE_SSL
+                  value: "true"
+                - name: DATABASE_SSL_REJECT_UNAUTHORIZED
+                  value: "true"
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: aixshop-database-url
+                      key: latest

@@ -1,0 +1,24 @@
+# Version control & CI
+.git
+.gitignore
+.github
+
+# Dependencies & build artifacts (rebuilt cleanly inside Docker stages)
+node_modules
+dist
+build
+coverage
+
+# Environment & local secret files (NEVER copy real .env files into image)
+.env
+.env.*
+
+# Documentation, local reports, tests & verification artifacts
+docs
+reports
+e2e
+deploy
+scripts
+*.md
+*.log
+.DS_Store

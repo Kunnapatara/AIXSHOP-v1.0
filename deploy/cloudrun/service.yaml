@@ -1,0 +1,168 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: aixshop-web
+  labels:
+    app.kubernetes.io/name: aixshop
+    app.kubernetes.io/component: web
+    cloud.googleapis.com/location: REGION
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "10"
+        run.googleapis.com/startup-cpu-boost: "true"
+        run.googleapis.com/execution-environment: gen2
+        # Uncomment and set when connecting via Cloud SQL Auth Proxy unix socket:
+        # run.googleapis.com/cloudsql-instances: PROJECT_ID:REGION:CLOUD_SQL_INSTANCE
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      serviceAccountName: aixshop-runtime@PROJECT_ID.iam.gserviceaccount.com
+      containers:
+        - name: aixshop-web
+          image: REGION-docker.pkg.dev/PROJECT_ID/aixshop/aixshop:IMAGE_TAG
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          # Startup probe gates traffic until PostgreSQL connection, schema/migrations,
+          # and production config checks pass (/api/health/ready returns HTTP 200).
+          # NOTE: Cloud Run automatically injects PORT=8080 matching containerPort; do not set PORT in env.
+          startupProbe:
+            httpGet:
+              path: /api/health/ready
+              port: 8080
+            initialDelaySeconds: 0
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 12
+          # Liveness probe verifies HTTP server event-loop responsiveness without restarting
+          # containers on transient external dependency latency.
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          env:
+            # ------------------------------------------------------------------
+            # Non-secret runtime configuration (replace placeholders per environment)
+            # ------------------------------------------------------------------
+            - name: NODE_ENV
+              value: "production"
+            - name: TRUST_PROXY
+              value: "1"
+            - name: APP_URL
+              value: "https://REPLACE_WITH_CLOUD_RUN_OR_CUSTOM_HTTPS_DOMAIN"
+            - name: ALLOWED_APP_ORIGINS
+              value: ""
+            - name: AUTH_RATE_LIMIT_FAILURE_MODE
+              value: "fail_closed"
+            - name: DATABASE_SSL
+              value: "true"
+            - name: DATABASE_SSL_REJECT_UNAUTHORIZED
+              value: "true"
+            - name: BILLING_PROVIDER
+              value: "stripe"
+            - name: STRIPE_PRICE_STARTER
+              value: "REPLACE_WITH_STRIPE_PRICE_STARTER"
+            - name: STRIPE_PRICE_GROWTH
+              value: "REPLACE_WITH_STRIPE_PRICE_GROWTH"
+            - name: STRIPE_PRICE_ENTERPRISE
+              value: "REPLACE_WITH_STRIPE_PRICE_ENTERPRISE"
+            - name: SHOPIFY_APP_URL
+              value: "https://REPLACE_WITH_CLOUD_RUN_OR_CUSTOM_HTTPS_DOMAIN"
+            - name: SHOPIFY_SCOPES
+              value: "read_products"
+            - name: SHOPIFY_API_VERSION
+              value: "2026-10"
+            - name: SMTP_HOST
+              value: "REPLACE_WITH_SMTP_HOST"
+            - name: SMTP_PORT
+              value: "587"
+            - name: SMTP_SECURE
+              value: "false"
+            - name: SMTP_STARTTLS
+              value: "true"
+            - name: SMTP_REJECT_UNAUTHORIZED
+              value: "true"
+            - name: SMTP_FROM
+              value: "AIXSHOP <noreply@REPLACE_WITH_DOMAIN>"
+            - name: SUPPORT_EMAIL
+              value: "support@REPLACE_WITH_DOMAIN"
+            - name: SMTP_EHLO_DOMAIN
+              value: "REPLACE_WITH_DOMAIN"
+            - name: BILLING_RECOVERY_ENABLED
+              value: "false"
+            - name: BILLING_EMAIL_RETRY_ENABLED
+              value: "false"
+
+            # ------------------------------------------------------------------
+            # Secret Manager references (NEVER store real secrets in this file)
+            # ------------------------------------------------------------------
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-database-url
+                  key: latest
+            - name: SHOPIFY_TOKEN_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-shopify-token-encryption-key
+                  key: latest
+            - name: STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-stripe-secret-key
+                  key: latest
+            - name: STRIPE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-stripe-webhook-secret
+                  key: latest
+            - name: SMTP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-smtp-user
+                  key: latest
+            - name: SMTP_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-smtp-pass
+                  key: latest
+            - name: SHOPIFY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-shopify-api-key
+                  key: latest
+            - name: SHOPIFY_API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-shopify-api-secret
+                  key: latest
+            - name: AIXSHOP_OPS_DIAGNOSTICS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-ops-diagnostics-secret
+                  key: latest
+            # Optional secrets (uncomment when enabled in Secret Manager):
+            # - name: AIXSHOP_PLATFORM_REVIEWER_SECRET
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: aixshop-platform-reviewer-secret
+            #       key: latest
+            # - name: GEMINI_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: aixshop-gemini-api-key
+            #       key: latest
