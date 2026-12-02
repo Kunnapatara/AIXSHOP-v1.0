@@ -99,8 +99,31 @@ function isImmediateProxyPeerTrusted(
   return false;
 }
 
+function isVerifiedHttpsForwardedProto(rawProto: string | string[] | undefined): boolean {
+  if (rawProto === undefined) {
+    return false;
+  }
+
+  const values = Array.isArray(rawProto) ? rawProto : [rawProto];
+  if (values.length === 0) {
+    return false;
+  }
+
+  const segments: string[] = [];
+  for (const value of values) {
+    if (typeof value !== 'string' || /[\r\n\0]/.test(value)) {
+      return false;
+    }
+    for (const part of value.split(',')) {
+      segments.push(part.trim().toLowerCase());
+    }
+  }
+
+  return segments.length > 0 && segments.every((segment) => segment === 'https');
+}
+
 export function resolvePreviewIframePolicy(
-  req: Pick<express.Request, 'headers' | 'app'> & { socket?: { remoteAddress?: string } }
+  req: Pick<express.Request, 'headers' | 'app'> & { socket?: { remoteAddress?: string; encrypted?: boolean } }
 ): {
   isProdEnv: boolean;
   allowPreviewIframe: boolean;
@@ -135,12 +158,12 @@ export function resolvePreviewIframePolicy(
   }
 
   const isProxyTrusted = isImmediateProxyPeerTrusted(req);
-  if (isProxyTrusted && req.headers['x-forwarded-proto'] !== undefined) {
-    const rawProto = req.headers['x-forwarded-proto'];
-    const proto = typeof rawProto === 'string' ? rawProto.split(',')[0].trim().toLowerCase() : '';
-    if (proto !== 'https') {
+  if (isProxyTrusted) {
+    if (!isVerifiedHttpsForwardedProto(req.headers['x-forwarded-proto'])) {
       return { isProdEnv, allowPreviewIframe: false };
     }
+  } else if (!req.socket?.encrypted) {
+    return { isProdEnv, allowPreviewIframe: false };
   }
 
   const requestHostname =

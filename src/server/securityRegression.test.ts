@@ -297,6 +297,234 @@ describe('AIXSHOP v1.0 — Stage 2 Security Regression Suite (Preview Policy, Di
         assert.match(blockedDevRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
       });
     });
+
+    test('Fail-closed HTTPS validation denies missing, empty, malformed, and multi-value downgraded X-Forwarded-Proto under trusted proxies', async () => {
+      setAuthenticPreviewEnv();
+      const repo = new MemoryRepository(false);
+
+      // 1. Trusted proxy (TRUST_PROXY=1) without X-Forwarded-Proto MUST DENY in production
+      await withTempAppServer(repo, async (baseUrl, app) => {
+        const missingProtoRes = await fetch(`${baseUrl}/api/health/live`, {
+          headers: { 'X-Forwarded-Host': PREVIEW_HOST },
+        });
+        assert.equal(missingProtoRes.status, 200);
+        assert.equal(missingProtoRes.headers.get('x-frame-options'), 'DENY');
+        assert.match(missingProtoRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+
+        // Also verify under TRUST_PROXY=loopback
+        process.env.TRUST_PROXY = 'loopback';
+        await withTempAppServer(repo, async (loopbackUrl) => {
+          const loopbackMissingProto = await fetch(`${loopbackUrl}/api/health/live`, {
+            headers: { 'X-Forwarded-Host': PREVIEW_HOST },
+          });
+          assert.equal(loopbackMissingProto.headers.get('x-frame-options'), 'DENY');
+          assert.match(loopbackMissingProto.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+        });
+        process.env.TRUST_PROXY = '1';
+
+        // 2. Empty, malformed, and non-HTTPS single values MUST DENY
+        for (const badProto of ['', '   ', 'http', 'HTTP', 'ftp', 'wss', 'https://', 'https http']) {
+          const res = await fetch(`${baseUrl}/api/health/live`, {
+            headers: {
+              'X-Forwarded-Host': PREVIEW_HOST,
+              'X-Forwarded-Proto': badProto,
+            },
+          });
+          assert.equal(res.headers.get('x-frame-options'), 'DENY', `Expected DENY for X-Forwarded-Proto="${badProto}"`);
+          assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+        }
+
+        // 3. Multi-value X-Forwarded-Proto headers with any non-HTTPS or empty segment MUST DENY (no HTTPS downgrade)
+        for (const multiProto of [
+          'https, http',
+          'http, https',
+          'https, ',
+          ', https',
+          'https, ftp',
+          'http, http',
+        ]) {
+          const res = await fetch(`${baseUrl}/api/health/live`, {
+            headers: {
+              'X-Forwarded-Host': PREVIEW_HOST,
+              'X-Forwarded-Proto': multiProto,
+            },
+          });
+          assert.equal(
+            res.headers.get('x-frame-options'),
+            'DENY',
+            `Expected DENY for multi-value X-Forwarded-Proto="${multiProto}"`
+          );
+          assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+        }
+
+        // Array-valued and CRLF-containing X-Forwarded-Proto evaluated via resolvePreviewIframePolicy
+        for (const rawProto of [
+          ['https', 'http'],
+          ['http', 'https'],
+          [],
+          'https\r\nX-Injected: 1',
+        ] as Array<string | string[]>) {
+          const policy = resolvePreviewIframePolicy({
+            headers: {
+              host: '127.0.0.1:3000',
+              'x-forwarded-host': PREVIEW_HOST,
+              'x-forwarded-proto': rawProto,
+            },
+            socket: { remoteAddress: '127.0.0.1' },
+            app,
+          });
+          assert.equal(policy.allowPreviewIframe, false);
+        }
+
+        // 4. Case-insensitive single HTTPS value still preserves valid preview framing
+        const upperHttpsRes = await fetch(`${baseUrl}/api/health/live`, {
+          headers: {
+            'X-Forwarded-Host': PREVIEW_HOST,
+            'X-Forwarded-Proto': 'HTTPS',
+          },
+        });
+        assert.equal(upperHttpsRes.headers.get('x-frame-options'), null);
+        assert.match(
+          upperHttpsRes.headers.get('content-security-policy') || '',
+          /frame-ancestors 'self' https:\/\/aistudio\.google\.com/
+        );
+      });
+    });
+
+    test('Proxy trust boundary accurately models TRUST_PROXY=false, 1 (hop-count limitation), loopback, and trust proxy=true', async () => {
+      setAuthenticPreviewEnv();
+      const repo = new MemoryRepository(false);
+
+      // 1. TRUST_PROXY=false: trust proxy fn rejects all peers; X-Forwarded-Host ignored and plain HTTP Host denied
+      process.env.TRUST_PROXY = 'false';
+      await withTempAppServer(repo, async (_baseUrl, app) => {
+        const trustProxyFn = app.get('trust proxy fn');
+        assert.equal(app.get('trust proxy'), false);
+        assert.equal(trustProxyFn('127.0.0.1', 0), false);
+        assert.equal(trustProxyFn('203.0.113.42', 0), false);
+
+        const xfhPolicy = resolvePreviewIframePolicy({
+          headers: {
+            host: '127.0.0.1:3000',
+            'x-forwarded-host': PREVIEW_HOST,
+            'x-forwarded-proto': 'https',
+          },
+          socket: { remoteAddress: '127.0.0.1', encrypted: false },
+          app,
+        });
+        assert.equal(xfhPolicy.allowPreviewIframe, false);
+
+        // Even if Host matches PREVIEW_HOST directly, unencrypted peer with TRUST_PROXY=false cannot confirm HTTPS
+        const directUnencryptedHostPolicy = resolvePreviewIframePolicy({
+          headers: {
+            host: PREVIEW_HOST,
+            'x-forwarded-proto': 'https',
+          },
+          socket: { remoteAddress: '203.0.113.42', encrypted: false },
+          app,
+        });
+        assert.equal(directUnencryptedHostPolicy.allowPreviewIframe, false);
+      });
+
+      // 2. TRUST_PROXY=1 (production default): Express evaluates hop-count (hopIndex < 1), NOT peer IP/CIDR.
+      //    This means hop 0 trusts any immediate socket peer (including non-loopback IPs) unless blocked at Cloud Run/LB ingress.
+      process.env.TRUST_PROXY = '1';
+      await withTempAppServer(repo, async (_baseUrl, app) => {
+        const trustProxyFn = app.get('trust proxy fn');
+        assert.equal(app.get('trust proxy'), 1);
+        assert.equal(trustProxyFn('127.0.0.1', 0), true);
+        assert.equal(trustProxyFn('203.0.113.42', 0), true);
+        assert.equal(trustProxyFn('203.0.113.42', 1), false);
+
+        // Missing socket.remoteAddress fails closed even under TRUST_PROXY=1
+        const missingPeerIpPolicy = resolvePreviewIframePolicy({
+          headers: {
+            host: '127.0.0.1:3000',
+            'x-forwarded-host': PREVIEW_HOST,
+            'x-forwarded-proto': 'https',
+          },
+          socket: { remoteAddress: '' },
+          app,
+        });
+        assert.equal(missingPeerIpPolicy.allowPreviewIframe, false);
+
+        // Trusted hop 0 from immediate proxy with verified HTTPS opens preview, while missing/http proto is denied
+        const hop0HttpsPolicy = resolvePreviewIframePolicy({
+          headers: {
+            host: '127.0.0.1:3000',
+            'x-forwarded-host': PREVIEW_HOST,
+            'x-forwarded-proto': 'https',
+          },
+          socket: { remoteAddress: '127.0.0.1' },
+          app,
+        });
+        assert.equal(hop0HttpsPolicy.allowPreviewIframe, true);
+
+        const hop0MissingProtoPolicy = resolvePreviewIframePolicy({
+          headers: {
+            host: '127.0.0.1:3000',
+            'x-forwarded-host': PREVIEW_HOST,
+          },
+          socket: { remoteAddress: '203.0.113.42' },
+          app,
+        });
+        assert.equal(hop0MissingProtoPolicy.allowPreviewIframe, false);
+      });
+
+      // 3. TRUST_PROXY=loopback: Express evaluates IP/CIDR — trusts loopback peers, rejects external untrusted peers
+      process.env.TRUST_PROXY = 'loopback';
+      await withTempAppServer(repo, async (_baseUrl, app) => {
+        const trustProxyFn = app.get('trust proxy fn');
+        assert.equal(app.get('trust proxy'), 'loopback');
+        assert.equal(trustProxyFn('127.0.0.1', 0), true);
+        assert.equal(trustProxyFn('::1', 0), true);
+        assert.equal(trustProxyFn('203.0.113.42', 0), false);
+
+        const loopbackHttpsPolicy = resolvePreviewIframePolicy({
+          headers: {
+            host: '127.0.0.1:3000',
+            'x-forwarded-host': PREVIEW_HOST,
+            'x-forwarded-proto': 'https',
+          },
+          socket: { remoteAddress: '127.0.0.1' },
+          app,
+        });
+        assert.equal(loopbackHttpsPolicy.allowPreviewIframe, true);
+
+        // Untrusted external peer cannot use X-Forwarded-Host or spoofed Host over unencrypted socket
+        const untrustedExternalPolicy = resolvePreviewIframePolicy({
+          headers: {
+            host: PREVIEW_HOST,
+            'x-forwarded-host': PREVIEW_HOST,
+            'x-forwarded-proto': 'https',
+          },
+          socket: { remoteAddress: '203.0.113.42', encrypted: false },
+          app,
+        });
+        assert.equal(untrustedExternalPolicy.allowPreviewIframe, false);
+      });
+
+      // 4. app.set('trust proxy', true): wildcard proxy trust rejected regardless of peer IP
+      process.env.TRUST_PROXY = '1';
+      await withTempAppServer(repo, async (_baseUrl, app) => {
+        app.set('trust proxy', true);
+        const trustProxyFn = app.get('trust proxy fn');
+        assert.equal(trustProxyFn('203.0.113.42', 0), true);
+
+        for (const peerIp of ['127.0.0.1', '203.0.113.42']) {
+          const policy = resolvePreviewIframePolicy({
+            headers: {
+              host: PREVIEW_HOST,
+              'x-forwarded-host': PREVIEW_HOST,
+              'x-forwarded-proto': 'https',
+            },
+            socket: { remoteAddress: peerIp, encrypted: false },
+            app,
+          });
+          assert.equal(policy.allowPreviewIframe, false);
+        }
+      });
+    });
   });
 
   describe('B. Health Diagnostics Authentication & Authorization (GET /api/health/diagnostics)', () => {
