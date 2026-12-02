@@ -202,7 +202,7 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
   });
 
   test('Group 3: Correlation ID validation, structured JSON logging, and secret/PII redaction', async () => {
-    // Valid X-Request-Id is echoed back unchanged
+    // Valid X-Request-Id is echoed back unchanged on minimal public probe without leaking diagnostics
     const validId = 'corr-trace-abc-12345';
     const okRes = await fetch(`${baseUrl}/api/health/live`, {
       headers: { 'X-Request-Id': validId },
@@ -211,8 +211,26 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
     assert.equal(okRes.headers.get('x-request-id'), validId);
     const liveJson = await okRes.json();
     assert.equal(liveJson.requestId, validId);
-    assert.equal(liveJson.monitoring.structuredLogging, true);
-    assert.equal(liveJson.monitoring.correlationHeader, 'X-Request-Id');
+    assert.equal(liveJson.monitoring, undefined);
+
+    const prevOpsSecret = process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET;
+    process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET = 'legal_seo_ops_diag_secret_32_chars_ok';
+    try {
+      const diagRes = await fetch(`${baseUrl}/api/health/diagnostics`, {
+        headers: {
+          'X-Request-Id': validId,
+          'X-AIXSHOP-Ops-Token': process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET,
+        },
+      });
+      assert.equal(diagRes.status, 200);
+      const diagJson = await diagRes.json();
+      assert.equal(diagJson.requestId, validId);
+      assert.equal(diagJson.monitoring.structuredLogging, true);
+      assert.equal(diagJson.monitoring.correlationHeader, 'X-Request-Id');
+    } finally {
+      if (prevOpsSecret === undefined) delete process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET;
+      else process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET = prevOpsSecret;
+    }
 
     // Malicious/invalid X-Request-Id is replaced by a fresh generated req_* ID
     const badRes = await fetch(`${baseUrl}/api/health/live`, {

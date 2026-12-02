@@ -1041,66 +1041,228 @@ describe('AIXSHOP v1.0 — Phase 1 Commercial Readiness Remediation Suite', () =
     });
   });
 
-  describe('4. HTTP Security Headers, Sanitized Readiness Probe & PostgresRepository Unit Mocks', () => {
-    test('HTTP responses include hardened security headers including production HSTS and redacted health readiness errors', async () => {
-      const prevNodeEnv = process.env.NODE_ENV;
+  describe('4. HTTP Security Headers, Hardened Preview Exception, Health Diagnostics RBAC & Artifact Blocking', () => {
+    test('HTTP responses enforce strict preview exception boundaries across dev, AI Studio preview, spoofed headers, and external production', async () => {
+      const envKeys = [
+        'NODE_ENV',
+        'APP_URL',
+        'APPLET_ID',
+        'K_SERVICE',
+        'ALLOW_AISTUDIO_PREVIEW_IFRAME',
+        'TRUST_PROXY',
+      ] as const;
+      const prevEnv: Record<string, string | undefined> = {};
+      for (const k of envKeys) prevEnv[k] = process.env[k];
+
+      const withTempServer = async (fn: (srvUrl: string) => Promise<void>) => {
+        const tempApp = createApp(repo);
+        const srv = http.createServer(tempApp);
+        await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+        try {
+          const port = (srv.address() as any).port;
+          await fn(`http://127.0.0.1:${port}`);
+        } finally {
+          await new Promise<void>((r) => srv.close(() => r()));
+        }
+      };
+
       try {
-        // Development allows AI Studio Preview iframe while blocking arbitrary third-party origins
+        // 1. Development allows AI Studio Preview iframe while blocking arbitrary third-party origins
         process.env.NODE_ENV = 'development';
-        const devRes = await fetch(`${baseUrl}/api/health/live`);
-        assert.equal(devRes.status, 200);
-        assert.equal(devRes.headers.get('x-frame-options'), null);
-        assert.match(
-          devRes.headers.get('content-security-policy') || '',
-          /frame-ancestors 'self' https:\/\/aistudio\.google\.com/
-        );
-
-        // AI Studio shared preview host (even under NODE_ENV=production) remains embeddable in AI Studio
-        process.env.NODE_ENV = 'production';
-        const previewRes = await fetch(`${baseUrl}/api/health/live`, {
-          headers: { 'X-Forwarded-Host': 'ais-pre-sample123.asia-southeast1.run.app' },
+        delete process.env.ALLOW_AISTUDIO_PREVIEW_IFRAME;
+        await withTempServer(async (srvUrl) => {
+          const devRes = await fetch(`${srvUrl}/api/health/live`);
+          assert.equal(devRes.status, 200);
+          assert.equal(devRes.headers.get('x-frame-options'), null);
+          assert.match(
+            devRes.headers.get('content-security-policy') || '',
+            /frame-ancestors 'self' https:\/\/aistudio\.google\.com/
+          );
         });
-        assert.equal(previewRes.status, 200);
-        assert.equal(previewRes.headers.get('x-frame-options'), null);
-        assert.match(
-          previewRes.headers.get('content-security-policy') || '',
-          /frame-ancestors 'self' https:\/\/aistudio\.google\.com/
-        );
 
-        // Standalone production enforces strict DENY + frame-ancestors 'none'
-        const res = await fetch(`${baseUrl}/api/health/live`);
-        assert.equal(res.status, 200);
-        assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
-        assert.equal(res.headers.get('x-frame-options'), 'DENY');
-        assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
-        assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
-        assert.equal(res.headers.get('x-permitted-cross-domain-policies'), 'none');
-        assert.match(res.headers.get('strict-transport-security') || '', /max-age=31536000/);
-        assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+        // 2. Authentic AI Studio Shared Preview (NODE_ENV=production + matching preview APP_URL + AI Studio runtime + matching forwarded host)
+        process.env.NODE_ENV = 'production';
+        process.env.TRUST_PROXY = '1';
+        process.env.APP_URL = 'https://ais-pre-sample123.asia-southeast1.run.app';
+        process.env.APPLET_ID = '71a4fe4d-fe53-4d38-95f5-061a022374b0';
+        process.env.K_SERVICE = 'ais-pre-sample123';
+        delete process.env.ALLOW_AISTUDIO_PREVIEW_IFRAME;
+        await withTempServer(async (srvUrl) => {
+          const previewRes = await fetch(`${srvUrl}/api/health/live`, {
+            headers: { 'X-Forwarded-Host': 'ais-pre-sample123.asia-southeast1.run.app' },
+          });
+          assert.equal(previewRes.status, 200);
+          assert.equal(previewRes.headers.get('x-frame-options'), null);
+          assert.match(
+            previewRes.headers.get('content-security-policy') || '',
+            /frame-ancestors 'self' https:\/\/aistudio\.google\.com/
+          );
+
+          // Comma-chained spoofed X-Forwarded-Host MUST NOT receive preview exception
+          const chainedRes = await fetch(`${srvUrl}/api/health/live`, {
+            headers: { 'X-Forwarded-Host': 'ais-pre-sample123.asia-southeast1.run.app, evil.example.com' },
+          });
+          assert.equal(chainedRes.headers.get('x-frame-options'), 'DENY');
+          assert.match(chainedRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+
+          // Misconfigured APP_URL pointing to preview while serving external Host MUST NOT receive preview exception
+          const mismatchRes = await fetch(`${srvUrl}/api/health/live`, {
+            headers: { 'X-Forwarded-Host': 'app.merchant.com' },
+          });
+          assert.equal(mismatchRes.headers.get('x-frame-options'), 'DENY');
+          assert.match(mismatchRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+        });
+
+        // 3. Matching preview APP_URL without AI Studio runtime markers or explicit opt-in MUST still deny framing in production
+        delete process.env.APPLET_ID;
+        delete process.env.K_SERVICE;
+        delete process.env.ALLOW_AISTUDIO_PREVIEW_IFRAME;
+        await withTempServer(async (srvUrl) => {
+          const noRuntimeRes = await fetch(`${srvUrl}/api/health/live`, {
+            headers: { 'X-Forwarded-Host': 'ais-pre-sample123.asia-southeast1.run.app' },
+          });
+          assert.equal(noRuntimeRes.headers.get('x-frame-options'), 'DENY');
+          assert.match(noRuntimeRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+        });
+
+        // 4. External Production host with spoofed X-Forwarded-Host MUST enforce DENY + frame-ancestors 'none'
+        process.env.APP_URL = 'https://app.merchant.com';
+        process.env.TRUST_PROXY = '1';
+        await withTempServer(async (srvUrl) => {
+          const spoofRes = await fetch(`${srvUrl}/api/health/live`, {
+            headers: { 'X-Forwarded-Host': 'ais-pre-sample123.asia-southeast1.run.app' },
+          });
+          assert.equal(spoofRes.headers.get('x-frame-options'), 'DENY');
+          assert.match(spoofRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+
+          const res = await fetch(`${srvUrl}/api/health/live`);
+          assert.equal(res.status, 200);
+          assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+          assert.equal(res.headers.get('x-frame-options'), 'DENY');
+          assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+          assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
+          assert.equal(res.headers.get('x-permitted-cross-domain-policies'), 'none');
+          assert.match(res.headers.get('strict-transport-security') || '', /max-age=31536000/);
+          assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+        });
+
+        // 5. TRUST_PROXY=false ignores X-Forwarded-Host completely even in AI Studio runtime
+        process.env.TRUST_PROXY = 'false';
+        process.env.APP_URL = 'https://ais-pre-sample123.asia-southeast1.run.app';
+        process.env.APPLET_ID = '71a4fe4d-fe53-4d38-95f5-061a022374b0';
+        process.env.K_SERVICE = 'ais-pre-sample123';
+        await withTempServer(async (srvUrl) => {
+          const untrustedProxyRes = await fetch(`${srvUrl}/api/health/live`, {
+            headers: { 'X-Forwarded-Host': 'ais-pre-sample123.asia-southeast1.run.app' },
+          });
+          assert.equal(untrustedProxyRes.headers.get('x-frame-options'), 'DENY');
+          assert.match(untrustedProxyRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+        });
       } finally {
-        process.env.NODE_ENV = prevNodeEnv;
+        for (const k of envKeys) {
+          if (prevEnv[k] === undefined) delete process.env[k];
+          else process.env[k] = prevEnv[k];
+        }
+      }
+    });
+
+    test('Public health endpoints omit internal diagnostics, /api/health/diagnostics requires platform operator auth & redacts DB errors, and artifact bypasses return 404', async () => {
+      const prevOpsSecret = process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET;
+      const OPS_SECRET = 'phase1_ops_diagnostics_secret_32_chars_ok';
+      process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET = OPS_SECRET;
+
+      // Register a normal merchant workspace owner to prove ordinary customers receive 403 on /api/health/diagnostics
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: `merchant-diag-${Date.now()}@example.com`,
+          password: 'MerchantDiagPassword123!',
+          fullName: 'Normal Owner',
+          workspaceName: 'Normal Store',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const merchantCookie = extractSessionCookie(regRes);
+      const regJson = await regRes.json();
+
+      // Verify artifact path + image_cf1e2776.png + double-encoded bypasses return 404
+      for (const blockedPath of [
+        '/assets/aistudio/image_cf1e2776.png',
+        '/assets/%2561istudio/image_cf1e2776.png',
+        '/image_cf1e2776.png',
+      ]) {
+        const artRes = await fetch(`${baseUrl}${blockedPath}`);
+        assert.equal(artRes.status, 404);
       }
 
-      // Redacted /api/health/ready failure reason
-      const leakyRepo: any = {
-        ...repo,
-        getBackendType: () => 'postgres',
-        ping: async () => true,
-        checkSchemaReadiness: async () => {
-          throw new Error('Failed connecting to postgres://admin:SuperSecretPass99@db.internal:5432/aixshop');
-        },
+      // Redacted /api/health/diagnostics failure reason and minimal public /api/health/ready
+      const leakyRepo: any = Object.create(repo);
+      leakyRepo.getBackendType = () => 'postgres';
+      leakyRepo.ping = async () => true;
+      leakyRepo.checkSchemaReadiness = async () => {
+        throw new Error('Failed connecting to postgres://admin:SuperSecretPass99@db.internal:5432/aixshop');
       };
       const leakyApp = createApp(leakyRepo);
       const leakySrv = http.createServer(leakyApp);
       await new Promise<void>((r) => leakySrv.listen(0, '127.0.0.1', () => r()));
       try {
         const port = (leakySrv.address() as any).port;
-        const readyRes = await fetch(`http://127.0.0.1:${port}/api/health/ready`);
-        assert.equal(readyRes.status, 503);
-        const readyJson = await readyRes.json();
-        assert.doesNotMatch(readyJson.database.reason, /SuperSecretPass99/);
-        assert.match(readyJson.database.reason, /\*\*\*:\*\*\*@/);
+        const leakyBase = `http://127.0.0.1:${port}`;
+
+        // Public endpoints must remain minimal (no database/config/monitoring/authRateLimiter/uptime)
+        for (const pubPath of ['/api/health/live', '/api/health/ready', '/api/health']) {
+          const pubRes = await fetch(`${leakyBase}${pubPath}`);
+          const pubJson = await pubRes.json();
+          assert.deepEqual(
+            Object.keys(pubJson).sort(),
+            ['probe', 'requestId', 'service', 'status', 'timestamp', 'version']
+          );
+          assert.equal(pubJson.database, undefined);
+          assert.equal(pubJson.config, undefined);
+          assert.equal(pubJson.monitoring, undefined);
+          assert.equal(pubJson.authRateLimiter, undefined);
+          assert.equal(pubJson.uptime, undefined);
+        }
+
+        // Unauthenticated diagnostics -> 401
+        const unauthDiag = await fetch(`${leakyBase}/api/health/diagnostics`);
+        assert.equal(unauthDiag.status, 401);
+
+        // Normal workspace owner -> 403
+        const merchantDiag = await fetch(`${leakyBase}/api/health/diagnostics`, {
+          headers: { Cookie: `aixshop_session=${merchantCookie}` },
+        });
+        assert.equal(merchantDiag.status, 403);
+        const merchantDiagJson = await merchantDiag.json();
+        assert.equal(merchantDiagJson.code, 'FORBIDDEN_OPS_DIAGNOSTICS_REQUIRED');
+
+        // Grant platform_reviewer -> 200 with redacted DB reason
+        await repo.setPlatformReviewerGrant({
+          userId: regJson.user.id,
+          platformRole: 'platform_reviewer',
+          scopes: ['evidence:read'],
+        });
+        const grantedDiag = await fetch(`${leakyBase}/api/health/diagnostics`, {
+          headers: { Cookie: `aixshop_session=${merchantCookie}` },
+        });
+        assert.equal(grantedDiag.status, 200);
+        const grantedJson = await grantedDiag.json();
+        assert.equal(grantedJson.database.backend, 'postgres');
+        assert.doesNotMatch(grantedJson.database.reason, /SuperSecretPass99/);
+        assert.match(grantedJson.database.reason, /\*\*\*:\*\*\*@/);
+
+        // Dedicated ops token -> 200 with redacted DB reason
+        const tokenDiag = await fetch(`${leakyBase}/api/health/diagnostics`, {
+          headers: { 'X-AIXSHOP-Ops-Token': OPS_SECRET },
+        });
+        assert.equal(tokenDiag.status, 200);
+        const tokenJson = await tokenDiag.json();
+        assert.doesNotMatch(tokenJson.database.reason, /SuperSecretPass99/);
+        assert.match(tokenJson.database.reason, /\*\*\*:\*\*\*@/);
       } finally {
+        if (prevOpsSecret === undefined) delete process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET;
+        else process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET = prevOpsSecret;
         await new Promise<void>((r) => leakySrv.close(() => r()));
       }
     });

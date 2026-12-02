@@ -74,62 +74,105 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
 
   // 1. Health & Readiness Probes (Task C & Task D)
   describe('Health Checks & Readiness Probes', () => {
+    const OPS_DIAGNOSTICS_TEST_SECRET = 'aixshop_ops_diag_test_secret_32_chars_min';
+    let prevOpsSecret: string | undefined;
+
     afterEach(() => {
       // Ensure repo is reset to healthy state after each test
       repo.setConnected(true);
       repo.setSchemaReady(true);
+      if (prevOpsSecret === undefined) {
+        delete process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET;
+      } else {
+        process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET = prevOpsSecret;
+      }
+      prevOpsSecret = undefined;
     });
 
-    test('GET /api/health returns service status and database backend', async () => {
+    test('GET /api/health returns minimal public payload without internal diagnostics', async () => {
       const res = await fetch(`${baseUrl}/api/health`);
       assert.equal(res.status, 200);
       const data = await res.json();
       assert.equal(data.status, 'ok');
-      assert.equal(data.database.backend, 'memory');
-      assert.equal(data.database.connected, true);
-      assert.equal(data.database.schemaReady, true);
+      assert.equal(data.probe, 'readiness');
+      assert.equal(data.database, undefined);
+      assert.equal(data.config, undefined);
+      assert.equal(data.authRateLimiter, undefined);
+      assert.equal(data.monitoring, undefined);
+      assert.equal(data.uptime, undefined);
     });
 
-    test('GET /api/health/live returns 200 OK even when database is disconnected', async () => {
+    test('GET /api/health/live returns 200 OK minimal payload even when database is disconnected', async () => {
       repo.setConnected(false);
       const res = await fetch(`${baseUrl}/api/health/live`);
       assert.equal(res.status, 200);
       const data = await res.json();
       assert.equal(data.status, 'ok');
       assert.equal(data.probe, 'liveness');
-      assert.ok(data.uptime >= 0);
+      assert.equal(data.uptime, undefined);
+      assert.equal(data.monitoring, undefined);
     });
 
-    test('GET /api/health/ready returns 200 OK when database and schema are ready', async () => {
+    test('GET /api/health/ready returns 200 OK minimal payload when database and schema are ready', async () => {
       const res = await fetch(`${baseUrl}/api/health/ready`);
       assert.equal(res.status, 200);
       const data = await res.json();
       assert.equal(data.status, 'ok');
       assert.equal(data.probe, 'readiness');
-      assert.equal(data.database.connected, true);
-      assert.equal(data.database.schemaReady, true);
+      assert.equal(data.database, undefined);
+      assert.equal(data.config, undefined);
     });
 
-    test('GET /api/health/ready returns 503 Unavailable when database connectivity fails', async () => {
+    test('GET /api/health/ready returns 503 Unavailable without exposing internal diagnostics', async () => {
       repo.setConnected(false);
       const res = await fetch(`${baseUrl}/api/health/ready`);
       assert.equal(res.status, 503);
       const data = await res.json();
       assert.equal(data.status, 'unavailable');
       assert.equal(data.probe, 'readiness');
-      assert.equal(data.database.connected, false);
-      assert.match(data.database.reason, /unreachable/i);
+      assert.equal(data.database, undefined);
+      assert.equal(data.reason, undefined);
     });
 
-    test('GET /api/health/ready returns 503 Unavailable when database schema is not ready', async () => {
+    test('GET /api/health/diagnostics enforces auth and reports DB connectivity & schema errors to authorized operators', async () => {
+      prevOpsSecret = process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET;
+      process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET = OPS_DIAGNOSTICS_TEST_SECRET;
+
+      const unauthRes = await fetch(`${baseUrl}/api/health/diagnostics`);
+      assert.equal(unauthRes.status, 401);
+
+      const healthyRes = await fetch(`${baseUrl}/api/health/diagnostics`, {
+        headers: { 'X-AIXSHOP-Ops-Token': OPS_DIAGNOSTICS_TEST_SECRET },
+      });
+      assert.equal(healthyRes.status, 200);
+      const healthyData = await healthyRes.json();
+      assert.equal(healthyData.status, 'ok');
+      assert.equal(healthyData.database.backend, 'memory');
+      assert.equal(healthyData.database.connected, true);
+      assert.equal(healthyData.database.schemaReady, true);
+      assert.ok(healthyData.uptime >= 0);
+
+      repo.setConnected(false);
+      const disconnectedRes = await fetch(`${baseUrl}/api/health/diagnostics`, {
+        headers: { 'X-AIXSHOP-Ops-Token': OPS_DIAGNOSTICS_TEST_SECRET },
+      });
+      assert.equal(disconnectedRes.status, 200);
+      const disconnectedData = await disconnectedRes.json();
+      assert.equal(disconnectedData.status, 'unavailable');
+      assert.equal(disconnectedData.database.connected, false);
+      assert.match(disconnectedData.database.reason, /unreachable/i);
+
+      repo.setConnected(true);
       repo.setSchemaReady(false, 'Missing required table: variants');
-      const res = await fetch(`${baseUrl}/api/health/ready`);
-      assert.equal(res.status, 503);
-      const data = await res.json();
-      assert.equal(data.status, 'unavailable');
-      assert.equal(data.database.connected, true);
-      assert.equal(data.database.schemaReady, false);
-      assert.match(data.database.reason, /Missing required table: variants/i);
+      const schemaRes = await fetch(`${baseUrl}/api/health/diagnostics`, {
+        headers: { 'X-AIXSHOP-Ops-Token': OPS_DIAGNOSTICS_TEST_SECRET },
+      });
+      assert.equal(schemaRes.status, 200);
+      const schemaData = await schemaRes.json();
+      assert.equal(schemaData.status, 'unavailable');
+      assert.equal(schemaData.database.connected, true);
+      assert.equal(schemaData.database.schemaReady, false);
+      assert.match(schemaData.database.reason, /Missing required table: variants/i);
     });
 
     test('GET /api/health?probe=live returns 200 OK regardless of database state', async () => {
@@ -139,15 +182,16 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
       const data = await res.json();
       assert.equal(data.status, 'ok');
       assert.equal(data.probe, 'liveness');
+      assert.equal(data.monitoring, undefined);
     });
 
-    test('GET /api/health returns 503 Unavailable when database is not ready', async () => {
+    test('GET /api/health returns 503 Unavailable without internal details when database is not ready', async () => {
       repo.setConnected(false);
       const res = await fetch(`${baseUrl}/api/health`);
       assert.equal(res.status, 503);
       const data = await res.json();
       assert.equal(data.status, 'unavailable');
-      assert.equal(data.database.connected, false);
+      assert.equal(data.database, undefined);
     });
   });
 

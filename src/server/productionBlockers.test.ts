@@ -1032,11 +1032,12 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
       }
     });
 
-    test('M1. Readiness probe returns HTTP 503 when production config is incomplete and NEVER leaks secret values', async () => {
+    test('M1. Readiness probe returns HTTP 503 when production config is incomplete, keeps public response minimal, and NEVER leaks secret values', async () => {
       process.env.NODE_ENV = 'production';
       process.env.DATABASE_URL = 'postgresql://dbuser:SUPER_SECRET_DB_PASS@localhost:5432/aixshop';
       process.env.APP_URL = 'MY_APP_URL';
       process.env.STRIPE_SECRET_KEY = 'sk_live_secret_value_do_not_leak';
+      process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET = 'ops_diag_secret_token_32_characters_ok';
       delete process.env.STRIPE_WEBHOOK_SECRET;
 
       const repo = new MemoryRepository();
@@ -1048,9 +1049,24 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
         const rawText = await res.text();
         assert.doesNotMatch(rawText, /SUPER_SECRET_DB_PASS|sk_live_secret_value_do_not_leak|0123456789abcdef/);
         const parsed = JSON.parse(rawText);
-        assert.equal(parsed.config.valid, false);
-        assert.ok(parsed.config.missingOrInvalid.some((m: string) => m.includes('APP_URL')));
+        assert.equal(parsed.status, 'unavailable');
+        assert.equal(parsed.probe, 'readiness');
+        assert.equal(parsed.config, undefined);
+        assert.equal(parsed.database, undefined);
+        assert.equal(parsed.monitoring, undefined);
+        assert.equal(parsed.authRateLimiter, undefined);
+
+        const diagRes = await fetch(`${baseUrl}/api/health/diagnostics`, {
+          headers: { 'X-AIXSHOP-Ops-Token': process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET },
+        });
+        assert.equal(diagRes.status, 200);
+        const diagRaw = await diagRes.text();
+        assert.doesNotMatch(diagRaw, /SUPER_SECRET_DB_PASS|sk_live_secret_value_do_not_leak|0123456789abcdef/);
+        const diagParsed = JSON.parse(diagRaw);
+        assert.equal(diagParsed.config.valid, false);
+        assert.ok(diagParsed.config.missingOrInvalid.some((m: string) => m.includes('APP_URL')));
       } finally {
+        delete process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET;
         await close();
       }
     });
@@ -3428,6 +3444,7 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
 
       // 2. Production default: storage outage fails closed with HTTP 503 on both /api/auth/login and /api/auth/register
       process.env.NODE_ENV = 'production';
+      process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET = 'ops_diag_rate_limit_secret_32_chars_ok';
       delete process.env.AUTH_RATE_LIMIT_FAILURE_MODE;
 
       let storageShouldFail = true;
@@ -3465,8 +3482,17 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
         const healthRaw = await healthOutage.text();
         assert.doesNotMatch(healthRaw, /SECRET_DB_PASS|user@example\.com|127\.0\.0\.1/);
         const healthParsed = JSON.parse(healthRaw);
-        assert.equal(healthParsed.authRateLimiter.policy, 'fail_closed');
-        assert.equal(healthParsed.authRateLimiter.storageDegraded, true);
+        assert.equal(healthParsed.authRateLimiter, undefined);
+
+        const diagOutage = await fetch(`${srv1.baseUrl}/api/health/diagnostics`, {
+          headers: { 'X-AIXSHOP-Ops-Token': process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET },
+        });
+        assert.equal(diagOutage.status, 200);
+        const diagRaw = await diagOutage.text();
+        assert.doesNotMatch(diagRaw, /SECRET_DB_PASS|user@example\.com|127\.0\.0\.1/);
+        const diagParsed = JSON.parse(diagRaw);
+        assert.equal(diagParsed.authRateLimiter.policy, 'fail_closed');
+        assert.equal(diagParsed.authRateLimiter.storageDegraded, true);
 
         // Recover shared storage -> requests work normally and diagnostics clear degraded flag
         storageShouldFail = false;
@@ -3483,7 +3509,7 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
         await srv1.close();
       }
 
-      // 3. Explicit production override fallback_local falls back cleanly & marks degraded in health probe
+      // 3. Explicit production override fallback_local falls back cleanly & marks degraded in diagnostics
       _resetRateLimiter();
       storageShouldFail = true;
       process.env.AUTH_RATE_LIMIT_FAILURE_MODE = 'fallback_local';
@@ -3499,9 +3525,17 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
 
         const readyRes = await fetch(`${srv2.baseUrl}/api/health/ready`);
         const readyJson = await readyRes.json();
-        assert.equal(readyJson.authRateLimiter.policy, 'fallback_local');
-        assert.equal(readyJson.authRateLimiter.storageDegraded, true);
+        assert.equal(readyJson.authRateLimiter, undefined);
+
+        const diagRes2 = await fetch(`${srv2.baseUrl}/api/health/diagnostics`, {
+          headers: { 'X-AIXSHOP-Ops-Token': process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET },
+        });
+        assert.equal(diagRes2.status, 200);
+        const diagJson2 = await diagRes2.json();
+        assert.equal(diagJson2.authRateLimiter.policy, 'fallback_local');
+        assert.equal(diagJson2.authRateLimiter.storageDegraded, true);
       } finally {
+        delete process.env.AIXSHOP_OPS_DIAGNOSTICS_SECRET;
         await srv2.close();
       }
     });
