@@ -39,19 +39,30 @@ Replace all `REPLACE_WITH_*`, `PROJECT_ID`, `REGION`, and `IMAGE_TAG` placeholde
 
 ### B. Secret Manager Secrets (`valueFrom.secretKeyRef`)
 
-| Secret Manager Name | Env Var | Notes |
-| :--- | :--- | :--- |
-| `aixshop-database-url` | `DATABASE_URL` | PostgreSQL connection string (`postgresql://user:pass@host:5432/db`) with explicit DB user. |
-| `aixshop-shopify-token-encryption-key` | `SHOPIFY_TOKEN_ENCRYPTION_KEY` | 64-character hex string (32-byte AES-256-GCM key). |
-| `aixshop-stripe-secret-key` | `STRIPE_SECRET_KEY` | Stripe API secret (`sk_test_...` for staging, `sk_live_...` for production). |
-| `aixshop-stripe-webhook-secret` | `STRIPE_WEBHOOK_SECRET` | Stripe webhook signing secret (`whsec_...`). |
-| `aixshop-smtp-user` | `SMTP_USER` | SMTP authentication username. |
-| `aixshop-smtp-pass` | `SMTP_PASS` | SMTP authentication password. |
-| `aixshop-shopify-api-key` | `SHOPIFY_API_KEY` | Shopify Partner Client ID (must pair with `SHOPIFY_API_SECRET`). |
-| `aixshop-shopify-api-secret` | `SHOPIFY_API_SECRET` | Shopify Partner Client Secret. |
-| `aixshop-ops-diagnostics-secret` | `AIXSHOP_OPS_DIAGNOSTICS_SECRET` | Optional >=32-char operator secret for `GET /api/health/diagnostics`. |
-| `aixshop-platform-reviewer-secret` | `AIXSHOP_PLATFORM_REVIEWER_SECRET` | Optional >=32-char secret for compliance evidence review endpoints. |
-| `aixshop-gemini-api-key` | `GEMINI_API_KEY` | Optional Gemini API key if AI enrichment endpoints are invoked. |
+#### Required in `NODE_ENV=production` (enabled by default in `service.yaml`)
+
+Validated unconditionally at server startup by `validateProductionConfig()` (`src/server/config/productionConfig.ts`):
+
+| Secret Manager Name | Env Var | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| `aixshop-database-url` | `DATABASE_URL` | **Required** | PostgreSQL connection string (`postgresql://user:pass@host:5432/db`) with explicit DB user. |
+| `aixshop-shopify-token-encryption-key` | `SHOPIFY_TOKEN_ENCRYPTION_KEY` | **Required** | 32-byte AES-256-GCM key (64-char hex, 44-char base64, or 32 raw bytes); checked unconditionally in production even if Shopify OAuth is disabled. |
+| `aixshop-stripe-secret-key` | `STRIPE_SECRET_KEY` | **Required** | Stripe API secret (`sk_test_...` for staging, `sk_live_...` for production). |
+| `aixshop-stripe-webhook-secret` | `STRIPE_WEBHOOK_SECRET` | **Required** | Stripe webhook signing secret (`whsec_...`). |
+| `aixshop-smtp-user` | `SMTP_USER` | **Required** | SMTP authentication username (required by `validateSmtpConfig({ isProd: true })`). |
+| `aixshop-smtp-pass` | `SMTP_PASS` | **Required** | SMTP authentication password (required by `validateSmtpConfig({ isProd: true })`). |
+
+#### Optional / Conditional (commented out by default in `service.yaml`)
+
+Not required to boot `server.ts`; uncomment the corresponding entries in `service.yaml` only when enabling that feature and after creating the Secret Manager secret:
+
+| Secret Manager Name | Env Var | Status | Condition / Notes |
+| :--- | :--- | :--- | :--- |
+| `aixshop-shopify-api-key` | `SHOPIFY_API_KEY` | **Conditional (Optional)** | Required (paired with `SHOPIFY_API_SECRET` and valid HTTPS `SHOPIFY_APP_URL` or `APP_URL`) **only when Shopify OAuth 2.0 & Webhook integration is enabled**. |
+| `aixshop-shopify-api-secret` | `SHOPIFY_API_SECRET` | **Conditional (Optional)** | Required (paired with `SHOPIFY_API_KEY`) **only when Shopify OAuth 2.0 & Webhook integration is enabled**. |
+| `aixshop-ops-diagnostics-secret` | `AIXSHOP_OPS_DIAGNOSTICS_SECRET` | **Optional** | >=32-char operator secret for `GET /api/health/diagnostics` via `X-AIXSHOP-Ops-Token` or `Bearer` header (platform operator sessions/reviewer auth still work without it). |
+| `aixshop-platform-reviewer-secret` | `AIXSHOP_PLATFORM_REVIEWER_SECRET` | **Optional** | >=32-char shared service secret for `POST /api/catalog/evidence/:evidenceId/review`. |
+| `aixshop-gemini-api-key` | `GEMINI_API_KEY` | **Optional** | Reserved for Gemini AI features if invoked; not checked at startup. |
 
 ---
 

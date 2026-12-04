@@ -80,12 +80,6 @@ spec:
               value: "REPLACE_WITH_STRIPE_PRICE_GROWTH"
             - name: STRIPE_PRICE_ENTERPRISE
               value: "REPLACE_WITH_STRIPE_PRICE_ENTERPRISE"
-            - name: SHOPIFY_APP_URL
-              value: "https://REPLACE_WITH_CLOUD_RUN_OR_CUSTOM_HTTPS_DOMAIN"
-            - name: SHOPIFY_SCOPES
-              value: "read_products"
-            - name: SHOPIFY_API_VERSION
-              value: "2026-10"
             - name: SMTP_HOST
               value: "REPLACE_WITH_SMTP_HOST"
             - name: SMTP_PORT
@@ -107,8 +101,18 @@ spec:
             - name: BILLING_EMAIL_RETRY_ENABLED
               value: "false"
 
+            # Optional / Conditional non-secret Shopify settings
+            # Uncomment together with SHOPIFY_API_KEY & SHOPIFY_API_SECRET below only when Shopify OAuth/webhooks are enabled:
+            # - name: SHOPIFY_APP_URL
+            #   value: "https://REPLACE_WITH_CLOUD_RUN_OR_CUSTOM_HTTPS_DOMAIN"
+            # - name: SHOPIFY_SCOPES
+            #   value: "read_products"
+            # - name: SHOPIFY_API_VERSION
+            #   value: "2026-10"
+
             # ------------------------------------------------------------------
-            # Secret Manager references (NEVER store real secrets in this file)
+            # Required Secret Manager references (NEVER store real secrets in this file)
+            # Mandatory in NODE_ENV=production per src/server/config/productionConfig.ts:
             # ------------------------------------------------------------------
             - name: DATABASE_URL
               valueFrom:
@@ -140,27 +144,35 @@ spec:
                 secretKeyRef:
                   name: aixshop-smtp-pass
                   key: latest
-            - name: SHOPIFY_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: aixshop-shopify-api-key
-                  key: latest
-            - name: SHOPIFY_API_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: aixshop-shopify-api-secret
-                  key: latest
-            - name: AIXSHOP_OPS_DIAGNOSTICS_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: aixshop-ops-diagnostics-secret
-                  key: latest
-            # Optional secrets (uncomment when enabled in Secret Manager):
+
+            # ------------------------------------------------------------------
+            # Optional / Conditional Secret Manager references
+            # Uncomment only when the corresponding feature is enabled and the Secret exists:
+            # ------------------------------------------------------------------
+            # Conditional (required together + valid HTTPS APP_URL/SHOPIFY_APP_URL when Shopify OAuth/webhooks are enabled):
+            # - name: SHOPIFY_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: aixshop-shopify-api-key
+            #       key: latest
+            # - name: SHOPIFY_API_SECRET
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: aixshop-shopify-api-secret
+            #       key: latest
+            # Optional (>=32-char token for X-AIXSHOP-Ops-Token / Bearer access to GET /api/health/diagnostics):
+            # - name: AIXSHOP_OPS_DIAGNOSTICS_SECRET
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: aixshop-ops-diagnostics-secret
+            #       key: latest
+            # Optional (>=32-char shared service secret for POST /api/catalog/evidence/:evidenceId/review):
             # - name: AIXSHOP_PLATFORM_REVIEWER_SECRET
             #   valueFrom:
             #     secretKeyRef:
             #       name: aixshop-platform-reviewer-secret
             #       key: latest
+            # Optional (reserved for Gemini AI features if invoked):
             # - name: GEMINI_API_KEY
             #   valueFrom:
             #     secretKeyRef:
