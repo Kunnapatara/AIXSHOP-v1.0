@@ -119,7 +119,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Apply PostgreSQL migrations 001-020
+      - name: Apply PostgreSQL migrations 001-021
         run: bun run db:migrate
 
       - name: Verify migration checksums and readiness
@@ -161,7 +161,7 @@ jobs:
         run: bun run test:e2e:browser
 
   docker-build:
-    name: Docker Production Image Build
+    name: Docker Production Image Build & Runtime Verification
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -216,6 +216,325 @@ jobs:
             echo "- **ExposedPorts:** \`$IMAGE_PORTS\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Start disposable PostgreSQL 16 container and isolated Docker network
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUFFIX="${GITHUB_SHA::12}-${GITHUB_RUN_ID:-local}"
+          CI_NET_NAME="aixshop-ci-net-${SUFFIX}"
+          CI_PG_NAME="aixshop-ci-pg-${SUFFIX}"
+          CI_APP_NAME="aixshop-ci-app-${SUFFIX}"
+          CI_IMAGE_TAG="aixshop-v1:ci-${GITHUB_SHA::12}"
+          CI_PG_USER="aixshop"
+          CI_PG_PASS="$(openssl rand -hex 16)"
+          CI_PG_DB="aixshop_ci_test"
+          CI_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+
+          echo "::add-mask::${CI_PG_PASS}"
+          echo "::add-mask::${CI_ENCRYPTION_KEY}"
+
+          {
+            echo "CI_NET_NAME=${CI_NET_NAME}"
+            echo "CI_PG_NAME=${CI_PG_NAME}"
+            echo "CI_APP_NAME=${CI_APP_NAME}"
+            echo "CI_IMAGE_TAG=${CI_IMAGE_TAG}"
+            echo "CI_PG_USER=${CI_PG_USER}"
+            echo "CI_PG_PASS=${CI_PG_PASS}"
+            echo "CI_PG_DB=${CI_PG_DB}"
+            echo "CI_ENCRYPTION_KEY=${CI_ENCRYPTION_KEY}"
+          } >> "$GITHUB_ENV"
+
+          docker network create "$CI_NET_NAME"
+          docker run -d \
+            --name "$CI_PG_NAME" \
+            --network "$CI_NET_NAME" \
+            -e "POSTGRES_USER=${CI_PG_USER}" \
+            -e "POSTGRES_PASSWORD=${CI_PG_PASS}" \
+            -e "POSTGRES_DB=${CI_PG_DB}" \
+            postgres:16-alpine
+
+          for i in $(seq 1 30); do
+            if docker exec "$CI_PG_NAME" pg_isready -U "$CI_PG_USER" -d "$CI_PG_DB" >/dev/null 2>&1; then
+              echo "Disposable PostgreSQL 16 ready (attempt ${i})."
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "ERROR: Disposable PostgreSQL 16 did not become ready within 30s." >&2
+          docker logs "$CI_PG_NAME" || true
+          exit 1
+
+      - name: Run PostgreSQL migrations 001-021 and verify status inside production image
+        shell: bash
+        run: |
+          set -euo pipefail
+          CI_DB_URL="postgresql://${CI_PG_USER}:${CI_PG_PASS}@${CI_PG_NAME}:5432/${CI_PG_DB}"
+
+          docker run --rm \
+            --network "$CI_NET_NAME" \
+            -e NODE_ENV=production \
+            -e DATABASE_SSL=false \
+            -e "DATABASE_URL=${CI_DB_URL}" \
+            "$CI_IMAGE_TAG" \
+            npm run db:migrate 2>&1 \
+            | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
+            | tee /tmp/docker-db-migrate.log
+
+          grep -Fq "[AIXSHOP Migration Complete] 21 migration(s) applied, 0 already up to date." /tmp/docker-db-migrate.log
+          grep -Fq "Total migrations tracked: 21" /tmp/docker-db-migrate.log
+
+          set +e
+          docker run --rm \
+            --network "$CI_NET_NAME" \
+            -e NODE_ENV=production \
+            -e DATABASE_SSL=false \
+            -e "DATABASE_URL=${CI_DB_URL}" \
+            "$CI_IMAGE_TAG" \
+            npm run db:status 2>&1 \
+            | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
+            > /tmp/docker-db-status.log
+          STATUS_EXIT=$?
+          set -e
+
+          cat /tmp/docker-db-status.log
+          echo "db:status exit code: ${STATUS_EXIT}" | tee -a /tmp/docker-db-status.log
+
+          test "$STATUS_EXIT" -eq 0
+          grep -Fq "Total: 21, Applied: 21, Pending: 0, IntegrityVerified: true" /tmp/docker-db-status.log
+          grep -Fq "[AIXSHOP Migration Status] Schema and checksums are up to date." /tmp/docker-db-status.log
+          ! grep -Fq "Checksum mismatch" /tmp/docker-db-status.log
+          ! grep -Fq "Missing files for applied migrations" /tmp/docker-db-status.log
+
+          {
+            echo "### Docker Runtime Migration Verification"
+            echo "- **Migrations Applied:** \`21 / 21\`"
+            echo "- **db:status Exit Code:** \`${STATUS_EXIT}\`"
+            echo "- **IntegrityVerified:** \`true\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start production container with CI-only config and wait for readiness
+        shell: bash
+        run: |
+          set -euo pipefail
+          CI_DB_URL="postgresql://${CI_PG_USER}:${CI_PG_PASS}@${CI_PG_NAME}:5432/${CI_PG_DB}"
+
+          docker run -d \
+            --name "$CI_APP_NAME" \
+            --network "$CI_NET_NAME" \
+            -p 127.0.0.1:8080:8080 \
+            -e NODE_ENV=production \
+            -e PORT=8080 \
+            -e "DATABASE_URL=${CI_DB_URL}" \
+            -e DATABASE_SSL=false \
+            -e APP_URL=https://ci.aixshop.invalid \
+            -e "SHOPIFY_TOKEN_ENCRYPTION_KEY=${CI_ENCRYPTION_KEY}" \
+            -e BILLING_PROVIDER=stripe \
+            -e STRIPE_SECRET_KEY=sk_test_ci_runtime_only \
+            -e STRIPE_WEBHOOK_SECRET=whsec_ci_runtime \
+            -e STRIPE_PRICE_STARTER=price_ci_starter_001 \
+            -e STRIPE_PRICE_GROWTH=price_ci_growth_002 \
+            -e STRIPE_PRICE_ENTERPRISE=price_ci_enterprise_003 \
+            -e SMTP_HOST=smtp.ci.aixshop.invalid \
+            -e SMTP_PORT=587 \
+            -e SMTP_SECURE=false \
+            -e SMTP_STARTTLS=required \
+            -e SMTP_REJECT_UNAUTHORIZED=true \
+            -e SMTP_USER=ci-smtp-user \
+            -e SMTP_PASS=ci-smtp-relay-token \
+            -e "SMTP_FROM=AIXSHOP <noreply@ci.aixshop.invalid>" \
+            -e SUPPORT_EMAIL=support@ci.aixshop.invalid \
+            -e SMTP_EHLO_DOMAIN=ci.aixshop.invalid \
+            -e TRUST_PROXY=1 \
+            -e AUTH_RATE_LIMIT_FAILURE_MODE=fail_closed \
+            -e BILLING_RECOVERY_ENABLED=false \
+            -e BILLING_EMAIL_RETRY_ENABLED=false \
+            "$CI_IMAGE_TAG"
+
+          for i in $(seq 1 30); do
+            IS_RUNNING="$(docker inspect --format '{{.State.Running}}' "$CI_APP_NAME" 2>/dev/null || echo "false")"
+            if [ "$IS_RUNNING" != "true" ]; then
+              echo "ERROR: Production container exited prematurely during startup." >&2
+              docker inspect --format 'Status={{.State.Status}} ExitCode={{.State.ExitCode}}' "$CI_APP_NAME" || true
+              docker logs "$CI_APP_NAME" 2>&1 | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' || true
+              exit 1
+            fi
+
+            HTTP_CODE="$(curl -sS -o /tmp/ready-probe.json -w '%{http_code}' http://127.0.0.1:8080/api/health/ready || echo "000")"
+            if [ "$HTTP_CODE" = "200" ]; then
+              echo "Production container ready on attempt ${i} (HTTP 200)."
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "ERROR: Timed out waiting for /api/health/ready HTTP 200 (last code: ${HTTP_CODE:-unknown})." >&2
+          docker logs "$CI_APP_NAME" 2>&1 | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' || true
+          exit 1
+
+      - name: Execute HTTP smoke tests against running production container
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > /tmp/docker-http-smoke.log
+
+          record_smoke() {
+            echo "$1" | tee -a /tmp/docker-http-smoke.log
+          }
+
+          LIVE_CODE="$(curl -sS -o /tmp/smoke-live.json -w '%{http_code}' http://127.0.0.1:8080/api/health/live)"
+          record_smoke "GET /api/health/live -> HTTP ${LIVE_CODE}"
+          test "$LIVE_CODE" = "200"
+          node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync("/tmp/smoke-live.json", "utf8"));
+            if (data.status !== "ok" || data.probe !== "liveness") {
+              throw new Error(`Unexpected /api/health/live payload: ${JSON.stringify(data)}`);
+            }
+          '
+
+          READY_CODE="$(curl -sS -o /tmp/smoke-ready.json -w '%{http_code}' http://127.0.0.1:8080/api/health/ready)"
+          record_smoke "GET /api/health/ready -> HTTP ${READY_CODE}"
+          test "$READY_CODE" = "200"
+          node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync("/tmp/smoke-ready.json", "utf8"));
+            if (data.status !== "ok" || data.probe !== "readiness") {
+              throw new Error(`Unexpected /api/health/ready payload: ${JSON.stringify(data)}`);
+            }
+          '
+
+          ROOT_CODE="$(curl -sS -H 'Accept: text/html' -o /tmp/smoke-root.html -w '%{http_code}' http://127.0.0.1:8080/)"
+          record_smoke "GET / -> HTTP ${ROOT_CODE}"
+          test "$ROOT_CODE" = "200"
+          grep -Fq '<div id="root"></div>' /tmp/smoke-root.html
+
+          JS_ASSET="$(node -e '
+            const fs = require("node:fs");
+            const html = fs.readFileSync("/tmp/smoke-root.html", "utf8");
+            const m = html.match(/src="(\/assets\/[^"]+\.js)"/);
+            if (!m) throw new Error("Could not locate JS bundle asset in GET / HTML");
+            console.log(m[1]);
+          ')"
+          CSS_ASSET="$(node -e '
+            const fs = require("node:fs");
+            const html = fs.readFileSync("/tmp/smoke-root.html", "utf8");
+            const m = html.match(/href="(\/assets\/[^"]+\.css)"/);
+            if (!m) throw new Error("Could not locate CSS bundle asset in GET / HTML");
+            console.log(m[1]);
+          ')"
+
+          JS_META="$(curl -sS -o /tmp/smoke-bundle.js -w '%{http_code} %{content_type} %{size_download}' "http://127.0.0.1:8080${JS_ASSET}")"
+          record_smoke "GET ${JS_ASSET} -> ${JS_META}"
+          JS_CODE="${JS_META%% *}"
+          test "$JS_CODE" = "200"
+          test -s /tmp/smoke-bundle.js
+
+          CSS_META="$(curl -sS -o /tmp/smoke-bundle.css -w '%{http_code} %{content_type} %{size_download}' "http://127.0.0.1:8080${CSS_ASSET}")"
+          record_smoke "GET ${CSS_ASSET} -> ${CSS_META}"
+          CSS_CODE="${CSS_META%% *}"
+          test "$CSS_CODE" = "200"
+          test -s /tmp/smoke-bundle.css
+
+          FAVICON_META="$(curl -sS -o /tmp/smoke-favicon.svg -w '%{http_code} %{content_type} %{size_download}' http://127.0.0.1:8080/favicon.svg)"
+          record_smoke "GET /favicon.svg -> ${FAVICON_META}"
+          FAVICON_CODE="${FAVICON_META%% *}"
+          test "$FAVICON_CODE" = "200"
+          test -s /tmp/smoke-favicon.svg
+
+          PLANS_CODE="$(curl -sS -o /tmp/smoke-plans.json -w '%{http_code}' http://127.0.0.1:8080/api/billing/plans)"
+          record_smoke "GET /api/billing/plans -> HTTP ${PLANS_CODE}"
+          test "$PLANS_CODE" = "200"
+          node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync("/tmp/smoke-plans.json", "utf8"));
+            if (!Array.isArray(data.plans) || data.plans.length < 4) {
+              throw new Error("Expected authoritative billing plans list");
+            }
+            const tiers = new Set(data.plans.map((p) => p.tier));
+            for (const t of ["Free Audit", "Starter", "Growth", "Enterprise"]) {
+              if (!tiers.has(t)) throw new Error(`Missing plan tier: ${t}`);
+            }
+          '
+
+          {
+            echo "### Docker Production HTTP Smoke Tests"
+            sed 's/^/- /' /tmp/docker-http-smoke.log
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify graceful SIGTERM shutdown and container exit code 0
+        shell: bash
+        run: |
+          set -euo pipefail
+          STOP_START_NS="$(date +%s%N)"
+          docker stop -t 15 "$CI_APP_NAME" >/dev/null
+          STOP_END_NS="$(date +%s%N)"
+          STOP_ELAPSED_MS=$(( (STOP_END_NS - STOP_START_NS) / 1000000 ))
+
+          APP_STATUS="$(docker inspect --format '{{.State.Status}}' "$CI_APP_NAME")"
+          APP_EXIT_CODE="$(docker inspect --format '{{.State.ExitCode}}' "$CI_APP_NAME")"
+          APP_OOM_KILLED="$(docker inspect --format '{{.State.OOMKilled}}' "$CI_APP_NAME")"
+
+          docker logs "$CI_APP_NAME" 2>&1 \
+            | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
+            > /tmp/docker-app-logs.log
+
+          {
+            echo "Container Name: ${CI_APP_NAME}"
+            echo "State.Status: ${APP_STATUS}"
+            echo "State.ExitCode: ${APP_EXIT_CODE}"
+            echo "State.OOMKilled: ${APP_OOM_KILLED}"
+            echo "docker stop elapsed ms (timeout 15000ms): ${STOP_ELAPSED_MS}"
+          } | tee /tmp/docker-shutdown.log
+
+          cat /tmp/docker-app-logs.log
+
+          test "$APP_STATUS" = "exited"
+          test "$APP_EXIT_CODE" = "0"
+          test "$APP_OOM_KILLED" = "false"
+
+          grep -Fq "[AIXSHOP Startup] Validating production environment configuration..." /tmp/docker-app-logs.log
+          grep -Fq "[AIXSHOP Startup] PostgreSQL database connection verified successfully." /tmp/docker-app-logs.log
+          grep -Fq "[AIXSHOP Startup] PostgreSQL schema and migrations verified successfully." /tmp/docker-app-logs.log
+          grep -Fq "[AIXSHOP] Serving production build from dist directory..." /tmp/docker-app-logs.log
+          grep -Fq "[AIXSHOP] Server listening on http://0.0.0.0:8080" /tmp/docker-app-logs.log
+          grep -Fq "[AIXSHOP] Received SIGTERM. Initiating graceful shutdown..." /tmp/docker-app-logs.log
+          grep -Fq "[AIXSHOP] HTTP server closed." /tmp/docker-app-logs.log
+          grep -Fq "[AIXSHOP] Database pool connection closed." /tmp/docker-app-logs.log
+          ! grep -Fq "Graceful shutdown timeout exceeded" /tmp/docker-app-logs.log
+
+          {
+            echo "### Docker Graceful Shutdown Verification"
+            echo "- **Container Exit Code:** \`${APP_EXIT_CODE}\`"
+            echo "- **OOMKilled:** \`${APP_OOM_KILLED}\`"
+            echo "- **SIGTERM Graceful Stop Elapsed:** \`${STOP_ELAPSED_MS}ms\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup disposable containers and Docker network
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${CI_APP_NAME:-}" ] && [ ! -s /tmp/docker-app-logs.log ]; then
+            docker logs "$CI_APP_NAME" 2>&1 \
+              | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
+              > /tmp/docker-app-logs.log || true
+          fi
+          if [ -n "${CI_APP_NAME:-}" ]; then
+            docker rm -f "$CI_APP_NAME" >/dev/null 2>&1 || true
+          fi
+          if [ -n "${CI_PG_NAME:-}" ]; then
+            docker rm -f "$CI_PG_NAME" >/dev/null 2>&1 || true
+          fi
+          if [ -n "${CI_NET_NAME:-}" ]; then
+            docker network rm "$CI_NET_NAME" >/dev/null 2>&1 || true
+          fi
+          LEFTOVER="$(docker ps -a --filter "name=aixshop-ci-" --format '{{.Names}}' || true)"
+          if [ -n "$LEFTOVER" ]; then
+            echo "WARNING: Leftover CI containers found: $LEFTOVER"
+          else
+            echo "Cleanup verified: zero leftover aixshop-ci-* containers."
+          fi
+
       - name: Archive Docker build log and inspection evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -226,5 +545,19 @@ jobs:
             /tmp/docker-build.log
             /tmp/docker-image-inspect.json
             /tmp/docker-image-contents.txt
+          retention-days: 14
+
+      - name: Archive Docker runtime verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-runtime-evidence
+          if-no-files-found: warn
+          path: |
+            /tmp/docker-db-migrate.log
+            /tmp/docker-db-status.log
+            /tmp/docker-app-logs.log
+            /tmp/docker-http-smoke.log
+            /tmp/docker-shutdown.log
           retention-days: 14
 
