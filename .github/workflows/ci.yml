@@ -159,3 +159,72 @@ jobs:
 
       - name: Run Playwright browser and mobile E2E tests
         run: bun run test:e2e:browser
+
+  docker-build:
+    name: Docker Production Image Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx (BuildKit)
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker production image from Dockerfile (BuildKit, no push)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOCKER_BUILDKIT=1 docker build \
+            --progress=plain \
+            --file Dockerfile \
+            --tag "aixshop-v1:ci-${GITHUB_SHA::12}" \
+            . 2>&1 | tee /tmp/docker-build.log
+
+      - name: Inspect Docker production image metadata and static contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="aixshop-v1:ci-${GITHUB_SHA::12}"
+          docker image inspect "$IMAGE_TAG" > /tmp/docker-image-inspect.json
+          IMAGE_USER="$(docker image inspect --format '{{.Config.User}}' "$IMAGE_TAG")"
+          IMAGE_SIZE="$(docker image inspect --format '{{.Size}}' "$IMAGE_TAG")"
+          IMAGE_CMD="$(docker image inspect --format '{{json .Config.Cmd}}' "$IMAGE_TAG")"
+          IMAGE_PORTS="$(docker image inspect --format '{{json .Config.ExposedPorts}}' "$IMAGE_TAG")"
+          echo "Image: $IMAGE_TAG | Size: $IMAGE_SIZE bytes | User: $IMAGE_USER | Cmd: $IMAGE_CMD | Ports: $IMAGE_PORTS"
+
+          test "$IMAGE_USER" = "node"
+
+          docker run --rm --entrypoint sh "$IMAGE_TAG" -c '
+            set -eu
+            test "$(id -un)" = "node"
+            test -f /app/dist/index.html
+            test -f /app/server.ts
+            test -x /app/node_modules/.bin/tsx
+            test ! -e /app/.env
+            test "$(find /app/src -type f -name "*.test.ts" | wc -l)" -eq 0
+            test "$(find /app/src/server/db/migrations -maxdepth 1 -type f -name "*.sql" | wc -l)" -eq 21
+            node -v
+            ./node_modules/.bin/tsx --version
+          ' | tee /tmp/docker-image-contents.txt
+
+          {
+            echo "### Docker Production Image Build"
+            echo "- **Image Tag:** \`$IMAGE_TAG\`"
+            echo "- **Size (bytes):** \`$IMAGE_SIZE\`"
+            echo "- **User:** \`$IMAGE_USER\`"
+            echo "- **Cmd:** \`$IMAGE_CMD\`"
+            echo "- **ExposedPorts:** \`$IMAGE_PORTS\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Archive Docker build log and inspection evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-build-evidence
+          if-no-files-found: warn
+          path: |
+            /tmp/docker-build.log
+            /tmp/docker-image-inspect.json
+            /tmp/docker-image-contents.txt
+          retention-days: 14
+
