@@ -16,7 +16,7 @@ spec:
         metadata:
           annotations:
             run.googleapis.com/execution-environment: gen2
-            # Uncomment and set when connecting via Cloud SQL Auth Proxy unix socket:
+            # Uncomment and set when connecting via Cloud SQL Auth Proxy unix socket (recommended with DATABASE_SSL="false"):
             # run.googleapis.com/cloudsql-instances: PROJECT_ID:REGION:CLOUD_SQL_INSTANCE
         spec:
           maxRetries: 0
@@ -24,7 +24,8 @@ spec:
           serviceAccountName: aixshop-migrator@PROJECT_ID.iam.gserviceaccount.com
           containers:
             - name: aixshop-db-status
-              image: REGION-docker.pkg.dev/PROJECT_ID/aixshop/aixshop:IMAGE_TAG
+              # Deployment-time substitution: must match the exact immutable digest deployed to service.yaml & migrate-job.yaml.
+              image: REGION-docker.pkg.dev/PROJECT_ID/aixshop/aixshop@sha256:IMAGE_DIGEST
               command: ["npm"]
               args: ["run", "db:status"]
               resources:
@@ -34,10 +35,12 @@ spec:
               env:
                 - name: NODE_ENV
                   value: "production"
+                # Target Mode — Cloud SQL Auth Proxy Unix Socket (set DATABASE_SSL="false"; see README.md for TCP SSL mode).
                 - name: DATABASE_SSL
-                  value: "true"
+                  value: "false"
                 - name: DATABASE_SSL_REJECT_UNAUTHORIZED
                   value: "true"
+                # Pin explicit numeric secret version in production (e.g. "1") matching service.yaml & migrate-job.yaml.
                 - name: DATABASE_URL
                   valueFrom:
                     secretKeyRef:

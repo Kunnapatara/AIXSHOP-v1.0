@@ -17,7 +17,7 @@ spec:
         autoscaling.knative.dev/maxScale: "10"
         run.googleapis.com/startup-cpu-boost: "true"
         run.googleapis.com/execution-environment: gen2
-        # Uncomment and set when connecting via Cloud SQL Auth Proxy unix socket:
+        # Uncomment and set when connecting via Cloud SQL Auth Proxy unix socket (recommended with DATABASE_SSL="false"):
         # run.googleapis.com/cloudsql-instances: PROJECT_ID:REGION:CLOUD_SQL_INSTANCE
     spec:
       containerConcurrency: 80
@@ -25,7 +25,8 @@ spec:
       serviceAccountName: aixshop-runtime@PROJECT_ID.iam.gserviceaccount.com
       containers:
         - name: aixshop-web
-          image: REGION-docker.pkg.dev/PROJECT_ID/aixshop/aixshop:IMAGE_TAG
+          # Deployment-time substitution: resolve immutable Artifact Registry digest after push (never use :latest).
+          image: REGION-docker.pkg.dev/PROJECT_ID/aixshop/aixshop@sha256:IMAGE_DIGEST
           ports:
             - name: http1
               containerPort: 8080
@@ -68,8 +69,12 @@ spec:
               value: ""
             - name: AUTH_RATE_LIMIT_FAILURE_MODE
               value: "fail_closed"
+            # Target Mode — Cloud SQL Auth Proxy Unix Socket:
+            # Keep DATABASE_SSL="false" when using run.googleapis.com/cloudsql-instances (Auth Proxy provides IAM-authenticated TLS tunnel).
+            # Alternative TCP Mode (Private/Public IP without Auth Proxy): set DATABASE_SSL="true", DATABASE_SSL_REJECT_UNAUTHORIZED="true",
+            # and provide Cloud SQL CA certificate via SQL_CA_CERT or PGSSLROOTCERT. Never mix Unix Socket and TCP SSL settings.
             - name: DATABASE_SSL
-              value: "true"
+              value: "false"
             - name: DATABASE_SSL_REJECT_UNAUTHORIZED
               value: "true"
             - name: BILLING_PROVIDER
@@ -112,8 +117,12 @@ spec:
 
             # ------------------------------------------------------------------
             # Required Secret Manager references (NEVER store real secrets in this file)
-            # Mandatory in NODE_ENV=production per src/server/config/productionConfig.ts:
+            # Mandatory in NODE_ENV=production per src/server/config/productionConfig.ts.
+            # Secret Version Policy: replace `key: latest` with an explicit numeric version
+            # (e.g. "1") for deterministic production releases and rollbacks (see README.md).
             # ------------------------------------------------------------------
+            # Unix Socket DATABASE_URL format required by Node.js new URL():
+            # postgresql://USER:PASSWORD@localhost/DB_NAME?host=/cloudsql/PROJECT_ID:REGION:CLOUD_SQL_INSTANCE
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
