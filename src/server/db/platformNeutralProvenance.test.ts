@@ -40,8 +40,13 @@ describe('Phase 1 Workstream A — Platform-Neutral Provenance & Migration 020',
     const ciWorkflowPath = path.resolve(process.cwd(), '.github/workflows/ci.yml');
     const ciWorkflow = fs.readFileSync(ciWorkflowPath, 'utf8');
     assert.ok(
-      ciWorkflow.includes('name: Apply PostgreSQL migrations 001-020'),
-      'CI workflow must label the PostgreSQL migration step 001-020'
+      ciWorkflow.includes('name: Apply PostgreSQL migrations 001-021'),
+      'CI workflow must label the PostgreSQL migration step 001-021'
+    );
+    assert.equal(
+      ciWorkflow.includes('Apply PostgreSQL migrations 001-020'),
+      false,
+      'CI workflow must not carry stale 001-020 migration step label'
     );
     assert.equal(
       ciWorkflow.includes('Apply PostgreSQL migrations 001-019'),

@@ -278,7 +278,7 @@ jobs:
             -e "DATABASE_URL=${CI_DB_URL}" \
             "$CI_IMAGE_TAG" \
             npm run db:migrate 2>&1 \
-            | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
+            | sed -E 's#(postgres(ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
             | tee /tmp/docker-db-migrate.log
 
           grep -Fq "[AIXSHOP Migration Complete] 21 migration(s) applied, 0 already up to date." /tmp/docker-db-migrate.log
@@ -292,7 +292,7 @@ jobs:
             -e "DATABASE_URL=${CI_DB_URL}" \
             "$CI_IMAGE_TAG" \
             npm run db:status 2>&1 \
-            | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
+            | sed -E 's#(postgres(ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
             > /tmp/docker-db-status.log
           STATUS_EXIT=$?
           set -e
@@ -356,7 +356,7 @@ jobs:
             if [ "$IS_RUNNING" != "true" ]; then
               echo "ERROR: Production container exited prematurely during startup." >&2
               docker inspect --format 'Status={{.State.Status}} ExitCode={{.State.ExitCode}}' "$CI_APP_NAME" || true
-              docker logs "$CI_APP_NAME" 2>&1 | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' || true
+              docker logs "$CI_APP_NAME" 2>&1 | sed -E 's#(postgres(ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' || true
               exit 1
             fi
 
@@ -369,7 +369,7 @@ jobs:
           done
 
           echo "ERROR: Timed out waiting for /api/health/ready HTTP 200 (last code: ${HTTP_CODE:-unknown})." >&2
-          docker logs "$CI_APP_NAME" 2>&1 | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' || true
+          docker logs "$CI_APP_NAME" 2>&1 | sed -E 's#(postgres(ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' || true
           exit 1
 
       - name: Execute HTTP smoke tests against running production container
@@ -476,7 +476,7 @@ jobs:
           APP_OOM_KILLED="$(docker inspect --format '{{.State.OOMKilled}}' "$CI_APP_NAME")"
 
           docker logs "$CI_APP_NAME" 2>&1 \
-            | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
+            | sed -E 's#(postgres(ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
             > /tmp/docker-app-logs.log
 
           {
@@ -516,7 +516,7 @@ jobs:
         run: |
           if [ -n "${CI_APP_NAME:-}" ] && [ ! -s /tmp/docker-app-logs.log ]; then
             docker logs "$CI_APP_NAME" 2>&1 \
-              | sed -E 's#(postgres(?:ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
+              | sed -E 's#(postgres(ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
               > /tmp/docker-app-logs.log || true
           fi
           if [ -n "${CI_APP_NAME:-}" ]; then
