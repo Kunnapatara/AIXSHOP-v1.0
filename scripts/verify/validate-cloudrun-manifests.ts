@@ -519,15 +519,365 @@ export function validateCloudRunManifests(options: ValidateCloudRunOptions = {})
   };
 }
 
+export interface ValidateStagingCloudRunOptions {
+  rootDir?: string;
+  stagingServicePath?: string;
+  stagingMigrateJobPath?: string;
+  stagingStatusJobPath?: string;
+}
+
+const REQUIRED_STAGING_SERVICE_SECRETS: ReadonlyArray<{ envName: string; secretName: string }> = [
+  { envName: 'DATABASE_URL', secretName: 'aixshop-staging-database-url' },
+  { envName: 'SHOPIFY_TOKEN_ENCRYPTION_KEY', secretName: 'aixshop-staging-shopify-token-encryption-key' },
+  { envName: 'STRIPE_SECRET_KEY', secretName: 'aixshop-staging-stripe-secret-key' },
+  { envName: 'STRIPE_WEBHOOK_SECRET', secretName: 'aixshop-staging-stripe-webhook-secret' },
+  { envName: 'SMTP_USER', secretName: 'aixshop-staging-smtp-user' },
+  { envName: 'SMTP_PASS', secretName: 'aixshop-staging-smtp-pass' },
+];
+
+function validateStagingImageReference(image: unknown, label: string, errors: string[]): string | undefined {
+  if (typeof image !== 'string' || !image.trim()) {
+    errors.push(`${label}: container.image is missing or empty.`);
+    return undefined;
+  }
+  const trimmed = image.trim();
+
+  if (/:latest(?:$|@)/i.test(trimmed)) {
+    errors.push(`${label}: container.image "${trimmed}" must not use mutable :latest tag.`);
+  }
+  if (/:IMAGE_TAG(?:$|@)/i.test(trimmed)) {
+    errors.push(`${label}: container.image "${trimmed}" must not use mutable :IMAGE_TAG placeholder.`);
+  }
+
+  const atIndex = trimmed.indexOf('@sha256:');
+  if (atIndex === -1) {
+    errors.push(`${label}: container.image "${trimmed}" must pin an immutable @sha256: digest.`);
+    return trimmed;
+  }
+
+  const repoPart = trimmed.slice(0, atIndex);
+  const digestPart = trimmed.slice(atIndex + '@sha256:'.length);
+  if (repoPart.includes(':')) {
+    errors.push(`${label}: container.image "${trimmed}" should not rely on a mutable :tag alongside @sha256.`);
+  }
+  if (!/^[a-z0-9-]+-docker\.pkg\.dev\/[^/]+\/aixshop\/aixshop$/.test(repoPart)) {
+    errors.push(
+      `${label}: container.image repository "${repoPart}" must target Artifact Registry .../aixshop/aixshop.`
+    );
+  }
+  if (digestPart !== 'STAGING_IMAGE_DIGEST' && !/^[0-9a-f]{64}$/.test(digestPart)) {
+    errors.push(
+      `${label}: container.image digest "${digestPart}" must be placeholder "STAGING_IMAGE_DIGEST" or a 64-character lowercase SHA-256 hex digest.`
+    );
+  }
+
+  return trimmed;
+}
+
+export function validateStagingCloudRunManifests(
+  options: ValidateStagingCloudRunOptions = {}
+): CloudRunValidationResult {
+  const rootDir = options.rootDir || process.cwd();
+  const serviceFile = options.stagingServicePath || path.join(rootDir, 'deploy/cloudrun/staging-service.yaml');
+  const migrateFile =
+    options.stagingMigrateJobPath || path.join(rootDir, 'deploy/cloudrun/staging-migrate-job.yaml');
+  const statusFile =
+    options.stagingStatusJobPath || path.join(rootDir, 'deploy/cloudrun/staging-status-job.yaml');
+
+  const files: CloudRunManifestFileResult[] = [];
+  const allErrors: string[] = [];
+  const allWarnings: string[] = [];
+  const summary: NonNullable<CloudRunValidationResult['parsedSummary']> = {};
+
+  // 1. Validate staging-service.yaml
+  {
+    const rel = path.relative(rootDir, serviceFile) || serviceFile;
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    try {
+      const raw = fs.readFileSync(serviceFile, 'utf8');
+      const doc = parseYamlMappingSafely(raw, rel);
+
+      if (doc.apiVersion !== 'serving.knative.dev/v1') {
+        errors.push(`${rel}: expected apiVersion "serving.knative.dev/v1", got ${JSON.stringify(doc.apiVersion)}.`);
+      }
+      if (doc.kind !== 'Service') {
+        errors.push(`${rel}: expected kind "Service", got ${JSON.stringify(doc.kind)}.`);
+      }
+      if (doc.metadata?.name !== 'aixshop-staging-web') {
+        errors.push(
+          `${rel}: expected metadata.name "aixshop-staging-web" (isolated from Production), got ${JSON.stringify(doc.metadata?.name)}.`
+        );
+      }
+      summary.serviceName = doc.metadata?.name;
+
+      const templateAnnotations = doc.spec?.template?.metadata?.annotations as Record<string, unknown> | undefined;
+      const maxScaleRaw = templateAnnotations?.['autoscaling.knative.dev/maxScale'];
+      const maxScaleNum = Number(maxScaleRaw);
+      if (!Number.isFinite(maxScaleNum) || maxScaleNum > 1 || maxScaleNum < 1) {
+        errors.push(`${rel}: staging autoscaling maxScale must be capped at "1", got ${JSON.stringify(maxScaleRaw)}.`);
+      }
+
+      const podSpec = doc.spec?.template?.spec;
+      if (!podSpec || typeof podSpec !== 'object') {
+        errors.push(`${rel}: missing spec.template.spec.`);
+      } else {
+        const sa = podSpec.serviceAccountName;
+        if (typeof sa !== 'string' || !sa.startsWith('aixshop-staging-runtime@')) {
+          errors.push(
+            `${rel}: serviceAccountName must use aixshop-staging-runtime@... (isolated from Production), got ${JSON.stringify(sa)}.`
+          );
+        }
+
+        const containers = Array.isArray(podSpec.containers) ? podSpec.containers : [];
+        if (containers.length !== 1) {
+          errors.push(`${rel}: expected exactly 1 container, found ${containers.length}.`);
+        } else {
+          const c = containers[0];
+          summary.serviceImage = validateStagingImageReference(c.image, rel, errors);
+
+          if (c.command !== undefined || c.args !== undefined) {
+            errors.push(`${rel}: staging service container must not override Dockerfile CMD with command/args.`);
+          }
+
+          const ports = Array.isArray(c.ports) ? c.ports : [];
+          if (!ports.some((p: any) => p?.containerPort === 8080)) {
+            errors.push(`${rel}: container.ports must expose containerPort 8080.`);
+          }
+
+          if (c.startupProbe?.httpGet?.path !== '/api/health/ready' || c.startupProbe?.httpGet?.port !== 8080) {
+            errors.push(`${rel}: startupProbe must target httpGet /api/health/ready on port 8080.`);
+          }
+          if (c.livenessProbe?.httpGet?.path !== '/api/health/live' || c.livenessProbe?.httpGet?.port !== 8080) {
+            errors.push(`${rel}: livenessProbe must target httpGet /api/health/live on port 8080.`);
+          }
+
+          const envMap = getEnvMap(c.env, rel, errors, warnings);
+          if (envMap.has('PORT')) {
+            errors.push(`${rel}: PORT must not be declared in env.`);
+          }
+          if (envMap.get('NODE_ENV')?.value !== 'production') {
+            errors.push(`${rel}: NODE_ENV must be "production".`);
+          }
+          if (envMap.get('TRUST_PROXY')?.value !== '1') {
+            errors.push(`${rel}: TRUST_PROXY must be "1".`);
+          }
+          if (envMap.get('REQUIRE_EMAIL_VERIFICATION_FOR_BILLING')?.value !== 'true') {
+            errors.push(`${rel}: REQUIRE_EMAIL_VERIFICATION_FOR_BILLING must be "true" in staging.`);
+          }
+          if (envMap.get('BILLING_RECOVERY_ENABLED')?.value !== 'false') {
+            errors.push(`${rel}: BILLING_RECOVERY_ENABLED must be "false" in Cloud Run web service.`);
+          }
+          if (envMap.get('BILLING_EMAIL_RETRY_ENABLED')?.value !== 'false') {
+            errors.push(`${rel}: BILLING_EMAIL_RETRY_ENABLED must be "false" in Cloud Run web service.`);
+          }
+
+          validateCloudSqlContract(raw, templateAnnotations, envMap, rel, errors);
+
+          for (const [envName, entry] of envMap.entries()) {
+            const secretKey = entry.valueFrom?.secretKeyRef?.key;
+            if (secretKey !== undefined && String(secretKey) === 'latest') {
+              errors.push(
+                `${rel}: staging secret "${entry.valueFrom?.secretKeyRef?.name}" (env ${envName}) must never use key "latest".`
+              );
+            }
+          }
+
+          for (const reqSecret of REQUIRED_STAGING_SERVICE_SECRETS) {
+            const entry = envMap.get(reqSecret.envName);
+            const ref = entry?.valueFrom?.secretKeyRef;
+            if (!entry) {
+              errors.push(`${rel}: missing required Staging Secret env "${reqSecret.envName}".`);
+            } else if (entry.value !== undefined) {
+              errors.push(`${rel}: required Secret env "${reqSecret.envName}" must not use plaintext value.`);
+            } else if (ref?.name !== reqSecret.secretName) {
+              errors.push(
+                `${rel}: env "${reqSecret.envName}" must reference staging secret "${reqSecret.secretName}", got ${JSON.stringify(ref?.name)}.`
+              );
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      errors.push(err?.message || String(err));
+    }
+
+    files.push({ file: rel, valid: errors.length === 0, errors, warnings });
+    allErrors.push(...errors);
+    allWarnings.push(...warnings);
+  }
+
+  // 2 & 3. Validate staging-migrate-job.yaml & staging-status-job.yaml
+  const stagingJobSpecs: Array<{
+    kindKey: 'migrate' | 'status';
+    filePath: string;
+    expectedName: string;
+    expectedArgs: [string, string];
+  }> = [
+    {
+      kindKey: 'migrate',
+      filePath: migrateFile,
+      expectedName: 'aixshop-staging-db-migrate',
+      expectedArgs: ['run', 'db:migrate'],
+    },
+    {
+      kindKey: 'status',
+      filePath: statusFile,
+      expectedName: 'aixshop-staging-db-status',
+      expectedArgs: ['run', 'db:status'],
+    },
+  ];
+
+  for (const jobCfg of stagingJobSpecs) {
+    const rel = path.relative(rootDir, jobCfg.filePath) || jobCfg.filePath;
+    const errors: string[] = [];
+    const warnings: string[] = [];
+
+    try {
+      const raw = fs.readFileSync(jobCfg.filePath, 'utf8');
+      const doc = parseYamlMappingSafely(raw, rel);
+
+      if (doc.apiVersion !== 'run.googleapis.com/v1') {
+        errors.push(`${rel}: expected apiVersion "run.googleapis.com/v1", got ${JSON.stringify(doc.apiVersion)}.`);
+      }
+      if (doc.kind !== 'Job') {
+        errors.push(`${rel}: expected kind "Job", got ${JSON.stringify(doc.kind)}.`);
+      }
+      if (doc.metadata?.name !== jobCfg.expectedName) {
+        errors.push(
+          `${rel}: expected metadata.name "${jobCfg.expectedName}", got ${JSON.stringify(doc.metadata?.name)}.`
+        );
+      }
+
+      if (jobCfg.kindKey === 'migrate') summary.migrateJobName = doc.metadata?.name;
+      else summary.statusJobName = doc.metadata?.name;
+
+      const execSpec = doc.spec?.template?.spec;
+      if (!execSpec || typeof execSpec !== 'object') {
+        errors.push(`${rel}: missing spec.template.spec.`);
+      } else {
+        if (execSpec.taskCount !== 1) {
+          errors.push(`${rel}: spec.template.spec.taskCount must be 1, got ${JSON.stringify(execSpec.taskCount)}.`);
+        }
+
+        const taskMetaAnnotations = execSpec.template?.metadata?.annotations as Record<string, unknown> | undefined;
+        const taskSpec = execSpec.template?.spec;
+        if (!taskSpec || typeof taskSpec !== 'object') {
+          errors.push(`${rel}: missing spec.template.spec.template.spec.`);
+        } else {
+          if (taskSpec.maxRetries !== 0) {
+            errors.push(`${rel}: maxRetries must be 0, got ${JSON.stringify(taskSpec.maxRetries)}.`);
+          }
+          const sa = taskSpec.serviceAccountName;
+          if (typeof sa !== 'string' || !sa.startsWith('aixshop-staging-migrator@')) {
+            errors.push(
+              `${rel}: serviceAccountName must use aixshop-staging-migrator@... (isolated from Production), got ${JSON.stringify(sa)}.`
+            );
+          }
+
+          const containers = Array.isArray(taskSpec.containers) ? taskSpec.containers : [];
+          if (containers.length !== 1) {
+            errors.push(`${rel}: expected exactly 1 container, found ${containers.length}.`);
+          } else {
+            const c = containers[0];
+            const jobImage = validateStagingImageReference(c.image, rel, errors);
+            if (jobCfg.kindKey === 'migrate') summary.migrateJobImage = jobImage;
+            else summary.statusJobImage = jobImage;
+
+            const cmdOk = Array.isArray(c.command) && c.command.length === 1 && c.command[0] === 'npm';
+            const argsOk =
+              Array.isArray(c.args) &&
+              c.args.length === 2 &&
+              c.args[0] === jobCfg.expectedArgs[0] &&
+              c.args[1] === jobCfg.expectedArgs[1];
+            if (!cmdOk || !argsOk) {
+              errors.push(
+                `${rel}: expected command ["npm"] and args ${JSON.stringify(jobCfg.expectedArgs)}, got command=${JSON.stringify(c.command)} args=${JSON.stringify(c.args)}.`
+              );
+            }
+
+            const envMap = getEnvMap(c.env, rel, errors, warnings);
+            if (envMap.get('NODE_ENV')?.value !== 'production') {
+              errors.push(`${rel}: NODE_ENV must be "production".`);
+            }
+
+            validateCloudSqlContract(raw, taskMetaAnnotations, envMap, rel, errors);
+
+            const dbUrlEntry = envMap.get('DATABASE_URL');
+            if (!dbUrlEntry) {
+              errors.push(`${rel}: missing required DATABASE_URL Secret reference.`);
+            } else if (dbUrlEntry.value !== undefined) {
+              errors.push(`${rel}: DATABASE_URL must not use plaintext value.`);
+            } else {
+              if (dbUrlEntry.valueFrom?.secretKeyRef?.name !== 'aixshop-staging-database-url') {
+                errors.push(
+                  `${rel}: DATABASE_URL must reference staging secret "aixshop-staging-database-url", got ${JSON.stringify(dbUrlEntry.valueFrom?.secretKeyRef?.name)}.`
+                );
+              }
+              if (String(dbUrlEntry.valueFrom?.secretKeyRef?.key) === 'latest') {
+                errors.push(`${rel}: staging DATABASE_URL secret must never use key "latest".`);
+              }
+            }
+
+            for (const envName of envMap.keys()) {
+              if (FORBIDDEN_MIGRATOR_SECRETS.has(envName)) {
+                errors.push(
+                  `${rel}: staging migrator job must not receive non-database secret "${envName}" (least-privilege violation).`
+                );
+              }
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      errors.push(err?.message || String(err));
+    }
+
+    files.push({ file: rel, valid: errors.length === 0, errors, warnings });
+    allErrors.push(...errors);
+    allWarnings.push(...warnings);
+  }
+
+  // 4. Cross-manifest Staging Immutable Image Digest Parity
+  if (summary.serviceImage && summary.migrateJobImage && summary.serviceImage !== summary.migrateJobImage) {
+    const msg = `Staging image parity mismatch: staging-service.yaml (${summary.serviceImage}) !== staging-migrate-job.yaml (${summary.migrateJobImage}).`;
+    allErrors.push(msg);
+    files[1]?.errors.push(msg);
+    if (files[1]) files[1].valid = false;
+  }
+  if (summary.serviceImage && summary.statusJobImage && summary.serviceImage !== summary.statusJobImage) {
+    const msg = `Staging image parity mismatch: staging-service.yaml (${summary.serviceImage}) !== staging-status-job.yaml (${summary.statusJobImage}).`;
+    allErrors.push(msg);
+    files[2]?.errors.push(msg);
+    if (files[2]) files[2].valid = false;
+  }
+
+  return {
+    valid: allErrors.length === 0,
+    errors: allErrors,
+    warnings: allWarnings,
+    files,
+    parsedSummary: summary,
+  };
+}
+
 const isDirectExecution =
   typeof process !== 'undefined' &&
   Array.isArray(process.argv) &&
   process.argv[1]?.includes('validate-cloudrun-manifests');
 
 if (isDirectExecution) {
-  const result = validateCloudRunManifests();
+  const prodResult = validateCloudRunManifests();
+  const hasStagingManifests = fs.existsSync(
+    path.join(process.cwd(), 'deploy/cloudrun/staging-service.yaml')
+  );
+  const stagingResult = hasStagingManifests ? validateStagingCloudRunManifests() : null;
 
-  for (const fileResult of result.files) {
+  const combinedFiles = [...prodResult.files, ...(stagingResult ? stagingResult.files : [])];
+  const combinedErrors = [...prodResult.errors, ...(stagingResult ? stagingResult.errors : [])];
+  const combinedWarnings = [...prodResult.warnings, ...(stagingResult ? stagingResult.warnings : [])];
+
+  for (const fileResult of combinedFiles) {
     if (fileResult.valid) {
       console.log(`[PASS] ${fileResult.file}`);
     } else {
@@ -538,19 +888,20 @@ if (isDirectExecution) {
     }
   }
 
-  if (result.warnings.length > 0) {
+  if (combinedWarnings.length > 0) {
     console.warn('\n[WARNINGS — Release Readiness Notes]');
-    for (const warn of result.warnings) {
+    for (const warn of combinedWarnings) {
       console.warn(`  WARN: ${warn}`);
     }
   }
 
-  if (!result.valid) {
-    console.error(`\n[AIXSHOP Cloud Run Guard] Validation FAILED (${result.errors.length} error(s)).`);
+  if (combinedErrors.length > 0) {
+    console.error(`\n[AIXSHOP Cloud Run Guard] Validation FAILED (${combinedErrors.length} error(s)).`);
     process.exit(1);
   }
 
   console.log(
-    `\n[AIXSHOP Cloud Run Guard] All ${result.files.length} Cloud Run deployment files passed YAML & contract validation (${result.warnings.length} warning(s)).`
+    `\n[AIXSHOP Cloud Run Guard] All ${combinedFiles.length} Cloud Run deployment files passed YAML & contract validation (${combinedWarnings.length} warning(s)).`
   );
 }
+

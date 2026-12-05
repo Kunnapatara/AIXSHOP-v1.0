@@ -1272,5 +1272,232 @@ describe('AIXSHOP v1.0 — PostgreSQL Entitlement Persistence & Plan Integrity S
         await pool.end();
       }
     });
+
+    test('22. Live PostgreSQL: purgeExpiredEphemeralRecords purges expired/old-used rows, preserves active/recently-used/committed rows, and is idempotent', { skip: skipReason }, async () => {
+      const { getPostgresPoolConfig } = await import('./db/index');
+      const { runMigrations } = await import('./db/migrate');
+      const pgConfig = getPostgresPoolConfig();
+      assert.ok(pgConfig, 'Live PostgreSQL pool configuration must be available');
+
+      const dbPrefix = 'aixshop_ret_pg_';
+      const dbName = `${dbPrefix}${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      const adminPool = new Pool(pgConfig);
+      let isolatedPool: Pool | null = null;
+      let dbCreated = false;
+      let originalDbName = '';
+      let testFailed = false;
+
+      const buildDbPoolConfig = (targetDbName: string) => {
+        if (pgConfig.connectionString) {
+          const parsed = new URL(pgConfig.connectionString);
+          parsed.pathname = `/${targetDbName}`;
+          return { ...pgConfig, connectionString: parsed.toString() };
+        }
+        return { ...pgConfig, database: targetDbName };
+      };
+
+      try {
+        const origRes = await adminPool.query<{ db: string }>('SELECT current_database() AS db');
+        originalDbName = origRes.rows[0]?.db || '';
+        assert.ok(originalDbName);
+
+        await adminPool.query(`CREATE DATABASE "${dbName}"`);
+        dbCreated = true;
+
+        isolatedPool = new Pool(buildDbPoolConfig(dbName));
+        await runMigrations(isolatedPool);
+
+        const pgRepo = new PostgresRepository(isolatedPool);
+        const now = new Date();
+        const pastIso = new Date(now.getTime() - 60_000).toISOString();
+        const futureIso = new Date(now.getTime() + 600_000).toISOString();
+        const recentUsedIso = new Date(now.getTime() - 3600_000).toISOString();
+        const oldUsedIso = new Date(now.getTime() - 10 * 86400_000).toISOString();
+
+        // Seed two separate tenants to confirm cross-tenant preservation
+        await isolatedPool.query(
+          `INSERT INTO users (id, email, password_hash, full_name) VALUES
+            ('u_ret_a', 'ret_a@example.com', 'hash_a', 'Retention User A'),
+            ('u_ret_b', 'ret_b@example.com', 'hash_b', 'Retention User B')`
+        );
+        await isolatedPool.query(
+          `INSERT INTO workspaces (id, name, slug) VALUES
+            ('ws_ret_a', 'Retention Workspace A', 'ws-ret-a'),
+            ('ws_ret_b', 'Retention Workspace B', 'ws-ret-b')`
+        );
+
+        // 1. Sessions: 1 expired (deleted), 2 active across tenants (preserved)
+        await isolatedPool.query(
+          `INSERT INTO sessions (id, session_token_hash, user_id, active_workspace_id, expires_at) VALUES
+            ('sess_exp', 'tok_sess_exp', 'u_ret_a', 'ws_ret_a', $1::timestamptz),
+            ('sess_act_a', 'tok_sess_act_a', 'u_ret_a', 'ws_ret_a', $2::timestamptz),
+            ('sess_act_b', 'tok_sess_act_b', 'u_ret_b', 'ws_ret_b', $2::timestamptz)`,
+          [pastIso, futureIso]
+        );
+
+        // 2. Password reset tokens:
+        //    - expired unused -> deleted
+        //    - expired recently-used -> deleted
+        //    - unexpired old-used (beyond default 7d usedTokenRetentionMs) -> deleted
+        //    - unexpired recently-used (within 7d retention window) -> preserved
+        //    - unexpired unused -> preserved
+        await isolatedPool.query(
+          `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used_at) VALUES
+            ('prt_exp_unused', 'u_ret_a', 'h_prt_exp_unused', $1::timestamptz, NULL),
+            ('prt_exp_used', 'u_ret_a', 'h_prt_exp_used', $1::timestamptz, $3::timestamptz),
+            ('prt_old_used', 'u_ret_a', 'h_prt_old_used', $2::timestamptz, $4::timestamptz),
+            ('prt_recent_used', 'u_ret_a', 'h_prt_recent_used', $2::timestamptz, $3::timestamptz),
+            ('prt_act_unused', 'u_ret_b', 'h_prt_act_unused', $2::timestamptz, NULL)`,
+          [pastIso, futureIso, recentUsedIso, oldUsedIso]
+        );
+
+        // 3. Email verification tokens:
+        //    - expired unused -> deleted
+        //    - unexpired old-used -> deleted
+        //    - unexpired recently-used -> preserved
+        //    - unexpired unused -> preserved
+        await isolatedPool.query(
+          `INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at, used_at) VALUES
+            ('ev_exp_unused', 'u_ret_a', 'h_ev_exp_unused', $1::timestamptz, NULL),
+            ('ev_old_used', 'u_ret_a', 'h_ev_old_used', $2::timestamptz, $4::timestamptz),
+            ('ev_recent_used', 'u_ret_a', 'h_ev_recent_used', $2::timestamptz, $3::timestamptz),
+            ('ev_act_unused', 'u_ret_b', 'h_ev_act_unused', $2::timestamptz, NULL)`,
+          [pastIso, futureIso, recentUsedIso, oldUsedIso]
+        );
+
+        // 4. Shopify OAuth states: 1 expired (deleted), 1 active (preserved)
+        await isolatedPool.query(
+          `INSERT INTO shopify_oauth_states (id, workspace_id, shop_domain, expires_at) VALUES
+            ('st_exp', 'ws_ret_a', 'exp.myshopify.com', $1::timestamptz),
+            ('st_act', 'ws_ret_b', 'act.myshopify.com', $2::timestamptz)`,
+          [pastIso, futureIso]
+        );
+
+        // 5. Workspace operation leases: 1 expired (deleted), 1 active (preserved)
+        await isolatedPool.query(
+          `INSERT INTO workspace_operation_leases (workspace_id, operation_key, lease_owner, lease_expires_at) VALUES
+            ('ws_ret_a', 'op_exp', 'owner_old', $1::timestamptz),
+            ('ws_ret_b', 'op_act', 'owner_cur', $2::timestamptz)`,
+          [pastIso, futureIso]
+        );
+
+        // 6. Auth rate limits: 1 expired (deleted), 1 active (preserved)
+        await isolatedPool.query(
+          `INSERT INTO auth_rate_limits (rate_key, attempt_count, reset_at) VALUES
+            ('rl_exp', 5, $1::timestamptz),
+            ('rl_act', 2, $2::timestamptz)`,
+          [pastIso, futureIso]
+        );
+
+        // 7. Guest transfer authorizations:
+        //    - expired pending -> deleted
+        //    - expired status='expired' -> deleted
+        //    - expired status='committed' (consumed historical audit record) -> preserved
+        //    - unexpired pending -> preserved
+        await isolatedPool.query(
+          `INSERT INTO guest_transfer_authorizations
+            (id, workspace_id, user_id, token_hash, idempotency_key, payload_sha256, conflict_strategy, status, expires_at, committed_at)
+           VALUES
+            ('gta_exp_pending', 'ws_ret_a', 'u_ret_a', 'h_gta_1', 'k1', 'sha1', 'skip_existing', 'pending', $1::timestamptz, NULL),
+            ('gta_exp_expired', 'ws_ret_a', 'u_ret_a', 'h_gta_2', 'k2', 'sha2', 'skip_existing', 'expired', $1::timestamptz, NULL),
+            ('gta_exp_committed', 'ws_ret_a', 'u_ret_a', 'h_gta_3', 'k3', 'sha3', 'skip_existing', 'committed', $1::timestamptz, $3::timestamptz),
+            ('gta_act_pending', 'ws_ret_b', 'u_ret_b', 'h_gta_4', 'k4', 'sha4', 'skip_existing', 'pending', $2::timestamptz, NULL)`,
+          [pastIso, futureIso, pastIso]
+        );
+
+        const firstPurge = await pgRepo.purgeExpiredEphemeralRecords({ now });
+        assert.equal(firstPurge.expiredSessionsDeleted, 1);
+        assert.equal(firstPurge.expiredPasswordResetTokensDeleted, 3);
+        assert.equal(firstPurge.expiredEmailVerificationTokensDeleted, 2);
+        assert.equal(firstPurge.expiredShopifyOAuthStatesDeleted, 1);
+        assert.equal(firstPurge.expiredWorkspaceLeasesDeleted, 1);
+        assert.equal(firstPurge.expiredRateLimitsDeleted, 1);
+        assert.equal(firstPurge.expiredPendingGuestTransfersDeleted, 2);
+        assert.equal(firstPurge.totalDeleted, 11);
+
+        // Verify exact remaining PostgreSQL rows per table
+        const remainingSessions = await isolatedPool.query<{ id: string }>('SELECT id FROM sessions ORDER BY id');
+        assert.deepEqual(remainingSessions.rows.map(r => r.id), ['sess_act_a', 'sess_act_b']);
+
+        const remainingReset = await isolatedPool.query<{ id: string }>('SELECT id FROM password_reset_tokens ORDER BY id');
+        assert.deepEqual(remainingReset.rows.map(r => r.id), ['prt_act_unused', 'prt_recent_used']);
+
+        const remainingVerify = await isolatedPool.query<{ id: string }>('SELECT id FROM email_verification_tokens ORDER BY id');
+        assert.deepEqual(remainingVerify.rows.map(r => r.id), ['ev_act_unused', 'ev_recent_used']);
+
+        const remainingOAuth = await isolatedPool.query<{ id: string }>('SELECT id FROM shopify_oauth_states ORDER BY id');
+        assert.deepEqual(remainingOAuth.rows.map(r => r.id), ['st_act']);
+
+        const remainingLeases = await isolatedPool.query<{ operation_key: string }>('SELECT operation_key FROM workspace_operation_leases ORDER BY operation_key');
+        assert.deepEqual(remainingLeases.rows.map(r => r.operation_key), ['op_act']);
+
+        const remainingRateLimits = await isolatedPool.query<{ rate_key: string }>('SELECT rate_key FROM auth_rate_limits ORDER BY rate_key');
+        assert.deepEqual(remainingRateLimits.rows.map(r => r.rate_key), ['rl_act']);
+
+        const remainingGta = await isolatedPool.query<{ id: string }>('SELECT id FROM guest_transfer_authorizations ORDER BY id');
+        assert.deepEqual(remainingGta.rows.map(r => r.id), ['gta_act_pending', 'gta_exp_committed']);
+
+        // Idempotent second run must delete 0 records and leave all surviving rows untouched
+        const secondPurge = await pgRepo.purgeExpiredEphemeralRecords({ now });
+        assert.equal(secondPurge.expiredSessionsDeleted, 0);
+        assert.equal(secondPurge.expiredPasswordResetTokensDeleted, 0);
+        assert.equal(secondPurge.expiredEmailVerificationTokensDeleted, 0);
+        assert.equal(secondPurge.expiredShopifyOAuthStatesDeleted, 0);
+        assert.equal(secondPurge.expiredWorkspaceLeasesDeleted, 0);
+        assert.equal(secondPurge.expiredRateLimitsDeleted, 0);
+        assert.equal(secondPurge.expiredPendingGuestTransfersDeleted, 0);
+        assert.equal(secondPurge.totalDeleted, 0);
+      } catch (err) {
+        testFailed = true;
+        throw err;
+      } finally {
+        if (isolatedPool) {
+          await isolatedPool.end().catch(() => {});
+        }
+        if (dbCreated && dbName.startsWith(dbPrefix) && dbName !== originalDbName) {
+          try {
+            const verRes = await adminPool.query<{ ver: string }>('SHOW server_version_num');
+            const verNum = parseInt(verRes.rows[0]?.ver || '0', 10);
+            if (verNum >= 130000) {
+              await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+            } else {
+              await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+            }
+          } catch (dropErr) {
+            if (!testFailed) throw dropErr;
+          }
+        }
+        await adminPool.end().catch(() => {});
+      }
+    });
+
+    test('23. PostgresRepository.purgeExpiredEphemeralRecords propagates SQL failure cleanly and builds bounded ctid DELETE statements', async () => {
+      const queries: Array<{ sql: string; params: any[] }> = [];
+      const mockPool = {
+        query: async (sql: string, params: any[]) => {
+          queries.push({ sql, params });
+          return { rowCount: 1, rows: [] };
+        },
+      };
+      const repo = new PostgresRepository(mockPool as unknown as Pool);
+      const now = new Date('2026-12-05T12:00:00.000Z');
+      const res = await repo.purgeExpiredEphemeralRecords({ now, limit: 250 });
+
+      assert.equal(queries.length, 7);
+      assert.equal(res.totalDeleted, 7);
+      assert.ok(queries.every((q) => q.sql.includes('ctid IN') && q.params.includes(250)));
+
+      const failingPool = {
+        query: async () => {
+          throw new Error('simulated transient pg failure');
+        },
+      };
+      const failingRepo = new PostgresRepository(failingPool as unknown as Pool);
+      await assert.rejects(
+        () => failingRepo.purgeExpiredEphemeralRecords({ now }),
+        /simulated transient pg failure/
+      );
+    });
   });
 });
+

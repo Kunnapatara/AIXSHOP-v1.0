@@ -668,7 +668,9 @@ describe('AIXSHOP v1.0 — Offline Commercial Readiness Verification (Domains A,
         expiresAt: futureIso,
       });
 
-      // Expired unused password reset & old used token vs active token
+      const recentUsedIso = new Date(now.getTime() - 3600_000).toISOString();
+
+      // Expired unused password reset & old used token vs recently-used & active tokens
       await repo.createPasswordResetToken({
         id: 'prt_exp',
         userId: tenant.user.id,
@@ -684,6 +686,15 @@ describe('AIXSHOP v1.0 — Offline Commercial Readiness Verification (Domains A,
       });
       (repo as any).passwordResetTokens.get('hash_prt_old_used').usedAt = oldUsedIso;
 
+      // Recently used token within 7d retention window (must be preserved)
+      await repo.createPasswordResetToken({
+        id: 'prt_recent_used',
+        userId: tenant.user.id,
+        tokenHash: 'hash_prt_recent_used',
+        expiresAt: futureIso,
+      });
+      (repo as any).passwordResetTokens.get('hash_prt_recent_used').usedAt = recentUsedIso;
+
       // Active token
       await repo.createPasswordResetToken({
         id: 'prt_act',
@@ -692,13 +703,27 @@ describe('AIXSHOP v1.0 — Offline Commercial Readiness Verification (Domains A,
         expiresAt: futureIso,
       });
 
-      // Expired vs active email verification tokens
+      // Expired, old-used, recently-used, and active email verification tokens
       await repo.createEmailVerificationToken({
         id: 'ev_exp',
         userId: tenant.user.id,
         tokenHash: 'hash_ev_exp',
         expiresAt: pastIso,
       });
+      await repo.createEmailVerificationToken({
+        id: 'ev_old_used',
+        userId: tenant.user.id,
+        tokenHash: 'hash_ev_old_used',
+        expiresAt: futureIso,
+      });
+      (repo as any).emailVerificationTokens.get('hash_ev_old_used').usedAt = oldUsedIso;
+      await repo.createEmailVerificationToken({
+        id: 'ev_recent_used',
+        userId: tenant.user.id,
+        tokenHash: 'hash_ev_recent_used',
+        expiresAt: futureIso,
+      });
+      (repo as any).emailVerificationTokens.get('hash_ev_recent_used').usedAt = recentUsedIso;
       await repo.createEmailVerificationToken({
         id: 'ev_act',
         userId: tenant.user.id,
@@ -733,7 +758,7 @@ describe('AIXSHOP v1.0 — Offline Commercial Readiness Verification (Domains A,
       await repo.consumeRateLimit('rl_exp', 5, -1000);
       await repo.consumeRateLimit('rl_act', 5, 60_000);
 
-      // Expired pending vs committed guest transfer authorizations
+      // Expired pending, expired status, committed (preserved), and unexpired pending (preserved) guest transfers
       await repo.createGuestTransferAuthorization({
         id: 'gta_exp',
         workspaceId: tenant.workspace.id,
@@ -743,6 +768,19 @@ describe('AIXSHOP v1.0 — Offline Commercial Readiness Verification (Domains A,
         payloadSha256: 'sha_exp',
         conflictStrategy: 'skip_existing',
         status: 'pending',
+        expiresAt: pastIso,
+        createdAt: pastIso,
+        updatedAt: pastIso,
+      });
+      await repo.createGuestTransferAuthorization({
+        id: 'gta_expired_status',
+        workspaceId: tenant.workspace.id,
+        userId: tenant.user.id,
+        tokenHash: 'hash_gta_expired_status',
+        idempotencyKey: 'k_expired_status',
+        payloadSha256: 'sha_expired_status',
+        conflictStrategy: 'skip_existing',
+        status: 'expired',
         expiresAt: pastIso,
         createdAt: pastIso,
         updatedAt: pastIso,
@@ -761,24 +799,40 @@ describe('AIXSHOP v1.0 — Offline Commercial Readiness Verification (Domains A,
         createdAt: pastIso,
         updatedAt: pastIso,
       });
+      await repo.createGuestTransferAuthorization({
+        id: 'gta_active_pending',
+        workspaceId: tenant.workspace.id,
+        userId: tenant.user.id,
+        tokenHash: 'hash_gta_active_pending',
+        idempotencyKey: 'k_act_pending',
+        payloadSha256: 'sha_act_pending',
+        conflictStrategy: 'skip_existing',
+        status: 'pending',
+        expiresAt: futureIso,
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      });
 
       const firstPurge = await repo.purgeExpiredEphemeralRecords({ now });
       assert.equal(firstPurge.expiredSessionsDeleted, 1);
       assert.equal(firstPurge.expiredPasswordResetTokensDeleted, 2);
-      assert.equal(firstPurge.expiredEmailVerificationTokensDeleted, 1);
+      assert.equal(firstPurge.expiredEmailVerificationTokensDeleted, 2);
       assert.equal(firstPurge.expiredShopifyOAuthStatesDeleted, 1);
       assert.equal(firstPurge.expiredWorkspaceLeasesDeleted, 1);
       assert.equal(firstPurge.expiredRateLimitsDeleted, 1);
-      assert.equal(firstPurge.expiredPendingGuestTransfersDeleted, 1);
-      assert.equal(firstPurge.totalDeleted, 8);
+      assert.equal(firstPurge.expiredPendingGuestTransfersDeleted, 2);
+      assert.equal(firstPurge.totalDeleted, 10);
 
-      // Active records and committed guest transfer record remain preserved
+      // Active records, recently-used tokens, active pending & committed guest transfer records remain preserved
       assert.ok(await repo.getSessionByTokenHash('tok_sess_act_1'));
       assert.ok((repo as any).passwordResetTokens.has('hash_prt_act'));
+      assert.ok((repo as any).passwordResetTokens.has('hash_prt_recent_used'));
       assert.ok((repo as any).emailVerificationTokens.has('hash_ev_act'));
+      assert.ok((repo as any).emailVerificationTokens.has('hash_ev_recent_used'));
       assert.ok((repo as any).shopifyOAuthStates.has('state_act'));
       assert.ok((repo as any).workspaceOperationLeases.has(`${tenant.workspace.id}::active_op`));
       assert.ok(await repo.getGuestTransferAuthorizationByTokenHash('hash_gta_committed'));
+      assert.ok(await repo.getGuestTransferAuthorizationByTokenHash('hash_gta_active_pending'));
 
       // Re-run is completely idempotent
       const secondPurge = await repo.purgeExpiredEphemeralRecords({ now });

@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   parseYamlMappingSafely,
   validateCloudRunManifests,
+  validateStagingCloudRunManifests,
 } from './validate-cloudrun-manifests';
 
 function copyCloudRunFixturesToTempDir(): string {
@@ -14,6 +15,20 @@ function copyCloudRunFixturesToTempDir(): string {
   fs.mkdirSync(targetCloudRunDir, { recursive: true });
 
   for (const file of ['service.yaml', 'migrate-job.yaml', 'status-job.yaml', 'README.md']) {
+    fs.copyFileSync(
+      path.join(process.cwd(), 'deploy', 'cloudrun', file),
+      path.join(targetCloudRunDir, file)
+    );
+  }
+  return tmpDir;
+}
+
+function copyStagingCloudRunFixturesToTempDir(): string {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aixshop-staging-cr-test-'));
+  const targetCloudRunDir = path.join(tmpDir, 'deploy', 'cloudrun');
+  fs.mkdirSync(targetCloudRunDir, { recursive: true });
+
+  for (const file of ['staging-service.yaml', 'staging-migrate-job.yaml', 'staging-status-job.yaml']) {
     fs.copyFileSync(
       path.join(process.cwd(), 'deploy', 'cloudrun', file),
       path.join(targetCloudRunDir, file)
@@ -39,6 +54,49 @@ describe('AIXSHOP Cloud Run Manifest YAML & Deployment Contract Guard', () => {
       result.warnings.some((w) => w.includes('key "latest"') && w.includes('numeric secret version')),
       'Expected warning reminding operators to pin numeric secret versions before production release'
     );
+  });
+
+  test('validates real repository Staging Cloud Run manifests including Cloud SQL annotations, strict SSL mode, and zero key: latest', () => {
+    const result = validateStagingCloudRunManifests({ rootDir: process.cwd() });
+    assert.equal(result.valid, true, `Expected valid staging manifests, errors: ${result.errors.join('; ')}`);
+    assert.equal(result.errors.length, 0);
+    assert.equal(result.files.length, 3);
+    assert.ok(result.files.every((f) => f.valid));
+    assert.equal(result.warnings.length, 0);
+    assert.equal(
+      result.parsedSummary?.serviceImage,
+      'asia-southeast1-docker.pkg.dev/STAGING_PROJECT_ID/aixshop/aixshop@sha256:STAGING_IMAGE_DIGEST'
+    );
+    assert.equal(result.parsedSummary?.migrateJobImage, result.parsedSummary?.serviceImage);
+    assert.equal(result.parsedSummary?.statusJobImage, result.parsedSummary?.serviceImage);
+  });
+
+  test('negative (staging): rejects missing Cloud SQL instance annotation, key: latest, or production secret leakage in staging manifests', () => {
+    const tmpDir = copyStagingCloudRunFixturesToTempDir();
+    try {
+      const svcPath = path.join(tmpDir, 'deploy/cloudrun/staging-service.yaml');
+      const svcUpdated = fs
+        .readFileSync(svcPath, 'utf8')
+        .replace('# run.googleapis.com/cloudsql-instances: STAGING_PROJECT_ID:asia-southeast1:STAGING_CLOUD_SQL_INSTANCE', '# removed-annotation')
+        .replace('key: REPLACE_WITH_PINNED_SECRET_VERSION', 'key: latest');
+      fs.writeFileSync(svcPath, svcUpdated, 'utf8');
+
+      const migPath = path.join(tmpDir, 'deploy/cloudrun/staging-migrate-job.yaml');
+      const migUpdated = fs
+        .readFileSync(migPath, 'utf8')
+        .replace('name: aixshop-staging-database-url', 'name: aixshop-database-url')
+        .replace('# run.googleapis.com/cloudsql-instances: STAGING_PROJECT_ID:asia-southeast1:STAGING_CLOUD_SQL_INSTANCE', '# removed');
+      fs.writeFileSync(migPath, migUpdated, 'utf8');
+
+      const result = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(result.valid, false);
+      assert.ok(result.errors.some((e) => e.includes('staging-service.yaml') && e.includes('cloudsql-instances')));
+      assert.ok(result.errors.some((e) => e.includes('staging-migrate-job.yaml') && e.includes('cloudsql-instances')));
+      assert.ok(result.errors.some((e) => e.includes('must never use key "latest"')));
+      assert.ok(result.errors.some((e) => e.includes('aixshop-staging-database-url')));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   test('parses .github/workflows/ci.yml safely as a valid YAML mapping', () => {
@@ -211,3 +269,4 @@ describe('AIXSHOP Cloud Run Manifest YAML & Deployment Contract Guard', () => {
     }
   });
 });
+
