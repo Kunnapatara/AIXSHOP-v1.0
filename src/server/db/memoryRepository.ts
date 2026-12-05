@@ -14,6 +14,7 @@ import {
   CatalogVersionValidationError,
   WorkspaceLockOrderError,
   DeleteAccountResult,
+  ExpiredEphemeralCleanupResult,
   WorkspaceBillingRecipient,
 } from './repository';
 import {
@@ -4137,6 +4138,108 @@ export class MemoryRepository implements DatabaseRepository {
       }
     }
     return null;
+  }
+
+  async purgeExpiredEphemeralRecords(options?: {
+    now?: Date;
+    usedTokenRetentionMs?: number;
+    limit?: number;
+  }): Promise<ExpiredEphemeralCleanupResult> {
+    const nowMs = (options?.now ?? new Date()).getTime();
+    const usedRetentionMs = Math.max(0, options?.usedTokenRetentionMs ?? 7 * 24 * 60 * 60 * 1000);
+    const usedCutoffMs = nowMs - usedRetentionMs;
+    const limit = Math.max(1, Math.min(options?.limit ?? 1000, 10000));
+
+    let expiredSessionsDeleted = 0;
+    for (const [hash, s] of this.sessions.entries()) {
+      if (expiredSessionsDeleted >= limit) break;
+      if (new Date(s.expiresAt).getTime() <= nowMs) {
+        this.sessions.delete(hash);
+        expiredSessionsDeleted++;
+      }
+    }
+
+    let expiredPasswordResetTokensDeleted = 0;
+    for (const [tokenHash, tok] of this.passwordResetTokens.entries()) {
+      if (expiredPasswordResetTokensDeleted >= limit) break;
+      const expMs = new Date(tok.expiresAt).getTime();
+      const usedMs = tok.usedAt ? new Date(tok.usedAt).getTime() : null;
+      if (expMs <= nowMs || (usedMs !== null && usedMs <= usedCutoffMs)) {
+        this.passwordResetTokens.delete(tokenHash);
+        expiredPasswordResetTokensDeleted++;
+      }
+    }
+
+    let expiredEmailVerificationTokensDeleted = 0;
+    for (const [tokenHash, tok] of this.emailVerificationTokens.entries()) {
+      if (expiredEmailVerificationTokensDeleted >= limit) break;
+      const expMs = new Date(tok.expiresAt).getTime();
+      const usedMs = tok.usedAt ? new Date(tok.usedAt).getTime() : null;
+      if (expMs <= nowMs || (usedMs !== null && usedMs <= usedCutoffMs)) {
+        this.emailVerificationTokens.delete(tokenHash);
+        expiredEmailVerificationTokensDeleted++;
+      }
+    }
+
+    let expiredShopifyOAuthStatesDeleted = 0;
+    for (const [stateId, st] of this.shopifyOAuthStates.entries()) {
+      if (expiredShopifyOAuthStatesDeleted >= limit) break;
+      if (new Date(st.expiresAt).getTime() <= nowMs) {
+        this.shopifyOAuthStates.delete(stateId);
+        expiredShopifyOAuthStatesDeleted++;
+      }
+    }
+
+    let expiredWorkspaceLeasesDeleted = 0;
+    for (const [leaseKey, lease] of this.workspaceOperationLeases.entries()) {
+      if (expiredWorkspaceLeasesDeleted >= limit) break;
+      if (lease.leaseExpiresAt <= nowMs) {
+        this.workspaceOperationLeases.delete(leaseKey);
+        expiredWorkspaceLeasesDeleted++;
+      }
+    }
+
+    let expiredRateLimitsDeleted = 0;
+    for (const [rateKey, entry] of this.rateLimits.entries()) {
+      if (expiredRateLimitsDeleted >= limit) break;
+      if (entry.resetAt <= nowMs) {
+        this.rateLimits.delete(rateKey);
+        expiredRateLimitsDeleted++;
+      }
+    }
+
+    let expiredPendingGuestTransfersDeleted = 0;
+    for (const [authId, auth] of this.guestTransferAuthorizations.entries()) {
+      if (expiredPendingGuestTransfersDeleted >= limit) break;
+      if (
+        (auth.status === 'pending' || auth.status === 'expired') &&
+        new Date(auth.expiresAt).getTime() <= nowMs
+      ) {
+        this.guestTransferAuthorizations.delete(authId);
+        expiredPendingGuestTransfersDeleted++;
+      }
+    }
+
+    const totalDeleted =
+      expiredSessionsDeleted +
+      expiredPasswordResetTokensDeleted +
+      expiredEmailVerificationTokensDeleted +
+      expiredShopifyOAuthStatesDeleted +
+      expiredWorkspaceLeasesDeleted +
+      expiredRateLimitsDeleted +
+      expiredPendingGuestTransfersDeleted;
+
+    return {
+      expiredSessionsDeleted,
+      expiredPasswordResetTokensDeleted,
+      expiredEmailVerificationTokensDeleted,
+      expiredShopifyOAuthStatesDeleted,
+      expiredWorkspaceLeasesDeleted,
+      expiredRateLimitsDeleted,
+      expiredPendingGuestTransfersDeleted,
+      totalDeleted,
+      executedAt: new Date(nowMs).toISOString(),
+    };
   }
 }
 

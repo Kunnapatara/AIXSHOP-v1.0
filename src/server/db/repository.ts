@@ -53,6 +53,18 @@ export interface DeleteAccountResult {
   deletedSessionsCount: number;
 }
 
+export interface ExpiredEphemeralCleanupResult {
+  expiredSessionsDeleted: number;
+  expiredPasswordResetTokensDeleted: number;
+  expiredEmailVerificationTokensDeleted: number;
+  expiredShopifyOAuthStatesDeleted: number;
+  expiredWorkspaceLeasesDeleted: number;
+  expiredRateLimitsDeleted: number;
+  expiredPendingGuestTransfersDeleted: number;
+  totalDeleted: number;
+  executedAt: string;
+}
+
 export interface WorkspaceBillingRecipient {
   userId: string;
   email: string;
@@ -218,6 +230,11 @@ export interface DatabaseRepository {
   deleteUserSessions(userId: string): Promise<void>;
   updateSessionWorkspace(sessionId: string, newWorkspaceId: string): Promise<void>;
   deleteAccountAndOwnedWorkspaces(userId: string): Promise<DeleteAccountResult>;
+  purgeExpiredEphemeralRecords(options?: {
+    now?: Date;
+    usedTokenRetentionMs?: number;
+    limit?: number;
+  }): Promise<ExpiredEphemeralCleanupResult>;
 
   // Workspace Operation Leases (Migration 014)
   acquireWorkspaceOperationLease(

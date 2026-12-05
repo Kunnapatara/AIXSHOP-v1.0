@@ -17,6 +17,7 @@ import {
   CatalogVersionValidationError,
   WorkspaceLockOrderError,
   DeleteAccountResult,
+  ExpiredEphemeralCleanupResult,
   WorkspaceBillingRecipient,
 } from './repository';
 import { computeMigrationChecksum, getDefaultMigrationsDir, sanitizeDiagnosticMessage } from './migrate';
@@ -7535,6 +7536,122 @@ export class PostgresRepository implements DatabaseRepository {
       [workspaceId, idempotencyKey]
     );
     return res.rows[0] ? this.mapShopifyWriteBackRow(res.rows[0]) : null;
+  }
+
+  async purgeExpiredEphemeralRecords(options?: {
+    now?: Date;
+    usedTokenRetentionMs?: number;
+    limit?: number;
+  }): Promise<ExpiredEphemeralCleanupResult> {
+    const now = options?.now ?? new Date();
+    const nowIso = now.toISOString();
+    const usedRetentionMs = Math.max(0, options?.usedTokenRetentionMs ?? 7 * 24 * 60 * 60 * 1000);
+    const usedCutoffIso = new Date(now.getTime() - usedRetentionMs).toISOString();
+    const limit = Math.max(1, Math.min(options?.limit ?? 1000, 10000));
+
+    const [
+      sessionsRes,
+      resetRes,
+      verifyRes,
+      oauthRes,
+      leasesRes,
+      rateRes,
+      guestRes,
+    ] = await Promise.all([
+      this.query(
+        `DELETE FROM sessions
+         WHERE ctid IN (
+           SELECT ctid FROM sessions
+           WHERE expires_at <= $1::timestamptz
+           LIMIT $2
+         )`,
+        [nowIso, limit]
+      ),
+      this.query(
+        `DELETE FROM password_reset_tokens
+         WHERE ctid IN (
+           SELECT ctid FROM password_reset_tokens
+           WHERE expires_at <= $1::timestamptz
+              OR (used_at IS NOT NULL AND used_at <= $2::timestamptz)
+           LIMIT $3
+         )`,
+        [nowIso, usedCutoffIso, limit]
+      ),
+      this.query(
+        `DELETE FROM email_verification_tokens
+         WHERE ctid IN (
+           SELECT ctid FROM email_verification_tokens
+           WHERE expires_at <= $1::timestamptz
+              OR (used_at IS NOT NULL AND used_at <= $2::timestamptz)
+           LIMIT $3
+         )`,
+        [nowIso, usedCutoffIso, limit]
+      ),
+      this.query(
+        `DELETE FROM shopify_oauth_states
+         WHERE ctid IN (
+           SELECT ctid FROM shopify_oauth_states
+           WHERE expires_at <= $1::timestamptz
+           LIMIT $2
+         )`,
+        [nowIso, limit]
+      ),
+      this.query(
+        `DELETE FROM workspace_operation_leases
+         WHERE ctid IN (
+           SELECT ctid FROM workspace_operation_leases
+           WHERE lease_expires_at <= $1::timestamptz
+           LIMIT $2
+         )`,
+        [nowIso, limit]
+      ),
+      this.query(
+        `DELETE FROM auth_rate_limits
+         WHERE ctid IN (
+           SELECT ctid FROM auth_rate_limits
+           WHERE reset_at <= $1::timestamptz
+           LIMIT $2
+         )`,
+        [nowIso, limit]
+      ),
+      this.query(
+        `DELETE FROM guest_transfer_authorizations
+         WHERE ctid IN (
+           SELECT ctid FROM guest_transfer_authorizations
+           WHERE status IN ('pending', 'expired')
+             AND expires_at <= $1::timestamptz
+           LIMIT $2
+         )`,
+        [nowIso, limit]
+      ),
+    ]);
+
+    const expiredSessionsDeleted = Number(sessionsRes.rowCount || 0);
+    const expiredPasswordResetTokensDeleted = Number(resetRes.rowCount || 0);
+    const expiredEmailVerificationTokensDeleted = Number(verifyRes.rowCount || 0);
+    const expiredShopifyOAuthStatesDeleted = Number(oauthRes.rowCount || 0);
+    const expiredWorkspaceLeasesDeleted = Number(leasesRes.rowCount || 0);
+    const expiredRateLimitsDeleted = Number(rateRes.rowCount || 0);
+    const expiredPendingGuestTransfersDeleted = Number(guestRes.rowCount || 0);
+
+    return {
+      expiredSessionsDeleted,
+      expiredPasswordResetTokensDeleted,
+      expiredEmailVerificationTokensDeleted,
+      expiredShopifyOAuthStatesDeleted,
+      expiredWorkspaceLeasesDeleted,
+      expiredRateLimitsDeleted,
+      expiredPendingGuestTransfersDeleted,
+      totalDeleted:
+        expiredSessionsDeleted +
+        expiredPasswordResetTokensDeleted +
+        expiredEmailVerificationTokensDeleted +
+        expiredShopifyOAuthStatesDeleted +
+        expiredWorkspaceLeasesDeleted +
+        expiredRateLimitsDeleted +
+        expiredPendingGuestTransfersDeleted,
+      executedAt: nowIso,
+    };
   }
 }
 

@@ -879,7 +879,9 @@ export function checkEmailTransportAvailability(
 export async function sendTransactionalEmail(email: OutgoingEmail): Promise<EmailDeliveryResult> {
   if (customEmailTransport) {
     const res = await customEmailTransport(email);
-    recordDevOutbox(email, 'custom_transport');
+    if (res.delivered) {
+      recordDevOutbox(email, 'custom_transport');
+    }
     return {
       ...res,
       smtp_message_accepted: res.delivered,

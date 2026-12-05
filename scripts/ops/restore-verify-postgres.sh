@@ -72,6 +72,20 @@ pg_restore \
 
 echo "[AIXSHOP Restore Verify] Checking schema_migrations and core table integrity..."
 psql "$SCRATCH_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+DO $$
+DECLARE
+  v_migration_count INTEGER;
+  v_has_latest BOOLEAN;
+BEGIN
+  SELECT COUNT(*) INTO v_migration_count FROM schema_migrations;
+  SELECT EXISTS (
+    SELECT 1 FROM schema_migrations WHERE id = '021_email_verification_and_compliance_events.sql'
+  ) INTO v_has_latest;
+
+  IF v_migration_count < 21 OR NOT v_has_latest THEN
+    RAISE EXCEPTION 'Restore verification failed: expected >= 21 migrations including 021_email_verification_and_compliance_events.sql (found count=%, has_021=%).', v_migration_count, v_has_latest;
+  END IF;
+END $$;
 SELECT COUNT(*) AS migration_count FROM schema_migrations;
 SELECT id FROM schema_migrations WHERE id = '021_email_verification_and_compliance_events.sql';
 SELECT
