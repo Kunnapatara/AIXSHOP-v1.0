@@ -1,0 +1,556 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface CloudRunManifestFileResult {
+  file: string;
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface CloudRunValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  files: CloudRunManifestFileResult[];
+  parsedSummary?: {
+    serviceImage?: string;
+    migrateJobImage?: string;
+    statusJobImage?: string;
+    serviceName?: string;
+    migrateJobName?: string;
+    statusJobName?: string;
+  };
+}
+
+export interface ValidateCloudRunOptions {
+  rootDir?: string;
+  servicePath?: string;
+  migrateJobPath?: string;
+  statusJobPath?: string;
+  readmePath?: string;
+}
+
+const EXPECTED_IMAGE_PREFIX = 'REGION-docker.pkg.dev/PROJECT_ID/aixshop/aixshop';
+const EXPECTED_IMAGE_PLACEHOLDER = `${EXPECTED_IMAGE_PREFIX}@sha256:IMAGE_DIGEST`;
+
+const REQUIRED_SERVICE_SECRETS: ReadonlyArray<{ envName: string; secretName: string }> = [
+  { envName: 'DATABASE_URL', secretName: 'aixshop-database-url' },
+  { envName: 'SHOPIFY_TOKEN_ENCRYPTION_KEY', secretName: 'aixshop-shopify-token-encryption-key' },
+  { envName: 'STRIPE_SECRET_KEY', secretName: 'aixshop-stripe-secret-key' },
+  { envName: 'STRIPE_WEBHOOK_SECRET', secretName: 'aixshop-stripe-webhook-secret' },
+  { envName: 'SMTP_USER', secretName: 'aixshop-smtp-user' },
+  { envName: 'SMTP_PASS', secretName: 'aixshop-smtp-pass' },
+];
+
+const FORBIDDEN_MIGRATOR_SECRETS = new Set([
+  'SHOPIFY_TOKEN_ENCRYPTION_KEY',
+  'STRIPE_SECRET_KEY',
+  'STRIPE_WEBHOOK_SECRET',
+  'SMTP_USER',
+  'SMTP_PASS',
+  'SHOPIFY_API_KEY',
+  'SHOPIFY_API_SECRET',
+  'AIXSHOP_OPS_DIAGNOSTICS_SECRET',
+  'AIXSHOP_PLATFORM_REVIEWER_SECRET',
+  'GEMINI_API_KEY',
+]);
+
+const SENSITIVE_ENV_NAME_RE = /(?:^|_)(?:DATABASE_URL|PASSWORD|PASS|SECRET|TOKEN|ENCRYPTION_KEY|API_KEY)$/i;
+const PLAINTEXT_SECRET_VALUE_RE =
+  /(?:postgresql?:\/\/[^:@\s]+:[^@\s]+@|sk_live_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|shpat_[A-Za-z0-9]{16,})/i;
+const UNSAFE_YAML_TAG_RE = /(?:^|[\s:])(?:!!js\/|!!python\/|!ruby\/|!!javax\.|!!java\.)/m;
+
+interface BunYamlRuntime {
+  parse: (source: string) => unknown;
+}
+
+function getYamlParser(): BunYamlRuntime {
+  const bunYaml = (globalThis as { Bun?: { YAML?: BunYamlRuntime } }).Bun?.YAML;
+  if (!bunYaml || typeof bunYaml.parse !== 'function') {
+    throw new Error(
+      'Bun.YAML.parse is required to run Cloud Run manifest validation (execute with `bun`).'
+    );
+  }
+  return bunYaml;
+}
+
+export function parseYamlMappingSafely(rawYaml: string, label: string): Record<string, any> {
+  if (UNSAFE_YAML_TAG_RE.test(rawYaml)) {
+    throw new Error(`${label}: Unsafe YAML deserialization tag is prohibited.`);
+  }
+
+  const parser = getYamlParser();
+  const parsed = parser.parse(rawYaml);
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      `${label}: Expected a single YAML mapping document, got ${Array.isArray(parsed) ? 'multi-document/array' : typeof parsed}.`
+    );
+  }
+
+  return parsed as Record<string, any>;
+}
+
+interface EnvEntry {
+  name?: string;
+  value?: unknown;
+  valueFrom?: {
+    secretKeyRef?: {
+      name?: string;
+      key?: string;
+    };
+  };
+}
+
+function getEnvMap(
+  envList: unknown,
+  label: string,
+  errors: string[],
+  warnings: string[]
+): Map<string, EnvEntry> {
+  const map = new Map<string, EnvEntry>();
+  if (!Array.isArray(envList)) {
+    errors.push(`${label}: container.env must be a YAML sequence.`);
+    return map;
+  }
+
+  for (const item of envList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      errors.push(`${label}: container.env contains an invalid non-object entry.`);
+      continue;
+    }
+    const entry = item as EnvEntry;
+    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!name) {
+      errors.push(`${label}: container.env entry is missing a valid string 'name'.`);
+      continue;
+    }
+    if (map.has(name)) {
+      errors.push(`${label}: duplicate env variable "${name}".`);
+      continue;
+    }
+    map.set(name, entry);
+
+    const hasPlainValue = entry.value !== undefined && entry.value !== null;
+    const secretRef = entry.valueFrom?.secretKeyRef;
+
+    if (hasPlainValue && typeof entry.value === 'string' && PLAINTEXT_SECRET_VALUE_RE.test(entry.value)) {
+      errors.push(`${label}: env "${name}" appears to contain a plaintext credential.`);
+    }
+
+    if (SENSITIVE_ENV_NAME_RE.test(name)) {
+      if (hasPlainValue) {
+        errors.push(`${label}: sensitive env "${name}" must use valueFrom.secretKeyRef, not plaintext value.`);
+      } else if (!secretRef?.name || !secretRef?.key) {
+        errors.push(`${label}: sensitive env "${name}" must define valueFrom.secretKeyRef.name and key.`);
+      }
+    }
+
+    if (secretRef?.name && String(secretRef.key) === 'latest') {
+      warnings.push(
+        `${label}: secret "${secretRef.name}" (env ${name}) uses key "latest" in template; pin an explicit numeric secret version before production release.`
+      );
+    }
+  }
+
+  return map;
+}
+
+function validateImageReference(image: unknown, label: string, errors: string[]): string | undefined {
+  if (typeof image !== 'string' || !image.trim()) {
+    errors.push(`${label}: container.image is missing or empty.`);
+    return undefined;
+  }
+  const trimmed = image.trim();
+
+  if (/:latest(?:$|@)/i.test(trimmed)) {
+    errors.push(`${label}: container.image "${trimmed}" must not use mutable :latest tag.`);
+  }
+  if (/:IMAGE_TAG(?:$|@)/i.test(trimmed)) {
+    errors.push(`${label}: container.image "${trimmed}" must not use mutable :IMAGE_TAG placeholder.`);
+  }
+
+  const atIndex = trimmed.indexOf('@sha256:');
+  if (atIndex === -1) {
+    errors.push(`${label}: container.image "${trimmed}" must pin an immutable @sha256: digest.`);
+    return trimmed;
+  }
+
+  const repoPart = trimmed.slice(0, atIndex);
+  const digestPart = trimmed.slice(atIndex + '@sha256:'.length);
+  if (repoPart.includes(':')) {
+    errors.push(`${label}: container.image "${trimmed}" should not rely on a mutable :tag alongside @sha256.`);
+  }
+  if (repoPart !== EXPECTED_IMAGE_PREFIX) {
+    errors.push(
+      `${label}: container.image repository "${repoPart}" does not match expected "${EXPECTED_IMAGE_PREFIX}".`
+    );
+  }
+  if (digestPart !== 'IMAGE_DIGEST' && !/^[0-9a-f]{64}$/.test(digestPart)) {
+    errors.push(
+      `${label}: container.image digest "${digestPart}" must be placeholder "IMAGE_DIGEST" or a 64-character lowercase SHA-256 hex digest.`
+    );
+  }
+
+  return trimmed;
+}
+
+function validateCloudSqlContract(
+  rawYaml: string,
+  annotations: Record<string, unknown> | undefined,
+  envMap: Map<string, EnvEntry>,
+  label: string,
+  errors: string[]
+): void {
+  const sslEntry = envMap.get('DATABASE_SSL');
+  if (!sslEntry || sslEntry.value !== 'false') {
+    errors.push(
+      `${label}: DATABASE_SSL must be "false" for the Cloud SQL Auth Proxy Unix Socket template (got ${JSON.stringify(sslEntry?.value)}).`
+    );
+  }
+
+  const rejectEntry = envMap.get('DATABASE_SSL_REJECT_UNAUTHORIZED');
+  if (!rejectEntry || rejectEntry.value !== 'true') {
+    errors.push(
+      `${label}: DATABASE_SSL_REJECT_UNAUTHORIZED must remain "true" (got ${JSON.stringify(rejectEntry?.value)}).`
+    );
+  }
+
+  const pgSslMode = envMap.get('PGSSLMODE')?.value;
+  if (
+    typeof pgSslMode === 'string' &&
+    ['require', 'verify-full', 'verify-ca'].includes(pgSslMode.trim().toLowerCase())
+  ) {
+    errors.push(
+      `${label}: PGSSLMODE="${pgSslMode}" would implicitly enable PostgreSQL SSL over the Unix Socket.`
+    );
+  }
+
+  const activeAnnotation = annotations?.['run.googleapis.com/cloudsql-instances'];
+  const hasActiveAnnotation = typeof activeAnnotation === 'string' && activeAnnotation.trim().length > 0;
+  const hasCommentedTemplateAnnotation = /^\s*#\s*run\.googleapis\.com\/cloudsql-instances:\s*\S+/m.test(
+    rawYaml
+  );
+
+  if (!hasActiveAnnotation && !hasCommentedTemplateAnnotation) {
+    errors.push(
+      `${label}: missing run.googleapis.com/cloudsql-instances annotation (must be configured or present as documented template placeholder).`
+    );
+  }
+}
+
+export function validateCloudRunManifests(options: ValidateCloudRunOptions = {}): CloudRunValidationResult {
+  const rootDir = options.rootDir || process.cwd();
+  const serviceFile = options.servicePath || path.join(rootDir, 'deploy/cloudrun/service.yaml');
+  const migrateFile = options.migrateJobPath || path.join(rootDir, 'deploy/cloudrun/migrate-job.yaml');
+  const statusFile = options.statusJobPath || path.join(rootDir, 'deploy/cloudrun/status-job.yaml');
+  const readmeFile = options.readmePath || path.join(rootDir, 'deploy/cloudrun/README.md');
+
+  const files: CloudRunManifestFileResult[] = [];
+  const allErrors: string[] = [];
+  const allWarnings: string[] = [];
+
+  const parsedDocs: {
+    service?: Record<string, any>;
+    migrate?: Record<string, any>;
+    status?: Record<string, any>;
+  } = {};
+
+  const summary: NonNullable<CloudRunValidationResult['parsedSummary']> = {};
+
+  // 1. Parse and validate service.yaml
+  {
+    const rel = path.relative(rootDir, serviceFile) || serviceFile;
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    try {
+      const raw = fs.readFileSync(serviceFile, 'utf8');
+      const doc = parseYamlMappingSafely(raw, rel);
+      parsedDocs.service = doc;
+
+      if (doc.apiVersion !== 'serving.knative.dev/v1') {
+        errors.push(`${rel}: expected apiVersion "serving.knative.dev/v1", got ${JSON.stringify(doc.apiVersion)}.`);
+      }
+      if (doc.kind !== 'Service') {
+        errors.push(`${rel}: expected kind "Service", got ${JSON.stringify(doc.kind)}.`);
+      }
+      if (doc.metadata?.name !== 'aixshop-web') {
+        errors.push(`${rel}: expected metadata.name "aixshop-web", got ${JSON.stringify(doc.metadata?.name)}.`);
+      }
+      summary.serviceName = doc.metadata?.name;
+
+      const templateAnnotations = doc.spec?.template?.metadata?.annotations as Record<string, unknown> | undefined;
+      const podSpec = doc.spec?.template?.spec;
+      if (!podSpec || typeof podSpec !== 'object') {
+        errors.push(`${rel}: missing spec.template.spec.`);
+      } else {
+        const sa = podSpec.serviceAccountName;
+        if (typeof sa !== 'string' || !sa.startsWith('aixshop-runtime@')) {
+          errors.push(`${rel}: serviceAccountName must use aixshop-runtime@..., got ${JSON.stringify(sa)}.`);
+        }
+
+        const containers = Array.isArray(podSpec.containers) ? podSpec.containers : [];
+        if (containers.length !== 1) {
+          errors.push(`${rel}: expected exactly 1 container, found ${containers.length}.`);
+        } else {
+          const c = containers[0];
+          summary.serviceImage = validateImageReference(c.image, rel, errors);
+
+          if (c.command !== undefined || c.args !== undefined) {
+            errors.push(`${rel}: service container must not override Dockerfile CMD with command/args.`);
+          }
+
+          const ports = Array.isArray(c.ports) ? c.ports : [];
+          const hasPort8080 = ports.some((p: any) => p?.containerPort === 8080);
+          if (!hasPort8080) {
+            errors.push(`${rel}: container.ports must expose containerPort 8080.`);
+          }
+
+          if (c.startupProbe?.httpGet?.path !== '/api/health/ready' || c.startupProbe?.httpGet?.port !== 8080) {
+            errors.push(`${rel}: startupProbe must target httpGet /api/health/ready on port 8080.`);
+          }
+          if (c.livenessProbe?.httpGet?.path !== '/api/health/live' || c.livenessProbe?.httpGet?.port !== 8080) {
+            errors.push(`${rel}: livenessProbe must target httpGet /api/health/live on port 8080.`);
+          }
+
+          const envMap = getEnvMap(c.env, rel, errors, warnings);
+          if (envMap.has('PORT')) {
+            errors.push(`${rel}: PORT must not be declared in env (Cloud Run injects PORT dynamically).`);
+          }
+          if (envMap.get('NODE_ENV')?.value !== 'production') {
+            errors.push(`${rel}: NODE_ENV must be "production".`);
+          }
+          if (envMap.get('TRUST_PROXY')?.value !== '1') {
+            errors.push(`${rel}: TRUST_PROXY must be "1".`);
+          }
+
+          validateCloudSqlContract(raw, templateAnnotations, envMap, rel, errors);
+
+          for (const reqSecret of REQUIRED_SERVICE_SECRETS) {
+            const entry = envMap.get(reqSecret.envName);
+            const ref = entry?.valueFrom?.secretKeyRef;
+            if (!entry) {
+              errors.push(`${rel}: missing required Secret env "${reqSecret.envName}".`);
+            } else if (entry.value !== undefined) {
+              errors.push(`${rel}: required Secret env "${reqSecret.envName}" must not use plaintext value.`);
+            } else if (ref?.name !== reqSecret.secretName) {
+              errors.push(
+                `${rel}: env "${reqSecret.envName}" must reference secret "${reqSecret.secretName}", got ${JSON.stringify(ref?.name)}.`
+              );
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      errors.push(err?.message || String(err));
+    }
+
+    files.push({ file: rel, valid: errors.length === 0, errors, warnings });
+    allErrors.push(...errors);
+    allWarnings.push(...warnings);
+  }
+
+  // 2 & 3. Parse and validate migrate-job.yaml & status-job.yaml
+  const jobSpecs: Array<{
+    kindKey: 'migrate' | 'status';
+    filePath: string;
+    expectedName: string;
+    expectedArgs: [string, string];
+  }> = [
+    {
+      kindKey: 'migrate',
+      filePath: migrateFile,
+      expectedName: 'aixshop-db-migrate',
+      expectedArgs: ['run', 'db:migrate'],
+    },
+    {
+      kindKey: 'status',
+      filePath: statusFile,
+      expectedName: 'aixshop-db-status',
+      expectedArgs: ['run', 'db:status'],
+    },
+  ];
+
+  for (const jobCfg of jobSpecs) {
+    const rel = path.relative(rootDir, jobCfg.filePath) || jobCfg.filePath;
+    const errors: string[] = [];
+    const warnings: string[] = [];
+
+    try {
+      const raw = fs.readFileSync(jobCfg.filePath, 'utf8');
+      const doc = parseYamlMappingSafely(raw, rel);
+      parsedDocs[jobCfg.kindKey] = doc;
+
+      if (doc.apiVersion !== 'run.googleapis.com/v1') {
+        errors.push(`${rel}: expected apiVersion "run.googleapis.com/v1", got ${JSON.stringify(doc.apiVersion)}.`);
+      }
+      if (doc.kind !== 'Job') {
+        errors.push(`${rel}: expected kind "Job", got ${JSON.stringify(doc.kind)}.`);
+      }
+      if (doc.metadata?.name !== jobCfg.expectedName) {
+        errors.push(
+          `${rel}: expected metadata.name "${jobCfg.expectedName}", got ${JSON.stringify(doc.metadata?.name)}.`
+        );
+      }
+
+      if (jobCfg.kindKey === 'migrate') summary.migrateJobName = doc.metadata?.name;
+      else summary.statusJobName = doc.metadata?.name;
+
+      const execSpec = doc.spec?.template?.spec;
+      if (!execSpec || typeof execSpec !== 'object') {
+        errors.push(`${rel}: missing spec.template.spec.`);
+      } else {
+        if (execSpec.taskCount !== 1) {
+          errors.push(`${rel}: spec.template.spec.taskCount must be 1, got ${JSON.stringify(execSpec.taskCount)}.`);
+        }
+
+        const taskMetaAnnotations = execSpec.template?.metadata?.annotations as Record<string, unknown> | undefined;
+        const taskSpec = execSpec.template?.spec;
+        if (!taskSpec || typeof taskSpec !== 'object') {
+          errors.push(`${rel}: missing spec.template.spec.template.spec.`);
+        } else {
+          if (taskSpec.maxRetries !== 0) {
+            errors.push(`${rel}: maxRetries must be 0, got ${JSON.stringify(taskSpec.maxRetries)}.`);
+          }
+          const sa = taskSpec.serviceAccountName;
+          if (typeof sa !== 'string' || !sa.startsWith('aixshop-migrator@')) {
+            errors.push(`${rel}: serviceAccountName must use aixshop-migrator@..., got ${JSON.stringify(sa)}.`);
+          }
+
+          const containers = Array.isArray(taskSpec.containers) ? taskSpec.containers : [];
+          if (containers.length !== 1) {
+            errors.push(`${rel}: expected exactly 1 container, found ${containers.length}.`);
+          } else {
+            const c = containers[0];
+            const jobImage = validateImageReference(c.image, rel, errors);
+            if (jobCfg.kindKey === 'migrate') summary.migrateJobImage = jobImage;
+            else summary.statusJobImage = jobImage;
+
+            const cmdOk = Array.isArray(c.command) && c.command.length === 1 && c.command[0] === 'npm';
+            const argsOk =
+              Array.isArray(c.args) &&
+              c.args.length === 2 &&
+              c.args[0] === jobCfg.expectedArgs[0] &&
+              c.args[1] === jobCfg.expectedArgs[1];
+            if (!cmdOk || !argsOk) {
+              errors.push(
+                `${rel}: expected command ["npm"] and args ${JSON.stringify(jobCfg.expectedArgs)}, got command=${JSON.stringify(c.command)} args=${JSON.stringify(c.args)}.`
+              );
+            }
+
+            const envMap = getEnvMap(c.env, rel, errors, warnings);
+            if (envMap.get('NODE_ENV')?.value !== 'production') {
+              errors.push(`${rel}: NODE_ENV must be "production".`);
+            }
+
+            validateCloudSqlContract(raw, taskMetaAnnotations, envMap, rel, errors);
+
+            const dbUrlEntry = envMap.get('DATABASE_URL');
+            if (!dbUrlEntry) {
+              errors.push(`${rel}: missing required DATABASE_URL Secret reference.`);
+            } else if (dbUrlEntry.value !== undefined) {
+              errors.push(`${rel}: DATABASE_URL must not use plaintext value.`);
+            } else if (dbUrlEntry.valueFrom?.secretKeyRef?.name !== 'aixshop-database-url') {
+              errors.push(
+                `${rel}: DATABASE_URL must reference secret "aixshop-database-url", got ${JSON.stringify(dbUrlEntry.valueFrom?.secretKeyRef?.name)}.`
+              );
+            }
+
+            for (const envName of envMap.keys()) {
+              if (FORBIDDEN_MIGRATOR_SECRETS.has(envName)) {
+                errors.push(
+                  `${rel}: migrator job must not receive non-database secret "${envName}" (least-privilege violation).`
+                );
+              }
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      errors.push(err?.message || String(err));
+    }
+
+    files.push({ file: rel, valid: errors.length === 0, errors, warnings });
+    allErrors.push(...errors);
+    allWarnings.push(...warnings);
+  }
+
+  // 4. Cross-manifest Immutable Image Digest Parity
+  if (summary.serviceImage && summary.migrateJobImage && summary.serviceImage !== summary.migrateJobImage) {
+    const msg = `Image parity mismatch: service.yaml (${summary.serviceImage}) !== migrate-job.yaml (${summary.migrateJobImage}).`;
+    allErrors.push(msg);
+    files[1]?.errors.push(msg);
+    if (files[1]) files[1].valid = false;
+  }
+  if (summary.serviceImage && summary.statusJobImage && summary.serviceImage !== summary.statusJobImage) {
+    const msg = `Image parity mismatch: service.yaml (${summary.serviceImage}) !== status-job.yaml (${summary.statusJobImage}).`;
+    allErrors.push(msg);
+    files[2]?.errors.push(msg);
+    if (files[2]) files[2].valid = false;
+  }
+
+  // 5. README Consistency Check (when present)
+  if (fs.existsSync(readmeFile)) {
+    const rel = path.relative(rootDir, readmeFile) || readmeFile;
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const readmeText = fs.readFileSync(readmeFile, 'utf8');
+    if (!readmeText.includes(EXPECTED_IMAGE_PLACEHOLDER)) {
+      errors.push(`${rel}: expected documentation of immutable image digest "${EXPECTED_IMAGE_PLACEHOLDER}".`);
+    }
+    if (!readmeText.includes('DATABASE_SSL: "false"') && !readmeText.includes('`DATABASE_SSL: "false"`')) {
+      errors.push(`${rel}: expected documentation of DATABASE_SSL: "false" for Cloud SQL Unix Socket mode.`);
+    }
+    if (!readmeText.includes('aixshop-db-migrate') || !readmeText.includes('aixshop-db-status') || !readmeText.includes('aixshop-web')) {
+      errors.push(`${rel}: missing documented references to aixshop-web, aixshop-db-migrate, or aixshop-db-status.`);
+    }
+    files.push({ file: rel, valid: errors.length === 0, errors, warnings });
+    allErrors.push(...errors);
+    allWarnings.push(...warnings);
+  }
+
+  return {
+    valid: allErrors.length === 0,
+    errors: allErrors,
+    warnings: allWarnings,
+    files,
+    parsedSummary: summary,
+  };
+}
+
+const isDirectExecution =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1]?.includes('validate-cloudrun-manifests');
+
+if (isDirectExecution) {
+  const result = validateCloudRunManifests();
+
+  for (const fileResult of result.files) {
+    if (fileResult.valid) {
+      console.log(`[PASS] ${fileResult.file}`);
+    } else {
+      console.error(`[FAIL] ${fileResult.file}`);
+      for (const err of fileResult.errors) {
+        console.error(`  ERROR: ${err}`);
+      }
+    }
+  }
+
+  if (result.warnings.length > 0) {
+    console.warn('\n[WARNINGS — Release Readiness Notes]');
+    for (const warn of result.warnings) {
+      console.warn(`  WARN: ${warn}`);
+    }
+  }
+
+  if (!result.valid) {
+    console.error(`\n[AIXSHOP Cloud Run Guard] Validation FAILED (${result.errors.length} error(s)).`);
+    process.exit(1);
+  }
+
+  console.log(
+    `\n[AIXSHOP Cloud Run Guard] All ${result.files.length} Cloud Run deployment files passed YAML & contract validation (${result.warnings.length} warning(s)).`
+  );
+}
