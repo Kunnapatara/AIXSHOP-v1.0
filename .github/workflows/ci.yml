@@ -79,6 +79,11 @@ jobs:
       - name: Secret-safe config check
         run: bun run config:check
 
+      - name: Validate Cloud Run YAML Syntax & Deployment Contracts
+        run: |
+          bun scripts/verify/validate-cloudrun-manifests.ts
+          bun test scripts/verify/validate-cloudrun-manifests.test.ts
+
       - name: Production build
         run: bun run build
 
