@@ -1,0 +1,56 @@
+# ==============================================================================
+# AIXSHOP v1.0 — Staging Cloud Run Database Migration Job Template
+# STATUS: BLOCKED / NOT DEPLOYABLE UNTIL OWNER SUPPLIES STAGING VALUES BELOW
+# ==============================================================================
+# Required Missing Staging Values (Do NOT invent or share Production values):
+#   - STAGING_PROJECT_ID (dedicated Staging GCP Project, separate from Production)
+#   - STAGING_CLOUD_SQL_INSTANCE (db-f1-micro PostgreSQL 16 in asia-southeast1)
+#   - STAGING_IMAGE_DIGEST (exact @sha256: parity with staging-service.yaml & staging-status-job.yaml)
+#   - REPLACE_WITH_PINNED_SECRET_VERSION (verified numeric version of aixshop-staging-database-url; NEVER use `latest`)
+# ==============================================================================
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: aixshop-staging-db-migrate
+  labels:
+    app.kubernetes.io/name: aixshop
+    app.kubernetes.io/component: db-migrate
+    aixshop.io/environment: staging
+    cloud.googleapis.com/location: asia-southeast1
+  annotations:
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    spec:
+      taskCount: 1
+      template:
+        metadata:
+          annotations:
+            run.googleapis.com/execution-environment: gen2
+            # BLOCKED / NOT DEPLOYABLE placeholder — uncomment & substitute verified Staging connection name before run:
+            # run.googleapis.com/cloudsql-instances: STAGING_PROJECT_ID:asia-southeast1:STAGING_CLOUD_SQL_INSTANCE
+        spec:
+          maxRetries: 0
+          timeoutSeconds: 300
+          serviceAccountName: aixshop-staging-migrator@STAGING_PROJECT_ID.iam.gserviceaccount.com
+          containers:
+            - name: aixshop-staging-db-migrate
+              image: asia-southeast1-docker.pkg.dev/STAGING_PROJECT_ID/aixshop/aixshop@sha256:STAGING_IMAGE_DIGEST
+              command: ["npm"]
+              args: ["run", "db:migrate"]
+              resources:
+                limits:
+                  cpu: "1000m"
+                  memory: "512Mi"
+              env:
+                - name: NODE_ENV
+                  value: "production"
+                - name: DATABASE_SSL
+                  value: "false"
+                - name: DATABASE_SSL_REJECT_UNAUTHORIZED
+                  value: "true"
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: aixshop-staging-database-url
+                      key: REPLACE_WITH_PINNED_SECRET_VERSION

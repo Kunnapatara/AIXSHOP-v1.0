@@ -1,0 +1,183 @@
+# ==============================================================================
+# AIXSHOP v1.0 — Staging Cloud Run Service Template
+# STATUS: BLOCKED / NOT DEPLOYABLE UNTIL OWNER SUPPLIES STAGING VALUES BELOW
+# ==============================================================================
+# Required Missing Staging Values (Do NOT invent or share Production values):
+#   - STAGING_PROJECT_ID (dedicated Staging GCP Project, separate from Production)
+#   - STAGING_CLOUD_SQL_INSTANCE (db-f1-micro PostgreSQL 16 in asia-southeast1)
+#   - STAGING_IMAGE_DIGEST (immutable @sha256: digest from Artifact Registry)
+#   - REPLACE_WITH_STAGING_HTTPS_DOMAIN (Staging Cloud Run or custom HTTPS domain)
+#   - REPLACE_WITH_STRIPE_TEST_PRICE_* (Stripe Test Mode monthly USD prices)
+#   - REPLACE_WITH_STAGING_SMTP_* (verified Staging SMTP domain & host)
+#   - REPLACE_WITH_PINNED_SECRET_VERSION (actual numeric Secret Manager version; NEVER use `latest`)
+#
+# Email / Billing Dependency (Step 5):
+#   REQUIRE_EMAIL_VERIFICATION_FOR_BILLING="true" enforces verified email before
+#   checkout initiation (src/server/routes/billingRoutes.ts). Stripe Checkout
+#   testing in Staging is NOT READY until SMTP is verified and real email
+#   delivery to an inbox has been tested.
+# ==============================================================================
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: aixshop-staging-web
+  labels:
+    app.kubernetes.io/name: aixshop
+    app.kubernetes.io/component: web
+    aixshop.io/environment: staging
+    cloud.googleapis.com/location: asia-southeast1
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/startup-cpu-boost: "true"
+        run.googleapis.com/execution-environment: gen2
+        # BLOCKED / NOT DEPLOYABLE placeholder — uncomment & substitute verified Staging connection name before deploy:
+        # run.googleapis.com/cloudsql-instances: STAGING_PROJECT_ID:asia-southeast1:STAGING_CLOUD_SQL_INSTANCE
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      serviceAccountName: aixshop-staging-runtime@STAGING_PROJECT_ID.iam.gserviceaccount.com
+      containers:
+        - name: aixshop-staging-web
+          # Immutable Staging Artifact Registry digest required (never use :latest). Parity required with staging-migrate-job.yaml and staging-status-job.yaml.
+          image: asia-southeast1-docker.pkg.dev/STAGING_PROJECT_ID/aixshop/aixshop@sha256:STAGING_IMAGE_DIGEST
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          startupProbe:
+            httpGet:
+              path: /api/health/ready
+              port: 8080
+            initialDelaySeconds: 0
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          env:
+            # ------------------------------------------------------------------
+            # Non-secret Staging runtime configuration (placeholders remain BLOCKED)
+            # ------------------------------------------------------------------
+            - name: NODE_ENV
+              value: "production"
+            - name: TRUST_PROXY
+              value: "1"
+            - name: APP_URL
+              value: "https://REPLACE_WITH_STAGING_HTTPS_DOMAIN"
+            - name: ALLOWED_APP_ORIGINS
+              value: ""
+            - name: AUTH_RATE_LIMIT_FAILURE_MODE
+              value: "fail_closed"
+            # Enforces verified user email prior to Stripe Checkout (requires verified SMTP first):
+            - name: REQUIRE_EMAIL_VERIFICATION_FOR_BILLING
+              value: "true"
+            # Cloud SQL Auth Proxy Unix Socket architecture (requires DATABASE_SSL="false"):
+            - name: DATABASE_SSL
+              value: "false"
+            - name: DATABASE_SSL_REJECT_UNAUTHORIZED
+              value: "true"
+            - name: BILLING_PROVIDER
+              value: "stripe"
+            # Stripe Test Mode Price IDs ONLY (never Live Price IDs in Staging):
+            - name: STRIPE_PRICE_STARTER
+              value: "REPLACE_WITH_STRIPE_TEST_PRICE_STARTER"
+            - name: STRIPE_PRICE_GROWTH
+              value: "REPLACE_WITH_STRIPE_TEST_PRICE_GROWTH"
+            - name: STRIPE_PRICE_ENTERPRISE
+              value: "REPLACE_WITH_STRIPE_TEST_PRICE_ENTERPRISE"
+            - name: SMTP_HOST
+              value: "REPLACE_WITH_STAGING_SMTP_HOST"
+            - name: SMTP_PORT
+              value: "587"
+            - name: SMTP_SECURE
+              value: "false"
+            - name: SMTP_STARTTLS
+              value: "true"
+            - name: SMTP_REJECT_UNAUTHORIZED
+              value: "true"
+            - name: SMTP_FROM
+              value: "AIXSHOP Staging <noreply@REPLACE_WITH_STAGING_SENDER_DOMAIN>"
+            - name: SUPPORT_EMAIL
+              value: "support@REPLACE_WITH_STAGING_SENDER_DOMAIN"
+            - name: SMTP_EHLO_DOMAIN
+              value: "REPLACE_WITH_STAGING_SENDER_DOMAIN"
+            # Disabled in Web Service; run standalone Cloud Run Jobs on demand:
+            - name: BILLING_RECOVERY_ENABLED
+              value: "false"
+            - name: BILLING_EMAIL_RETRY_ENABLED
+              value: "false"
+
+            # Optional / Conditional non-secret Shopify Staging Dev Store settings
+            # Uncomment paired with SHOPIFY_API_KEY & SHOPIFY_API_SECRET below only when Shopify Staging OAuth/webhooks are configured:
+            # - name: SHOPIFY_APP_URL
+            #   value: "https://REPLACE_WITH_STAGING_HTTPS_DOMAIN"
+            # - name: SHOPIFY_SCOPES
+            #   value: "read_products"
+            # - name: SHOPIFY_API_VERSION
+            #   value: "2026-10"
+
+            # ------------------------------------------------------------------
+            # Staging-Only Secret Manager References (separate from Production)
+            # NO `latest` alias allowed. Replace REPLACE_WITH_PINNED_SECRET_VERSION
+            # ONLY with verified numeric versions created in STAGING_PROJECT_ID.
+            # Unix Socket DATABASE_URL format:
+            # postgresql://USER:PASSWORD@localhost/aixshop_staging?host=/cloudsql/STAGING_PROJECT_ID:asia-southeast1:STAGING_CLOUD_SQL_INSTANCE
+            # ------------------------------------------------------------------
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-staging-database-url
+                  key: REPLACE_WITH_PINNED_SECRET_VERSION
+            - name: SHOPIFY_TOKEN_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-staging-shopify-token-encryption-key
+                  key: REPLACE_WITH_PINNED_SECRET_VERSION
+            - name: STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-staging-stripe-secret-key
+                  key: REPLACE_WITH_PINNED_SECRET_VERSION
+            - name: STRIPE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-staging-stripe-webhook-secret
+                  key: REPLACE_WITH_PINNED_SECRET_VERSION
+            - name: SMTP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-staging-smtp-user
+                  key: REPLACE_WITH_PINNED_SECRET_VERSION
+            - name: SMTP_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: aixshop-staging-smtp-pass
+                  key: REPLACE_WITH_PINNED_SECRET_VERSION
+
+            # Conditional Staging Shopify Partner App secrets (uncomment only when enabled in STAGING_PROJECT_ID):
+            # - name: SHOPIFY_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: aixshop-staging-shopify-api-key
+            #       key: REPLACE_WITH_PINNED_SECRET_VERSION
+            # - name: SHOPIFY_API_SECRET
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: aixshop-staging-shopify-api-secret
+            #       key: REPLACE_WITH_PINNED_SECRET_VERSION
