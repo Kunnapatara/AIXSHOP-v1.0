@@ -1498,6 +1498,130 @@ describe('AIXSHOP v1.0 — PostgreSQL Entitlement Persistence & Plan Integrity S
         /simulated transient pg failure/
       );
     });
+
+    test('24. Live PostgreSQL: executeRetentionCleanup coordinates via pg_try_advisory_lock, skips when contended, and records deleted totals after release', { skip: skipReason }, async () => {
+      const { getPostgresPoolConfig } = await import('./db/index');
+      const { runMigrations } = await import('./db/migrate');
+      const { executeRetentionCleanup } = await import('./services/retentionService');
+      const pgConfig = getPostgresPoolConfig();
+      assert.ok(pgConfig, 'Live PostgreSQL pool configuration must be available');
+
+      const dbPrefix = 'aixshop_ret_lock_';
+      const dbName = `${dbPrefix}${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      const adminPool = new Pool(pgConfig);
+      let isolatedPool: Pool | null = null;
+      let contenderPool: Pool | null = null;
+      let dbCreated = false;
+      let originalDbName = '';
+      let testFailed = false;
+
+      const buildDbPoolConfig = (targetDbName: string) => {
+        if (pgConfig.connectionString) {
+          const parsed = new URL(pgConfig.connectionString);
+          parsed.pathname = `/${targetDbName}`;
+          return { ...pgConfig, connectionString: parsed.toString() };
+        }
+        return { ...pgConfig, database: targetDbName };
+      };
+
+      try {
+        const origRes = await adminPool.query<{ db: string }>('SELECT current_database() AS db');
+        originalDbName = origRes.rows[0]?.db || '';
+        assert.ok(originalDbName);
+
+        await adminPool.query(`CREATE DATABASE "${dbName}"`);
+        dbCreated = true;
+
+        isolatedPool = new Pool(buildDbPoolConfig(dbName));
+        contenderPool = new Pool(buildDbPoolConfig(dbName));
+        await runMigrations(isolatedPool);
+
+        const pgRepo = new PostgresRepository(isolatedPool);
+        const contenderRepo = new PostgresRepository(contenderPool);
+        const now = new Date();
+        const pastIso = new Date(now.getTime() - 60_000).toISOString();
+        const futureIso = new Date(now.getTime() + 600_000).toISOString();
+
+        await isolatedPool.query(
+          `INSERT INTO users (id, email, password_hash, full_name) VALUES ('u_lock_1', 'lock1@example.com', 'hash_1', 'Lock User')`
+        );
+        await isolatedPool.query(
+          `INSERT INTO workspaces (id, name, slug) VALUES ('ws_lock_1', 'Lock WS', 'ws-lock-1')`
+        );
+        await isolatedPool.query(
+          `INSERT INTO sessions (id, session_token_hash, user_id, active_workspace_id, expires_at) VALUES
+            ('sess_lock_exp', 'tok_lock_exp', 'u_lock_1', 'ws_lock_1', $1::timestamptz),
+            ('sess_lock_act', 'tok_lock_act', 'u_lock_1', 'ws_lock_1', $2::timestamptz)`,
+          [pastIso, futureIso]
+        );
+
+        // Hold advisory lock from contenderRepo while pgRepo attempts executeRetentionCleanup
+        let releaseContender!: () => void;
+        const contenderGate = new Promise<void>((resolve) => {
+          releaseContender = resolve;
+        });
+
+        const lockHolderPromise = contenderRepo.tryWithRetentionCleanupLock(async () => {
+          await contenderGate;
+          return 'held';
+        });
+
+        // Allow contenderRepo to acquire pg_try_advisory_lock
+        await new Promise((r) => setTimeout(r, 50));
+
+        const contendedReport = await executeRetentionCleanup(pgRepo, {
+          trigger: 'scheduler',
+          now,
+          logSink: () => {},
+        });
+        assert.equal(contendedReport.status, 'skipped_contended');
+        assert.equal(contendedReport.lockAcquired, false);
+        assert.equal(contendedReport.coordinationMode, 'postgres_advisory_lock');
+
+        releaseContender();
+        const heldOutcome = await lockHolderPromise;
+        assert.equal(heldOutcome.acquired, true);
+
+        // Now advisory lock is free -> executeRetentionCleanup succeeds
+        const successReport = await executeRetentionCleanup(pgRepo, {
+          trigger: 'cli',
+          now,
+          logSink: () => {},
+        });
+        assert.equal(successReport.status, 'succeeded');
+        assert.equal(successReport.lockAcquired, true);
+        assert.equal(successReport.coordinationMode, 'postgres_advisory_lock');
+        assert.equal(successReport.totalDeleted, 1);
+        assert.equal(successReport.deletedByCategory?.expiredSessionsDeleted, 1);
+
+        const remaining = await isolatedPool.query<{ id: string }>('SELECT id FROM sessions ORDER BY id');
+        assert.deepEqual(remaining.rows.map((r) => r.id), ['sess_lock_act']);
+      } catch (err) {
+        testFailed = true;
+        throw err;
+      } finally {
+        if (contenderPool) {
+          await contenderPool.end().catch(() => {});
+        }
+        if (isolatedPool) {
+          await isolatedPool.end().catch(() => {});
+        }
+        if (dbCreated && dbName.startsWith(dbPrefix) && dbName !== originalDbName) {
+          try {
+            const verRes = await adminPool.query<{ ver: string }>('SHOW server_version_num');
+            const verNum = parseInt(verRes.rows[0]?.ver || '0', 10);
+            if (verNum >= 130000) {
+              await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+            } else {
+              await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+            }
+          } catch (dropErr) {
+            if (!testFailed) throw dropErr;
+          }
+        }
+        await adminPool.end().catch(() => {});
+      }
+    });
   });
 });
 

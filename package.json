@@ -22,6 +22,7 @@
     "migrate": "tsx src/server/db/migrate.ts",
     "billing:recover": "tsx src/server/billing/recoverWebhooks.ts",
     "billing:retry-emails": "tsx src/server/billing/recoverEmails.ts",
+    "retention:cleanup": "tsx src/server/db/purgeExpiredRecords.ts",
     "config:check": "tsx src/server/config/checkConfig.ts",
     "verify:config": "tsx src/server/verification/checkCommercialEnv.ts",
     "verify:shopify": "tsx scripts/verify/run-shopify.ts",

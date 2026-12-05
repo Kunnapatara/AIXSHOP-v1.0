@@ -235,6 +235,13 @@ export interface DatabaseRepository {
     usedTokenRetentionMs?: number;
     limit?: number;
   }): Promise<ExpiredEphemeralCleanupResult>;
+  tryWithRetentionCleanupLock?<T>(
+    fn: () => Promise<T>
+  ): Promise<{
+    acquired: boolean;
+    coordinationMode: 'postgres_advisory_lock' | 'memory_mutex' | 'in_process_only';
+    result?: T;
+  }>;
 
   // Workspace Operation Leases (Migration 014)
   acquireWorkspaceOperationLease(

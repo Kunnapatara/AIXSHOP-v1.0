@@ -129,6 +129,7 @@ export class MemoryRepository implements DatabaseRepository {
   private guestTransferAuditLog: Map<string, GuestTransferAuditRecord[]> = new Map(); // workspaceId -> entries
   private shopifyWritebackOperations: Map<string, ShopifyWriteBackOperationRecord> = new Map(); // id -> record
   private billingEmailDeliveries: Map<string, BillingEmailDeliveryRecord> = new Map(); // id -> record
+  private retentionCleanupLockHeld = false;
 
   constructor(seedDefaultDemoWorkspace = false) {
     if (seedDefaultDemoWorkspace) {
@@ -4240,6 +4241,32 @@ export class MemoryRepository implements DatabaseRepository {
       totalDeleted,
       executedAt: new Date(nowMs).toISOString(),
     };
+  }
+
+  async tryWithRetentionCleanupLock<T>(
+    fn: () => Promise<T>
+  ): Promise<{
+    acquired: boolean;
+    coordinationMode: 'postgres_advisory_lock' | 'memory_mutex' | 'in_process_only';
+    result?: T;
+  }> {
+    if (this.retentionCleanupLockHeld) {
+      return {
+        acquired: false,
+        coordinationMode: 'memory_mutex',
+      };
+    }
+    this.retentionCleanupLockHeld = true;
+    try {
+      const result = await fn();
+      return {
+        acquired: true,
+        coordinationMode: 'memory_mutex',
+        result,
+      };
+    } finally {
+      this.retentionCleanupLockHeld = false;
+    }
   }
 }
 

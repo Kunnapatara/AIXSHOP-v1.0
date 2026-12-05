@@ -105,6 +105,12 @@ interface WorkspaceLockContext {
   poisoned: boolean;
 }
 
+// 64-bit PostgreSQL session advisory lock key for retention cleanup coordination:
+// Key 1: 0x41495853 = 1095325779 ('AIXS' in ASCII)
+// Key 2: 0x5245544e = 1380271182 ('RETN' in ASCII)
+const RETENTION_ADVISORY_LOCK_KEY_1 = 1095325779;
+const RETENTION_ADVISORY_LOCK_KEY_2 = 1380271182;
+
 export class PostgresRepository implements DatabaseRepository {
   private pool: Pool;
   private lockStorage = new AsyncLocalStorage<WorkspaceLockContext>();
@@ -7652,6 +7658,99 @@ export class PostgresRepository implements DatabaseRepository {
         expiredPendingGuestTransfersDeleted,
       executedAt: nowIso,
     };
+  }
+
+  async tryWithRetentionCleanupLock<T>(
+    fn: () => Promise<T>
+  ): Promise<{
+    acquired: boolean;
+    coordinationMode: 'postgres_advisory_lock' | 'memory_mutex' | 'in_process_only';
+    result?: T;
+  }> {
+    if (typeof (this.pool as any)?.connect !== 'function') {
+      const result = await fn();
+      return {
+        acquired: true,
+        coordinationMode: 'in_process_only',
+        result,
+      };
+    }
+
+    const client = await this.pool.connect();
+    let lockAttempted = false;
+    let lockOutcomeKnown = false;
+    let lockAcquiredNow = false;
+    let released = false;
+    const releaseOnce = (destroy: boolean) => {
+      if (released) return;
+      released = true;
+      try {
+        if (destroy) {
+          (client.release as any)(true);
+        } else {
+          client.release();
+        }
+      } catch {
+        // ignore secondary release errors
+      }
+    };
+
+    try {
+      lockAttempted = true;
+      const res = await client.query<{ locked: boolean }>(
+        `SELECT pg_try_advisory_lock($1, $2) AS locked`,
+        [RETENTION_ADVISORY_LOCK_KEY_1, RETENTION_ADVISORY_LOCK_KEY_2]
+      );
+      lockOutcomeKnown = true;
+      lockAcquiredNow = Boolean(res.rows[0]?.locked);
+
+      if (!lockAcquiredNow) {
+        releaseOnce(false);
+        return {
+          acquired: false,
+          coordinationMode: 'postgres_advisory_lock',
+        };
+      }
+
+      const lockCtx: WorkspaceLockContext = {
+        client,
+        heldWorkspaceLocks: new Set(),
+        inTransaction: false,
+        savepointDepth: 0,
+        poisoned: false,
+      };
+      let destroyClient = false;
+      try {
+        const result = await this.lockStorage.run(lockCtx, fn);
+        return {
+          acquired: true,
+          coordinationMode: 'postgres_advisory_lock',
+          result,
+        };
+      } finally {
+        if (lockCtx.poisoned) {
+          destroyClient = true;
+        }
+        try {
+          const unlockRes = await client.query<{ pg_advisory_unlock: boolean }>(
+            `SELECT pg_advisory_unlock($1, $2) AS pg_advisory_unlock`,
+            [RETENTION_ADVISORY_LOCK_KEY_1, RETENTION_ADVISORY_LOCK_KEY_2]
+          );
+          if (unlockRes.rows[0] && unlockRes.rows[0].pg_advisory_unlock === false) {
+            destroyClient = true;
+          }
+        } catch {
+          destroyClient = true;
+        }
+        releaseOnce(destroyClient || lockCtx.poisoned);
+      }
+    } catch (err) {
+      if (!lockAcquiredNow) {
+        const lockStateUncertain = lockAttempted && !lockOutcomeKnown;
+        releaseOnce(lockStateUncertain);
+      }
+      throw err;
+    }
   }
 }
 

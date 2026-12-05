@@ -16,6 +16,11 @@ import {
   sanitizeBillingErrorMessage,
   startBillingEmailRetryScheduler,
 } from './src/server/services/billingService';
+import {
+  RetentionCleanupSchedulerHandle,
+  resolveRetentionCleanupPolicy,
+  startRetentionCleanupScheduler,
+} from './src/server/services/retentionService';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -270,6 +275,24 @@ export class ErrorOverlay extends HTMLElement {}
     );
   }
 
+  // Optional, explicitly env-guarded automatic ephemeral record retention cleanup scheduler.
+  // For multi-instance Cloud Run deployments, keep disabled on the web service (RETENTION_CLEANUP_ENABLED="false")
+  // and execute `npm run retention:cleanup` via a scheduled Cloud Run Job instead.
+  let retentionCleanupHandle: RetentionCleanupSchedulerHandle | null = null;
+  if (process.env.RETENTION_CLEANUP_ENABLED === 'true' && process.env.NODE_ENV !== 'test') {
+    const retentionPolicy = resolveRetentionCleanupPolicy();
+    retentionCleanupHandle = startRetentionCleanupScheduler(repo, {
+      intervalMs: retentionPolicy.intervalMs,
+      limit: retentionPolicy.limit,
+      ...(retentionPolicy.usedTokenRetentionMs !== undefined
+        ? { usedTokenRetentionMs: retentionPolicy.usedTokenRetentionMs }
+        : {}),
+    });
+    console.log(
+      `[AIXSHOP] Retention cleanup scheduler enabled (interval=${retentionPolicy.intervalMs}ms, limit=${retentionPolicy.limit}).`
+    );
+  }
+
   // Graceful shutdown handling
   let isShuttingDown = false;
   const gracefulShutdown = async (signal: string) => {
@@ -287,12 +310,19 @@ export class ErrorOverlay extends HTMLElement {}
       billingEmailRetryHandle = null;
     }
 
+    const stopRetentionPromise = retentionCleanupHandle
+      ? retentionCleanupHandle.stop()
+      : Promise.resolve();
+    retentionCleanupHandle = null;
+
     server.close(async (err) => {
       if (err) {
         console.error('[AIXSHOP] Error closing HTTP server:', err);
       } else {
         console.log('[AIXSHOP] HTTP server closed.');
       }
+
+      await stopRetentionPromise;
 
       if (repo.close) {
         try {
