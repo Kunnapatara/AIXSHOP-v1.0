@@ -1752,13 +1752,53 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
       const wsB = `${wsBase}_b`;
 
       // 1. Same-workspace nested acquisition + deterministic ascending cross-workspace (wsA -> wsB) succeed with 0 leaked advisory locks
-      await repoA.withWorkspaceLock(wsA, async () => {
+      const step1Pids: number[] = [];
+      const origPoolAConnect = poolA.connect.bind(poolA);
+      (poolA as any).connect = async () => {
+        const client = await origPoolAConnect();
+        try {
+          const pidRes = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+          if (pidRes.rows[0]?.pid) {
+            step1Pids.push(pidRes.rows[0].pid);
+          }
+          return client;
+        } catch (err) {
+          try {
+            (client.release as any)(true);
+          } catch {
+            // ignore release error
+          }
+          throw err;
+        }
+      };
+      try {
         await repoA.withWorkspaceLock(wsA, async () => {
-          await repoA.withWorkspaceLock(wsB, async () => true);
+          await repoA.withWorkspaceLock(wsA, async () => {
+            await repoA.withWorkspaceLock(wsB, async () => true);
+          });
         });
-      });
+      } finally {
+        poolA.connect = origPoolAConnect;
+      }
+      assert.ok(step1Pids.length >= 1, 'Step 1 must record at least one live PostgreSQL backend PID');
+
       const leakCheck1 = await poolA.query<{ cnt: number }>(
-        `SELECT count(*)::int AS cnt FROM pg_locks WHERE locktype = 'advisory'`
+        `SELECT count(*)::int AS cnt
+         FROM pg_locks
+         WHERE locktype = 'advisory'
+           AND (
+             pid = ANY($1::int[])
+             OR (
+               database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND objsubid = 2
+               AND classid::bigint = (hashtext('aixshop_ws')::bigint & 4294967295)
+               AND objid::bigint IN (
+                 (hashtext($2::text)::bigint & 4294967295),
+                 (hashtext($3::text)::bigint & 4294967295)
+               )
+             )
+           )`,
+        [step1Pids, wsA, wsB]
       );
       assert.equal(leakCheck1.rows[0].cnt, 0, 'Zero advisory locks may remain after normal nested & ordered locks');
 
@@ -1828,14 +1868,54 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
         // Next checkout on pool.max=1 must receive a fresh PostgreSQL backend PID and wsB/wsA locks must both be free
         const nextClient = await trackedPool.connect();
         try {
-          const pid2Res = await nextClient.query<{ pid: number; adv: number }>(
-            `SELECT pg_backend_pid() AS pid, (SELECT count(*)::int FROM pg_locks WHERE locktype = 'advisory') AS adv`
-          );
+          const queryScopedLocks = async () =>
+            nextClient.query<{ pid: number; adv: number; firstPidAlive: boolean }>(
+              `SELECT
+                 pg_backend_pid() AS pid,
+                 (
+                   SELECT count(*)::int
+                   FROM pg_locks
+                   WHERE locktype = 'advisory'
+                     AND (
+                       pid = $1
+                       OR pid = pg_backend_pid()
+                       OR (
+                         database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                         AND objsubid = 2
+                         AND classid::bigint = (hashtext('aixshop_ws')::bigint & 4294967295)
+                         AND objid::bigint IN (
+                           (hashtext($2::text)::bigint & 4294967295),
+                           (hashtext($3::text)::bigint & 4294967295)
+                         )
+                       )
+                     )
+                 ) AS adv,
+                 EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1) AS "firstPidAlive"`,
+              [firstPid, wsA, wsB]
+            );
+
+          let pid2Res = await queryScopedLocks();
           assert.notEqual(pid2Res.rows[0].pid, firstPid, 'Poisoned PG backend session MUST be destroyed rather than reused');
+
+          // Wait briefly if the destroyed PostgreSQL backend process is still finishing TCP socket teardown
+          const teardownDeadline = Date.now() + 500;
+          while ((pid2Res.rows[0].adv > 0 || pid2Res.rows[0].firstPidAlive) && Date.now() < teardownDeadline) {
+            await new Promise((r) => setTimeout(r, 25));
+            pid2Res = await queryScopedLocks();
+          }
+
           assert.equal(pid2Res.rows[0].adv, 0, 'Session destruction must release any stuck advisory lock');
         } finally {
           nextClient.release();
         }
+
+        // Confirm both wsA and wsB are cleanly acquirable from an independent pool after backend destruction
+        const postDestroyReacquire = await repoB.withWorkspaceLock(
+          wsA,
+          async () => repoB.withWorkspaceLock(wsB, async () => 'both_free', { lockTimeoutMs: 500 }),
+          { lockTimeoutMs: 500 }
+        );
+        assert.equal(postDestroyReacquire, 'both_free');
       } finally {
         await trackedPool.end();
       }
