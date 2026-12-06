@@ -1,0 +1,68 @@
+# ==============================================================================
+# AIXSHOP v1.0 — Staging Cloud Run Retention Cleanup Job Template
+# STATUS: TEMPLATE VALID / DEPLOYMENT BLOCKED: PLACEHOLDER
+# ==============================================================================
+# Required Missing Staging Values (Do NOT invent or share Production values):
+#   - STAGING_PROJECT_ID (dedicated Staging GCP Project, separate from Production)
+#   - STAGING_CLOUD_SQL_INSTANCE (db-f1-micro PostgreSQL 16 in asia-southeast1)
+#   - STAGING_IMAGE_DIGEST (exact @sha256: parity with staging-service.yaml,
+#     staging-migrate-job.yaml, and staging-status-job.yaml)
+#   - REPLACE_WITH_PINNED_SECRET_VERSION (verified numeric version of
+#     aixshop-staging-database-url; NEVER use `latest`)
+#
+# Operational Guardrail (Stopped-by-Default Cloud SQL):
+#   - When Staging Cloud SQL is stopped (--activation-policy=NEVER), PAUSE the
+#     hourly Cloud Scheduler trigger BEFORE stopping Cloud SQL, and RESUME only
+#     after confirming Cloud SQL is RUNNABLE and /api/health/ready succeeds.
+# ==============================================================================
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: aixshop-staging-retention-cleanup
+  labels:
+    app.kubernetes.io/name: aixshop
+    app.kubernetes.io/component: retention-cleanup
+    aixshop.io/environment: staging
+    cloud.googleapis.com/location: asia-southeast1
+  annotations:
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    spec:
+      taskCount: 1
+      parallelism: 1
+      template:
+        metadata:
+          annotations:
+            run.googleapis.com/execution-environment: gen2
+            # BLOCKED placeholder — uncomment & substitute verified Staging connection name before run:
+            # run.googleapis.com/cloudsql-instances: STAGING_PROJECT_ID:asia-southeast1:STAGING_CLOUD_SQL_INSTANCE
+        spec:
+          maxRetries: 0
+          timeoutSeconds: 300
+          serviceAccountName: aixshop-staging-retention@STAGING_PROJECT_ID.iam.gserviceaccount.com
+          containers:
+            - name: aixshop-staging-retention-cleanup
+              # Immutable Staging Artifact Registry digest required (never use :latest).
+              # Must match staging-service.yaml, staging-migrate-job.yaml, and staging-status-job.yaml.
+              image: asia-southeast1-docker.pkg.dev/STAGING_PROJECT_ID/aixshop/aixshop@sha256:STAGING_IMAGE_DIGEST
+              command: ["npm"]
+              args: ["run", "retention:cleanup"]
+              resources:
+                limits:
+                  cpu: "500m"
+                  memory: "256Mi"
+              env:
+                - name: NODE_ENV
+                  value: "production"
+                - name: DATABASE_SSL
+                  value: "false"
+                - name: DATABASE_SSL_REJECT_UNAUTHORIZED
+                  value: "true"
+                - name: RETENTION_CLEANUP_BATCH_LIMIT
+                  value: "1000"
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: aixshop-staging-database-url
+                      key: REPLACE_WITH_PINNED_SECRET_VERSION

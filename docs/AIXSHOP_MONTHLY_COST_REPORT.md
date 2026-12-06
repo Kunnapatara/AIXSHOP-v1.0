@@ -64,3 +64,20 @@
    - Do **not** assume `db-g1-small` (`maxScale=2`) is both `$30–$50` safe and production-safe: it lacks SLA, risks exceeding `$50/mo` with PITR + egress + Staging, and retains only `2` spare connections under worst-case deploy overlap.
    - Recommend targeting **Dedicated `1 vCPU / 3.84 GB` Zonal (`~$45–$75/mo`)** at initial paid customer onboarding (or **HA Regional `~$87–$133/mo`** once 1–2 Starter/Growth customers cover infrastructure cost with positive margin: 1 Growth plan = `$149/mo`).
    - **Never enable Cloud Run `minScale: "1"` under a `$30–$50` budget** (adds `~$90+/mo` in `asia-southeast1` for 1 vCPU / 512 MiB idle compute).
+
+---
+
+## 4. Staging Cost Control Guardrails (`$30–$50 USD/month` Target)
+
+> **Data Classification Notice:** No live GCP Billing Export or Pricing Calculator SKU invoice is accessible from this workspace. **Actual Billing Cost = `NOT VERIFIED`**. All Staging figures below are **estimates only** derived from published GCP pricing structures for `asia-southeast1` and must be verified against actual Cloud Billing alerts after provisioning.
+
+1. **Strict Staging Footprint Limits:**
+   - **Cloud SQL:** `db-f1-micro` (`asia-southeast1`, `10 GiB` SSD, 14-day automated backups, PITR **Off**), operated **Stopped-by-Default** (`--activation-policy=NEVER` outside active verification runs). **Do NOT provision a Dedicated-Core Production Database during Staging preparation.**
+   - **Cloud Run Web (`aixshop-staging-web`):** `minScale: "0"`, `maxScale: "1"`, `512Mi` memory (`$0` idle cost).
+   - **Cloud Run Jobs (`migrate`, `status`, `aixshop-staging-retention-cleanup`):** Retention job constrained to `taskCount: 1`, `parallelism: 1`, `maxRetries: 0`, `timeoutSeconds: 300`, `cpu: "500m"`, `memory: "256Mi"`. Estimated compute (`~730` brief monthly runs if left running) remains **~$0.00/mo estimated** within Cloud Run's monthly free tier (`180,000 vCPU-sec`, `360,000 GiB-sec`), though exact billed consumption is **`NOT VERIFIED`**.
+   - **Cloud Scheduler (`0 * * * *` UTC):** 1 scheduled job falls within GCP's free tier of 3 jobs per billing account per month (**`$0.00/mo` estimated**; `~$0.10/job/mo` if account exceeds 3 total jobs across projects).
+2. **Mandatory Scheduler Pause Rule for Cost & Log Hygiene:**
+   - Always run `gcloud scheduler jobs pause aixshop-staging-retention-cron` **before** stopping Staging Cloud SQL (`--activation-policy=NEVER`). Leaving the scheduler active while Cloud SQL is stopped triggers ~730 pointless hourly job invocations and error logs per month.
+3. **Billing Budget Enforcement:**
+   - Configure a `$35 USD/month` GCP Billing Budget with alerts at `50%`, `80%`, and `100%` before enabling Staging workloads so any unexpected egress, storage growth, or unpaused compute is caught well below the `$50 USD/month` ceiling.
+

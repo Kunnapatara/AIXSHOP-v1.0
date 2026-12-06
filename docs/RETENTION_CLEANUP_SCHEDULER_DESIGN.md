@@ -84,5 +84,111 @@ Use the exact same immutable Artifact Registry digest (`@sha256:IMAGE_DIGEST`) a
 ## 4. Remaining External Configuration Before Production Use
 
 1. Push changes and verify GitHub Actions CI passes all 4 jobs (including live PostgreSQL Test 22 and new Test 24).
-2. Obtain explicit approval to add a Cloud Run Job manifest (`deploy/cloudrun/retention-job.yaml`) or provision `aixshop-retention-cleanup` + `Cloud Scheduler` in GCP.
-3. Provision dedicated least-privilege service accounts (`aixshop-retention`, `aixshop-scheduler`), pin numeric Secret Manager version for `aixshop-database-url`, and verify a manual Cloud Run Job execution (`gcloud run jobs execute aixshop-retention-cleanup --wait`) before enabling the Cloud Scheduler cron trigger.
+2. Obtain explicit approval to provision `aixshop-staging-retention-cleanup` + `Cloud Scheduler` in Staging GCP using `deploy/cloudrun/staging-retention-job.yaml` after substituting verified Staging values.
+3. Provision dedicated least-privilege service accounts (`aixshop-staging-retention`, `aixshop-staging-scheduler`), pin numeric Secret Manager version for `aixshop-staging-database-url`, and verify a manual Cloud Run Job execution (`gcloud run jobs execute aixshop-staging-retention-cleanup --region=asia-southeast1 --wait`) before enabling the Cloud Scheduler cron trigger.
+
+---
+
+## 5. Staging Architecture & End-to-End Component Coordination
+
+The Staging deployment template is defined in `deploy/cloudrun/staging-retention-job.yaml`:
+
+- **Cloud Run Job:** `aixshop-staging-retention-cleanup` (`asia-southeast1`, `taskCount: 1`, `parallelism: 1`, `maxRetries: 0`, `timeoutSeconds: 300`, `cpu: "500m"`, `memory: "256Mi"`).
+- **Execution Command:** `npm run retention:cleanup` (`src/server/db/purgeExpiredRecords.ts`), packaged in the shared `Dockerfile` runtime image alongside `aixshop-staging-web`, `aixshop-staging-db-migrate`, and `aixshop-staging-db-status`.
+- **Service Account & Secret Isolation:** Uses `aixshop-staging-retention@STAGING_PROJECT_ID.iam.gserviceaccount.com` with access **only** to `aixshop-staging-database-url` (explicit numeric version replacing `REPLACE_WITH_PINNED_SECRET_VERSION`).
+
+### How the Four Components Coordinate
+
+1. **Cloud Scheduler (`0 * * * *` UTC):** Fires an OAuth-authenticated HTTPS `:run` request against Cloud Run Job `aixshop-staging-retention-cleanup` using `aixshop-staging-scheduler` (`roles/run.invoker` scoped solely to that job).
+2. **Cloud Run Job (`aixshop-staging-retention-cleanup`):** Starts a single container (`taskCount: 1`, `parallelism: 1`, `maxRetries: 0`) attached to the Staging Cloud SQL instance via Cloud SQL Auth Proxy Unix Socket (`DATABASE_SSL="false"`).
+3. **Cloud SQL (`db-f1-micro`, PostgreSQL 16):** Hosts `aixshop_staging`. Because `aixshop-staging-web` runs with `RETENTION_CLEANUP_ENABLED="false"`, background cleanup consumes `0` web `pg.Pool` slots and does not run inside request-serving containers.
+4. **PostgreSQL Advisory Lock (`pg_try_advisory_lock(1095325779, 1380271182)`):** Acquired on a single checked-out `PoolClient` before executing the 7 bounded `DELETE` batches (`limit: 1000`). If a manual CLI execution and a scheduled Cloud Run Job overlap, the contender immediately skips (`status: 'skipped_contended'`, exit `0`) without blocking or colliding.
+
+---
+
+## 6. Stopped-by-Default Cloud SQL Operational Safety Design
+
+Because Staging uses a **Stopped-by-Default** cost-control policy (`--activation-policy=NEVER` outside active verification windows), leaving an hourly Cloud Scheduler trigger active while Cloud SQL is stopped would produce ~730 unnecessary failed Cloud Run Job executions per month, noisy `retention_cleanup_failed` error logs, and false operational alerts.
+
+### Mandatory Operational Rules
+
+1. **Never Run Hourly Scheduler While Staging Cloud SQL Is Stopped:** Cloud Scheduler **must** be paused whenever the Staging Cloud SQL instance is stopped.
+2. **Pause Scheduler BEFORE Stopping Cloud SQL:**
+   ```bash
+   # Step 1: Pause hourly retention scheduler first
+   gcloud scheduler jobs pause aixshop-staging-retention-cron \
+     --project="<STAGING_PROJECT_ID>" \
+     --location="asia-southeast1"
+
+   # Step 2 (READ-ONLY): Confirm state == PAUSED before touching Cloud SQL
+   gcloud scheduler jobs describe aixshop-staging-retention-cron \
+     --project="<STAGING_PROJECT_ID>" \
+     --location="asia-southeast1" \
+     --format="value(state)"
+
+   # Step 3: Stop Staging Cloud SQL
+   gcloud sql instances patch "<STAGING_CLOUD_SQL_INSTANCE>" \
+     --project="<STAGING_PROJECT_ID>" \
+     --activation-policy=NEVER
+   ```
+3. **Health Check & Readiness Verification BEFORE Resuming Scheduler:**
+   ```bash
+   # Step 1: Start Staging Cloud SQL
+   gcloud sql instances patch "<STAGING_CLOUD_SQL_INSTANCE>" \
+     --project="<STAGING_PROJECT_ID>" \
+     --activation-policy=ALWAYS
+
+   # Step 2 (READ-ONLY): Wait until Cloud SQL state == RUNNABLE
+   gcloud sql instances describe "<STAGING_CLOUD_SQL_INSTANCE>" \
+     --project="<STAGING_PROJECT_ID>" \
+     --format="value(state)"
+
+   # Step 3 (READ-ONLY): Verify DB readiness via Web readiness endpoint or Status Job
+   curl -fsS "https://<STAGING_HOSTNAME>/api/health/ready"
+   # Or run: gcloud run jobs execute aixshop-staging-db-status --region=asia-southeast1 --wait
+
+   # Step 4: Resume hourly retention scheduler ONLY after readiness passes
+   gcloud scheduler jobs resume aixshop-staging-retention-cron \
+     --project="<STAGING_PROJECT_ID>" \
+     --location="asia-southeast1"
+   ```
+4. **Pre-Cleanup Health Check Contract:**
+   - Operationally, Staging Cloud SQL `RUNNABLE` state plus `/api/health/ready` (or `aixshop-staging-db-status`) **must** pass before resuming the scheduler or launching a manual cleanup run.
+   - Inside the CI-verified runtime (`purgeExpiredRecords.ts` + `retentionService.ts`, preserved unchanged), `getDatabaseRepository()` and `PostgresRepository.tryWithRetentionCleanupLock()` fail immediately if PostgreSQL is unreachable.
+5. **Never Convert Database Failures to Success:**
+   - When Cloud SQL is unreachable (`ECONNREFUSED`, socket missing, timeout), `executeRetentionCleanup` returns `status: 'failed'` and `purgeExpiredRecords.ts` exits with code `1`. Database failures must **never** be masked as `'succeeded'` or exit code `0`.
+   - Only `status: 'succeeded'` and `status: 'skipped_contended'` return exit code `0`.
+6. **Separating Scheduler Execution Failure vs. Retention Cleanup Result:**
+   - **Cloud Scheduler Layer Failure:** HTTP `401`/`403` IAM error, missing job target, or Cloud Scheduler API call failure — no container runs; inspect Cloud Scheduler `status` / `lastAttemptTime`.
+   - **Cloud Run Job Execution Failure:** Container exits non-zero (`1`); inspect Cloud Run Job execution conditions and container `retention_cleanup_failed` structured JSON log (`error`, `runId`, `durationMs`).
+   - **Application Cleanup Result:** Container exits `0`; inspect structured JSON event:
+     - `retention_cleanup_completed` -> `status: "succeeded"`, `totalDeleted`, `deletedByCategory`
+     - `retention_cleanup_skipped_contended` -> `status: "skipped_contended"`, `lockAcquired: false`
+7. **Inspecting Execution History & Structured Logs (`READ-ONLY`):**
+   ```bash
+   # Cloud Scheduler state & last attempt status
+   gcloud scheduler jobs describe aixshop-staging-retention-cron \
+     --project="<STAGING_PROJECT_ID>" \
+     --location="asia-southeast1"
+
+   # Cloud Run Job execution history
+   gcloud run jobs executions list \
+     --job="aixshop-staging-retention-cleanup" \
+     --project="<STAGING_PROJECT_ID>" \
+     --region="asia-southeast1" \
+     --limit=20
+
+   # Retention cleanup structured JSON logs
+   gcloud logging read \
+     'resource.type="cloud_run_job" AND resource.labels.job_name="aixshop-staging-retention-cleanup" AND jsonPayload.event=~"retention_cleanup_.*"' \
+     --project="<STAGING_PROJECT_ID>" \
+     --limit=50 \
+     --format="table(timestamp,severity,jsonPayload.event,jsonPayload.status,jsonPayload.totalDeleted,jsonPayload.durationMs,jsonPayload.error)"
+   ```
+
+### Optional Future Enhancement: Automatic Start/Stop Lifecycle (`DESIGN ONLY — NOT IMPLEMENTED`)
+
+If Staging later requires automated start/stop windows without manual `gcloud` commands, use an explicit Cloud Workflows / Scheduler orchestration design (out of scope for current Staging preparation; **not implemented**):
+- **Morning Verification Start:** Cloud Scheduler triggers Cloud Workflow -> `sql.instances.patch(ALWAYS)` -> poll `sql.instances.get` until `RUNNABLE` -> `GET /api/health/ready` -> `scheduler.jobs.resume(aixshop-staging-retention-cron)`.
+- **Evening Idle Stop:** Cloud Scheduler triggers Cloud Workflow -> `scheduler.jobs.pause(aixshop-staging-retention-cron)` -> wait for any active `aixshop-staging-retention-cleanup` execution to finish -> `sql.instances.patch(NEVER)`.
+

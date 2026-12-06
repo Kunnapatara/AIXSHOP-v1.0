@@ -1,11 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+export type StagingTemplateStatus = 'TEMPLATE VALID' | 'INVALID CONFIGURATION';
+export type StagingDeploymentStatus =
+  | 'DEPLOYMENT BLOCKED: PLACEHOLDER'
+  | 'NO PLACEHOLDERS (VERIFY IN GCP)'
+  | 'INVALID CONFIGURATION';
+
 export interface CloudRunManifestFileResult {
   file: string;
   valid: boolean;
   errors: string[];
   warnings: string[];
+  templateStatus?: StagingTemplateStatus;
+  deploymentStatus?: StagingDeploymentStatus;
+  deployable?: boolean;
+  placeholders?: string[];
 }
 
 export interface CloudRunValidationResult {
@@ -13,13 +23,19 @@ export interface CloudRunValidationResult {
   errors: string[];
   warnings: string[];
   files: CloudRunManifestFileResult[];
+  templateStatus?: StagingTemplateStatus;
+  deploymentStatus?: StagingDeploymentStatus;
+  deployable?: boolean;
+  placeholders?: string[];
   parsedSummary?: {
     serviceImage?: string;
     migrateJobImage?: string;
     statusJobImage?: string;
+    retentionJobImage?: string;
     serviceName?: string;
     migrateJobName?: string;
     statusJobName?: string;
+    retentionJobName?: string;
   };
 }
 
@@ -58,7 +74,7 @@ const FORBIDDEN_MIGRATOR_SECRETS = new Set([
 
 const SENSITIVE_ENV_NAME_RE = /(?:^|_)(?:DATABASE_URL|PASSWORD|PASS|SECRET|TOKEN|ENCRYPTION_KEY|API_KEY)$/i;
 const PLAINTEXT_SECRET_VALUE_RE =
-  /(?:postgresql?:\/\/[^:@\s]+:[^@\s]+@|sk_live_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|shpat_[A-Za-z0-9]{16,})/i;
+  /(?:postgresql?:\/\/[^:@\s]+:[^@\s]+@|sk_live_[A-Za-z0-9]{16,}|sk_test_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|shpat_[A-Za-z0-9]{16,}|re_[A-Za-z0-9]{16,})/;
 const UNSAFE_YAML_TAG_RE = /(?:^|[\s:])(?:!!js\/|!!python\/|!ruby\/|!!javax\.|!!java\.)/m;
 
 interface BunYamlRuntime {
@@ -524,7 +540,13 @@ export interface ValidateStagingCloudRunOptions {
   stagingServicePath?: string;
   stagingMigrateJobPath?: string;
   stagingStatusJobPath?: string;
+  stagingRetentionJobPath?: string;
 }
+
+const STAGING_REGION = 'asia-southeast1';
+const POSITIVE_NUMERIC_VERSION_RE = /^[1-9]\d*$/;
+const PRODUCTION_RESOURCE_NAME_RE =
+  /^(?:aixshop-database-url|aixshop-shopify-token-encryption-key|aixshop-stripe-secret-key|aixshop-stripe-webhook-secret|aixshop-smtp-user|aixshop-smtp-pass|aixshop-shopify-api-key|aixshop-shopify-api-secret|aixshop-ops-diagnostics-secret|aixshop-platform-reviewer-secret|aixshop-gemini-api-key)$/;
 
 const REQUIRED_STAGING_SERVICE_SECRETS: ReadonlyArray<{ envName: string; secretName: string }> = [
   { envName: 'DATABASE_URL', secretName: 'aixshop-staging-database-url' },
@@ -535,7 +557,12 @@ const REQUIRED_STAGING_SERVICE_SECRETS: ReadonlyArray<{ envName: string; secretN
   { envName: 'SMTP_PASS', secretName: 'aixshop-staging-smtp-pass' },
 ];
 
-function validateStagingImageReference(image: unknown, label: string, errors: string[]): string | undefined {
+function validateStagingImageReference(
+  image: unknown,
+  label: string,
+  errors: string[],
+  placeholders: string[]
+): string | undefined {
   if (typeof image !== 'string' || !image.trim()) {
     errors.push(`${label}: container.image is missing or empty.`);
     return undefined;
@@ -547,6 +574,9 @@ function validateStagingImageReference(image: unknown, label: string, errors: st
   }
   if (/:IMAGE_TAG(?:$|@)/i.test(trimmed)) {
     errors.push(`${label}: container.image "${trimmed}" must not use mutable :IMAGE_TAG placeholder.`);
+  }
+  if (trimmed.includes('REGION-docker.pkg.dev/PROJECT_ID/') || trimmed.includes('/PROJECT_ID/')) {
+    errors.push(`${label}: container.image "${trimmed}" must not reference Production placeholder PROJECT_ID.`);
   }
 
   const atIndex = trimmed.indexOf('@sha256:');
@@ -560,18 +590,146 @@ function validateStagingImageReference(image: unknown, label: string, errors: st
   if (repoPart.includes(':')) {
     errors.push(`${label}: container.image "${trimmed}" should not rely on a mutable :tag alongside @sha256.`);
   }
-  if (!/^[a-z0-9-]+-docker\.pkg\.dev\/[^/]+\/aixshop\/aixshop$/.test(repoPart)) {
+
+  const repoMatch = /^([a-z0-9-]+)-docker\.pkg\.dev\/([^/]+)\/aixshop\/aixshop$/.exec(repoPart);
+  if (!repoMatch) {
     errors.push(
-      `${label}: container.image repository "${repoPart}" must target Artifact Registry .../aixshop/aixshop.`
+      `${label}: container.image repository "${repoPart}" must target ${STAGING_REGION}-docker.pkg.dev/<PROJECT>/aixshop/aixshop.`
     );
+  } else {
+    const [, repoRegion, repoProject] = repoMatch;
+    if (repoRegion !== STAGING_REGION) {
+      errors.push(
+        `${label}: container.image region "${repoRegion}" must match Staging region "${STAGING_REGION}".`
+      );
+    }
+    if (repoProject === 'STAGING_PROJECT_ID') {
+      placeholders.push('image:STAGING_PROJECT_ID');
+    } else if (/(?:^|[-_])prod(?:$|[-_])|production/i.test(repoProject)) {
+      errors.push(`${label}: container.image repository project "${repoProject}" appears to reference Production.`);
+    }
   }
-  if (digestPart !== 'STAGING_IMAGE_DIGEST' && !/^[0-9a-f]{64}$/.test(digestPart)) {
+
+  if (digestPart === 'STAGING_IMAGE_DIGEST') {
+    placeholders.push('image:STAGING_IMAGE_DIGEST');
+  } else if (!/^[0-9a-f]{64}$/.test(digestPart)) {
     errors.push(
       `${label}: container.image digest "${digestPart}" must be placeholder "STAGING_IMAGE_DIGEST" or a 64-character lowercase SHA-256 hex digest.`
     );
   }
 
   return trimmed;
+}
+
+function validateStagingSecretKeyVersion(
+  secretName: string | undefined,
+  secretKey: unknown,
+  envName: string,
+  label: string,
+  errors: string[],
+  placeholders: string[]
+): void {
+  if (secretName && PRODUCTION_RESOURCE_NAME_RE.test(secretName)) {
+    errors.push(
+      `${label}: env "${envName}" references Production secret "${secretName}" instead of a Staging-scoped "aixshop-staging-*" secret.`
+    );
+  }
+
+  const keyStr = secretKey === undefined || secretKey === null ? '' : String(secretKey).trim();
+  if (!keyStr) {
+    errors.push(`${label}: staging secret "${secretName}" (env ${envName}) is missing a secretKeyRef.key.`);
+    return;
+  }
+  if (keyStr === 'latest') {
+    errors.push(`${label}: staging secret "${secretName}" (env ${envName}) must never use key "latest".`);
+    return;
+  }
+  if (keyStr === 'REPLACE_WITH_PINNED_SECRET_VERSION') {
+    placeholders.push(`${envName}:secretKeyRef.key=REPLACE_WITH_PINNED_SECRET_VERSION`);
+    return;
+  }
+  if (!POSITIVE_NUMERIC_VERSION_RE.test(keyStr)) {
+    errors.push(
+      `${label}: staging secret "${secretName}" (env ${envName}) must use a positive numeric version (or template placeholder "REPLACE_WITH_PINNED_SECRET_VERSION"), got ${JSON.stringify(secretKey)}.`
+    );
+  }
+}
+
+function validateStagingEnvironmentAndRegion(
+  doc: Record<string, any>,
+  raw: string,
+  annotations: Record<string, unknown> | undefined,
+  label: string,
+  errors: string[],
+  placeholders: string[]
+): void {
+  const regionLabel = doc.metadata?.labels?.['cloud.googleapis.com/location'];
+  if (regionLabel !== STAGING_REGION) {
+    errors.push(
+      `${label}: metadata.labels["cloud.googleapis.com/location"] must be "${STAGING_REGION}", got ${JSON.stringify(regionLabel)}.`
+    );
+  }
+
+  // Scan non-comment YAML lines for accidental plaintext credentials or Production placeholder leakage
+  const nonCommentLines = raw
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+  if (PLAINTEXT_SECRET_VALUE_RE.test(nonCommentLines)) {
+    errors.push(`${label}: manifest contains an embedded plaintext credential or API token.`);
+  }
+  if (nonCommentLines.includes('PROJECT_ID:REGION:CLOUD_SQL_INSTANCE')) {
+    errors.push(`${label}: manifest contains Production placeholder "PROJECT_ID:REGION:CLOUD_SQL_INSTANCE".`);
+  }
+
+  const activeCloudSql = annotations?.['run.googleapis.com/cloudsql-instances'];
+  if (typeof activeCloudSql === 'string' && activeCloudSql.trim().length > 0) {
+    const conn = activeCloudSql.trim();
+    const parts = conn.split(':');
+    if (parts.length !== 3 || parts.some((p) => !p.trim())) {
+      errors.push(`${label}: active run.googleapis.com/cloudsql-instances "${conn}" must be PROJECT:REGION:INSTANCE.`);
+    } else {
+      const [proj, region, inst] = parts;
+      if (region !== STAGING_REGION) {
+        errors.push(`${label}: Cloud SQL region "${region}" must match "${STAGING_REGION}".`);
+      }
+      if (proj === 'STAGING_PROJECT_ID' || inst === 'STAGING_CLOUD_SQL_INSTANCE') {
+        placeholders.push('annotation:cloudsql-instances');
+      }
+      if (/(?:^|[-_])prod(?:$|[-_])|production/i.test(`${proj}:${inst}`)) {
+        errors.push(`${label}: Cloud SQL connection "${conn}" appears to reference a Production instance.`);
+      }
+    }
+  } else if (/^\s*#\s*run\.googleapis\.com\/cloudsql-instances:\s*\S+/m.test(raw)) {
+    placeholders.push('annotation:cloudsql-instances');
+  }
+}
+
+function finalizeStagingFileResult(
+  file: string,
+  errors: string[],
+  warnings: string[],
+  placeholders: string[]
+): CloudRunManifestFileResult {
+  const uniquePlaceholders = Array.from(new Set(placeholders));
+  const valid = errors.length === 0;
+  const templateStatus: StagingTemplateStatus = valid ? 'TEMPLATE VALID' : 'INVALID CONFIGURATION';
+  const deploymentStatus: StagingDeploymentStatus = !valid
+    ? 'INVALID CONFIGURATION'
+    : uniquePlaceholders.length > 0
+    ? 'DEPLOYMENT BLOCKED: PLACEHOLDER'
+    : 'NO PLACEHOLDERS (VERIFY IN GCP)';
+
+  return {
+    file,
+    valid,
+    errors,
+    warnings,
+    templateStatus,
+    deploymentStatus,
+    deployable: valid && uniquePlaceholders.length === 0,
+    placeholders: uniquePlaceholders,
+  };
 }
 
 export function validateStagingCloudRunManifests(
@@ -583,10 +741,13 @@ export function validateStagingCloudRunManifests(
     options.stagingMigrateJobPath || path.join(rootDir, 'deploy/cloudrun/staging-migrate-job.yaml');
   const statusFile =
     options.stagingStatusJobPath || path.join(rootDir, 'deploy/cloudrun/staging-status-job.yaml');
+  const retentionFile =
+    options.stagingRetentionJobPath || path.join(rootDir, 'deploy/cloudrun/staging-retention-job.yaml');
 
   const files: CloudRunManifestFileResult[] = [];
   const allErrors: string[] = [];
   const allWarnings: string[] = [];
+  const allPlaceholders: string[] = [];
   const summary: NonNullable<CloudRunValidationResult['parsedSummary']> = {};
 
   // 1. Validate staging-service.yaml
@@ -594,6 +755,7 @@ export function validateStagingCloudRunManifests(
     const rel = path.relative(rootDir, serviceFile) || serviceFile;
     const errors: string[] = [];
     const warnings: string[] = [];
+    const placeholders: string[] = [];
     try {
       const raw = fs.readFileSync(serviceFile, 'utf8');
       const doc = parseYamlMappingSafely(raw, rel);
@@ -612,6 +774,8 @@ export function validateStagingCloudRunManifests(
       summary.serviceName = doc.metadata?.name;
 
       const templateAnnotations = doc.spec?.template?.metadata?.annotations as Record<string, unknown> | undefined;
+      validateStagingEnvironmentAndRegion(doc, raw, templateAnnotations, rel, errors, placeholders);
+
       const maxScaleRaw = templateAnnotations?.['autoscaling.knative.dev/maxScale'];
       const maxScaleNum = Number(maxScaleRaw);
       if (!Number.isFinite(maxScaleNum) || maxScaleNum > 1 || maxScaleNum < 1) {
@@ -623,10 +787,14 @@ export function validateStagingCloudRunManifests(
         errors.push(`${rel}: missing spec.template.spec.`);
       } else {
         const sa = podSpec.serviceAccountName;
-        if (typeof sa !== 'string' || !sa.startsWith('aixshop-staging-runtime@')) {
+        if (typeof sa !== 'string' || !/^aixshop-staging-runtime@[^@\s]+\.iam\.gserviceaccount\.com$/.test(sa)) {
           errors.push(
-            `${rel}: serviceAccountName must use aixshop-staging-runtime@... (isolated from Production), got ${JSON.stringify(sa)}.`
+            `${rel}: serviceAccountName must use aixshop-staging-runtime@<PROJECT>.iam.gserviceaccount.com (isolated from Production), got ${JSON.stringify(sa)}.`
           );
+        } else if (sa.includes('@STAGING_PROJECT_ID.iam.gserviceaccount.com')) {
+          placeholders.push('serviceAccountName:STAGING_PROJECT_ID');
+        } else if (/(?:^|[@._-])(prod|production)(?:[.@_-]|$)/i.test(sa)) {
+          errors.push(`${rel}: serviceAccountName "${sa}" appears to reference Production.`);
         }
 
         const containers = Array.isArray(podSpec.containers) ? podSpec.containers : [];
@@ -634,7 +802,7 @@ export function validateStagingCloudRunManifests(
           errors.push(`${rel}: expected exactly 1 container, found ${containers.length}.`);
         } else {
           const c = containers[0];
-          summary.serviceImage = validateStagingImageReference(c.image, rel, errors);
+          summary.serviceImage = validateStagingImageReference(c.image, rel, errors, placeholders);
 
           if (c.command !== undefined || c.args !== undefined) {
             errors.push(`${rel}: staging service container must not override Dockerfile CMD with command/args.`);
@@ -675,10 +843,17 @@ export function validateStagingCloudRunManifests(
           validateCloudSqlContract(raw, templateAnnotations, envMap, rel, errors);
 
           for (const [envName, entry] of envMap.entries()) {
-            const secretKey = entry.valueFrom?.secretKeyRef?.key;
-            if (secretKey !== undefined && String(secretKey) === 'latest') {
-              errors.push(
-                `${rel}: staging secret "${entry.valueFrom?.secretKeyRef?.name}" (env ${envName}) must never use key "latest".`
+            if (typeof entry.value === 'string' && entry.value.includes('REPLACE_WITH_')) {
+              placeholders.push(`env:${envName}`);
+            }
+            if (entry.valueFrom?.secretKeyRef) {
+              validateStagingSecretKeyVersion(
+                entry.valueFrom.secretKeyRef.name,
+                entry.valueFrom.secretKeyRef.key,
+                envName,
+                rel,
+                errors,
+                placeholders
               );
             }
           }
@@ -702,29 +877,51 @@ export function validateStagingCloudRunManifests(
       errors.push(err?.message || String(err));
     }
 
-    files.push({ file: rel, valid: errors.length === 0, errors, warnings });
+    const res = finalizeStagingFileResult(rel, errors, warnings, placeholders);
+    files.push(res);
     allErrors.push(...errors);
     allWarnings.push(...warnings);
+    allPlaceholders.push(...(res.placeholders || []));
   }
 
-  // 2 & 3. Validate staging-migrate-job.yaml & staging-status-job.yaml
+  // 2, 3, 4. Validate staging-migrate-job.yaml, staging-status-job.yaml, staging-retention-job.yaml
   const stagingJobSpecs: Array<{
-    kindKey: 'migrate' | 'status';
+    kindKey: 'migrate' | 'status' | 'retention';
     filePath: string;
     expectedName: string;
+    expectedServiceAccountPrefix: string;
     expectedArgs: [string, string];
+    requireParallelismOne?: boolean;
+    maxTimeoutSeconds?: number;
+    expectedCpu?: string;
+    expectedMemory?: string;
+    strictDatabaseSecretOnly?: boolean;
   }> = [
     {
       kindKey: 'migrate',
       filePath: migrateFile,
       expectedName: 'aixshop-staging-db-migrate',
+      expectedServiceAccountPrefix: 'aixshop-staging-migrator@',
       expectedArgs: ['run', 'db:migrate'],
     },
     {
       kindKey: 'status',
       filePath: statusFile,
       expectedName: 'aixshop-staging-db-status',
+      expectedServiceAccountPrefix: 'aixshop-staging-migrator@',
       expectedArgs: ['run', 'db:status'],
+    },
+    {
+      kindKey: 'retention',
+      filePath: retentionFile,
+      expectedName: 'aixshop-staging-retention-cleanup',
+      expectedServiceAccountPrefix: 'aixshop-staging-retention@',
+      expectedArgs: ['run', 'retention:cleanup'],
+      requireParallelismOne: true,
+      maxTimeoutSeconds: 300,
+      expectedCpu: '500m',
+      expectedMemory: '256Mi',
+      strictDatabaseSecretOnly: true,
     },
   ];
 
@@ -732,6 +929,7 @@ export function validateStagingCloudRunManifests(
     const rel = path.relative(rootDir, jobCfg.filePath) || jobCfg.filePath;
     const errors: string[] = [];
     const warnings: string[] = [];
+    const placeholders: string[] = [];
 
     try {
       const raw = fs.readFileSync(jobCfg.filePath, 'utf8');
@@ -750,17 +948,25 @@ export function validateStagingCloudRunManifests(
       }
 
       if (jobCfg.kindKey === 'migrate') summary.migrateJobName = doc.metadata?.name;
-      else summary.statusJobName = doc.metadata?.name;
+      else if (jobCfg.kindKey === 'status') summary.statusJobName = doc.metadata?.name;
+      else summary.retentionJobName = doc.metadata?.name;
 
       const execSpec = doc.spec?.template?.spec;
+      const taskMetaAnnotations = execSpec?.template?.metadata?.annotations as Record<string, unknown> | undefined;
+      validateStagingEnvironmentAndRegion(doc, raw, taskMetaAnnotations, rel, errors, placeholders);
+
       if (!execSpec || typeof execSpec !== 'object') {
         errors.push(`${rel}: missing spec.template.spec.`);
       } else {
         if (execSpec.taskCount !== 1) {
           errors.push(`${rel}: spec.template.spec.taskCount must be 1, got ${JSON.stringify(execSpec.taskCount)}.`);
         }
+        if (jobCfg.requireParallelismOne && execSpec.parallelism !== 1) {
+          errors.push(
+            `${rel}: spec.template.spec.parallelism must be 1, got ${JSON.stringify(execSpec.parallelism)}.`
+          );
+        }
 
-        const taskMetaAnnotations = execSpec.template?.metadata?.annotations as Record<string, unknown> | undefined;
         const taskSpec = execSpec.template?.spec;
         if (!taskSpec || typeof taskSpec !== 'object') {
           errors.push(`${rel}: missing spec.template.spec.template.spec.`);
@@ -768,11 +974,26 @@ export function validateStagingCloudRunManifests(
           if (taskSpec.maxRetries !== 0) {
             errors.push(`${rel}: maxRetries must be 0, got ${JSON.stringify(taskSpec.maxRetries)}.`);
           }
+          if (jobCfg.maxTimeoutSeconds !== undefined) {
+            const timeout = taskSpec.timeoutSeconds;
+            if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0 || timeout > jobCfg.maxTimeoutSeconds) {
+              errors.push(
+                `${rel}: timeoutSeconds must be > 0 and <= ${jobCfg.maxTimeoutSeconds}, got ${JSON.stringify(timeout)}.`
+              );
+            }
+          }
+
           const sa = taskSpec.serviceAccountName;
-          if (typeof sa !== 'string' || !sa.startsWith('aixshop-staging-migrator@')) {
+          const saPrefixEscaped = jobCfg.expectedServiceAccountPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const saRegex = new RegExp(`^${saPrefixEscaped}[^@\\s]+\\.iam\\.gserviceaccount\\.com$`);
+          if (typeof sa !== 'string' || !saRegex.test(sa)) {
             errors.push(
-              `${rel}: serviceAccountName must use aixshop-staging-migrator@... (isolated from Production), got ${JSON.stringify(sa)}.`
+              `${rel}: serviceAccountName must use ${jobCfg.expectedServiceAccountPrefix}<PROJECT>.iam.gserviceaccount.com (isolated from Production), got ${JSON.stringify(sa)}.`
             );
+          } else if (sa.includes('@STAGING_PROJECT_ID.iam.gserviceaccount.com')) {
+            placeholders.push('serviceAccountName:STAGING_PROJECT_ID');
+          } else if (/(?:^|[@._-])(prod|production)(?:[.@_-]|$)/i.test(sa)) {
+            errors.push(`${rel}: serviceAccountName "${sa}" appears to reference Production.`);
           }
 
           const containers = Array.isArray(taskSpec.containers) ? taskSpec.containers : [];
@@ -780,9 +1001,10 @@ export function validateStagingCloudRunManifests(
             errors.push(`${rel}: expected exactly 1 container, found ${containers.length}.`);
           } else {
             const c = containers[0];
-            const jobImage = validateStagingImageReference(c.image, rel, errors);
+            const jobImage = validateStagingImageReference(c.image, rel, errors, placeholders);
             if (jobCfg.kindKey === 'migrate') summary.migrateJobImage = jobImage;
-            else summary.statusJobImage = jobImage;
+            else if (jobCfg.kindKey === 'status') summary.statusJobImage = jobImage;
+            else summary.retentionJobImage = jobImage;
 
             const cmdOk = Array.isArray(c.command) && c.command.length === 1 && c.command[0] === 'npm';
             const argsOk =
@@ -793,6 +1015,17 @@ export function validateStagingCloudRunManifests(
             if (!cmdOk || !argsOk) {
               errors.push(
                 `${rel}: expected command ["npm"] and args ${JSON.stringify(jobCfg.expectedArgs)}, got command=${JSON.stringify(c.command)} args=${JSON.stringify(c.args)}.`
+              );
+            }
+
+            if (jobCfg.expectedCpu && c.resources?.limits?.cpu !== jobCfg.expectedCpu) {
+              errors.push(
+                `${rel}: resources.limits.cpu must be ${JSON.stringify(jobCfg.expectedCpu)}, got ${JSON.stringify(c.resources?.limits?.cpu)}.`
+              );
+            }
+            if (jobCfg.expectedMemory && c.resources?.limits?.memory !== jobCfg.expectedMemory) {
+              errors.push(
+                `${rel}: resources.limits.memory must be ${JSON.stringify(jobCfg.expectedMemory)}, got ${JSON.stringify(c.resources?.limits?.memory)}.`
               );
             }
 
@@ -814,15 +1047,25 @@ export function validateStagingCloudRunManifests(
                   `${rel}: DATABASE_URL must reference staging secret "aixshop-staging-database-url", got ${JSON.stringify(dbUrlEntry.valueFrom?.secretKeyRef?.name)}.`
                 );
               }
-              if (String(dbUrlEntry.valueFrom?.secretKeyRef?.key) === 'latest') {
-                errors.push(`${rel}: staging DATABASE_URL secret must never use key "latest".`);
-              }
+              validateStagingSecretKeyVersion(
+                dbUrlEntry.valueFrom?.secretKeyRef?.name,
+                dbUrlEntry.valueFrom?.secretKeyRef?.key,
+                'DATABASE_URL',
+                rel,
+                errors,
+                placeholders
+              );
             }
 
-            for (const envName of envMap.keys()) {
+            for (const [envName, entry] of envMap.entries()) {
               if (FORBIDDEN_MIGRATOR_SECRETS.has(envName)) {
                 errors.push(
-                  `${rel}: staging migrator job must not receive non-database secret "${envName}" (least-privilege violation).`
+                  `${rel}: staging job must not receive non-database secret "${envName}" (least-privilege violation).`
+                );
+              }
+              if (jobCfg.strictDatabaseSecretOnly && entry.valueFrom?.secretKeyRef && envName !== 'DATABASE_URL') {
+                errors.push(
+                  `${rel}: retention cleanup job must only access DATABASE_URL secret, found extra secretKeyRef for "${envName}".`
                 );
               }
             }
@@ -833,30 +1076,52 @@ export function validateStagingCloudRunManifests(
       errors.push(err?.message || String(err));
     }
 
-    files.push({ file: rel, valid: errors.length === 0, errors, warnings });
+    const res = finalizeStagingFileResult(rel, errors, warnings, placeholders);
+    files.push(res);
     allErrors.push(...errors);
     allWarnings.push(...warnings);
+    allPlaceholders.push(...(res.placeholders || []));
   }
 
-  // 4. Cross-manifest Staging Immutable Image Digest Parity
-  if (summary.serviceImage && summary.migrateJobImage && summary.serviceImage !== summary.migrateJobImage) {
-    const msg = `Staging image parity mismatch: staging-service.yaml (${summary.serviceImage}) !== staging-migrate-job.yaml (${summary.migrateJobImage}).`;
-    allErrors.push(msg);
-    files[1]?.errors.push(msg);
-    if (files[1]) files[1].valid = false;
+  // 5. Cross-manifest Staging Immutable Image Digest Parity
+  const parityTargets: Array<{ idx: number; label: string; image?: string }> = [
+    { idx: 1, label: 'staging-migrate-job.yaml', image: summary.migrateJobImage },
+    { idx: 2, label: 'staging-status-job.yaml', image: summary.statusJobImage },
+    { idx: 3, label: 'staging-retention-job.yaml', image: summary.retentionJobImage },
+  ];
+  for (const target of parityTargets) {
+    if (summary.serviceImage && target.image && summary.serviceImage !== target.image) {
+      const msg = `Staging image parity mismatch: staging-service.yaml (${summary.serviceImage}) !== ${target.label} (${target.image}).`;
+      allErrors.push(msg);
+      const fileEntry = files[target.idx];
+      if (fileEntry) {
+        fileEntry.errors.push(msg);
+        fileEntry.valid = false;
+        fileEntry.templateStatus = 'INVALID CONFIGURATION';
+        fileEntry.deploymentStatus = 'INVALID CONFIGURATION';
+        fileEntry.deployable = false;
+      }
+    }
   }
-  if (summary.serviceImage && summary.statusJobImage && summary.serviceImage !== summary.statusJobImage) {
-    const msg = `Staging image parity mismatch: staging-service.yaml (${summary.serviceImage}) !== staging-status-job.yaml (${summary.statusJobImage}).`;
-    allErrors.push(msg);
-    files[2]?.errors.push(msg);
-    if (files[2]) files[2].valid = false;
-  }
+
+  const valid = allErrors.length === 0;
+  const uniquePlaceholders = Array.from(new Set(allPlaceholders));
+  const templateStatus: StagingTemplateStatus = valid ? 'TEMPLATE VALID' : 'INVALID CONFIGURATION';
+  const deploymentStatus: StagingDeploymentStatus = !valid
+    ? 'INVALID CONFIGURATION'
+    : uniquePlaceholders.length > 0
+    ? 'DEPLOYMENT BLOCKED: PLACEHOLDER'
+    : 'NO PLACEHOLDERS (VERIFY IN GCP)';
 
   return {
-    valid: allErrors.length === 0,
+    valid,
     errors: allErrors,
     warnings: allWarnings,
     files,
+    templateStatus,
+    deploymentStatus,
+    deployable: valid && uniquePlaceholders.length === 0,
+    placeholders: uniquePlaceholders,
     parsedSummary: summary,
   };
 }
@@ -864,7 +1129,8 @@ export function validateStagingCloudRunManifests(
 const isDirectExecution =
   typeof process !== 'undefined' &&
   Array.isArray(process.argv) &&
-  process.argv[1]?.includes('validate-cloudrun-manifests');
+  process.argv[1]?.includes('validate-cloudrun-manifests') &&
+  !process.argv[1]?.includes('.test.');
 
 if (isDirectExecution) {
   const prodResult = validateCloudRunManifests();
@@ -879,13 +1145,23 @@ if (isDirectExecution) {
 
   for (const fileResult of combinedFiles) {
     if (fileResult.valid) {
-      console.log(`[PASS] ${fileResult.file}`);
+      const statusSuffix = fileResult.deploymentStatus
+        ? ` [${fileResult.templateStatus} | ${fileResult.deploymentStatus}]`
+        : '';
+      console.log(`[PASS] ${fileResult.file}${statusSuffix}`);
     } else {
-      console.error(`[FAIL] ${fileResult.file}`);
+      const statusSuffix = fileResult.templateStatus ? ` [${fileResult.templateStatus}]` : '';
+      console.error(`[FAIL] ${fileResult.file}${statusSuffix}`);
       for (const err of fileResult.errors) {
         console.error(`  ERROR: ${err}`);
       }
     }
+  }
+
+  if (stagingResult) {
+    console.log(
+      `\n[AIXSHOP Staging Status] Template: ${stagingResult.templateStatus} | Deployment: ${stagingResult.deploymentStatus} (${stagingResult.placeholders?.length || 0} placeholder(s))`
+    );
   }
 
   if (combinedWarnings.length > 0) {

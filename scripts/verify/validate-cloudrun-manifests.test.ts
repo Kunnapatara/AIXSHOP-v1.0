@@ -28,7 +28,12 @@ function copyStagingCloudRunFixturesToTempDir(): string {
   const targetCloudRunDir = path.join(tmpDir, 'deploy', 'cloudrun');
   fs.mkdirSync(targetCloudRunDir, { recursive: true });
 
-  for (const file of ['staging-service.yaml', 'staging-migrate-job.yaml', 'staging-status-job.yaml']) {
+  for (const file of [
+    'staging-service.yaml',
+    'staging-migrate-job.yaml',
+    'staging-status-job.yaml',
+    'staging-retention-job.yaml',
+  ]) {
     fs.copyFileSync(
       path.join(process.cwd(), 'deploy', 'cloudrun', file),
       path.join(targetCloudRunDir, file)
@@ -60,15 +65,20 @@ describe('AIXSHOP Cloud Run Manifest YAML & Deployment Contract Guard', () => {
     const result = validateStagingCloudRunManifests({ rootDir: process.cwd() });
     assert.equal(result.valid, true, `Expected valid staging manifests, errors: ${result.errors.join('; ')}`);
     assert.equal(result.errors.length, 0);
-    assert.equal(result.files.length, 3);
+    assert.equal(result.files.length, 4);
     assert.ok(result.files.every((f) => f.valid));
     assert.equal(result.warnings.length, 0);
+    assert.equal(result.templateStatus, 'TEMPLATE VALID');
+    assert.equal(result.deploymentStatus, 'DEPLOYMENT BLOCKED: PLACEHOLDER');
+    assert.equal(result.deployable, false);
     assert.equal(
       result.parsedSummary?.serviceImage,
       'asia-southeast1-docker.pkg.dev/STAGING_PROJECT_ID/aixshop/aixshop@sha256:STAGING_IMAGE_DIGEST'
     );
     assert.equal(result.parsedSummary?.migrateJobImage, result.parsedSummary?.serviceImage);
     assert.equal(result.parsedSummary?.statusJobImage, result.parsedSummary?.serviceImage);
+    assert.equal(result.parsedSummary?.retentionJobImage, result.parsedSummary?.serviceImage);
+    assert.equal(result.parsedSummary?.retentionJobName, 'aixshop-staging-retention-cleanup');
   });
 
   test('negative (staging): rejects missing Cloud SQL instance annotation, key: latest, or production secret leakage in staging manifests', () => {
@@ -264,6 +274,218 @@ describe('AIXSHOP Cloud Run Manifest YAML & Deployment Contract Guard', () => {
       assert.equal(result.valid, false);
       assert.ok(result.errors.some((e) => e.includes('plaintext')));
       assert.ok(result.errors.some((e) => e.includes('least-privilege violation')));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('staging-retention-job: discovers manifest and flags placeholder image digest / secret version as DEPLOYMENT BLOCKED: PLACEHOLDER (never deployable)', () => {
+    const result = validateStagingCloudRunManifests({ rootDir: process.cwd() });
+    const retentionFile = result.files.find((f) => f.file.includes('staging-retention-job.yaml'));
+    assert.ok(retentionFile, 'Validator must discover deploy/cloudrun/staging-retention-job.yaml');
+    assert.equal(retentionFile.valid, true);
+    assert.equal(retentionFile.templateStatus, 'TEMPLATE VALID');
+    assert.equal(retentionFile.deploymentStatus, 'DEPLOYMENT BLOCKED: PLACEHOLDER');
+    assert.equal(retentionFile.deployable, false);
+    assert.ok(retentionFile.placeholders?.includes('image:STAGING_IMAGE_DIGEST'));
+    assert.ok(retentionFile.placeholders?.includes('DATABASE_URL:secretKeyRef.key=REPLACE_WITH_PINNED_SECRET_VERSION'));
+    assert.ok(retentionFile.placeholders?.includes('annotation:cloudsql-instances'));
+  });
+
+  test('negative (staging-retention-job): fails with INVALID CONFIGURATION when manifest is missing', () => {
+    const tmpDir = copyStagingCloudRunFixturesToTempDir();
+    try {
+      fs.rmSync(path.join(tmpDir, 'deploy/cloudrun/staging-retention-job.yaml'));
+      const result = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(result.valid, false);
+      assert.equal(result.templateStatus, 'INVALID CONFIGURATION');
+      assert.equal(result.deploymentStatus, 'INVALID CONFIGURATION');
+      assert.equal(result.deployable, false);
+      const retentionFile = result.files.find((f) => f.file.includes('staging-retention-job.yaml'));
+      assert.equal(retentionFile?.valid, false);
+      assert.equal(retentionFile?.templateStatus, 'INVALID CONFIGURATION');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('negative (staging-retention-job): rejects :latest image, key: latest, invalid digest, wrong region, and image parity mismatch', () => {
+    const tmpDir = copyStagingCloudRunFixturesToTempDir();
+    try {
+      const retPath = path.join(tmpDir, 'deploy/cloudrun/staging-retention-job.yaml');
+      const base = fs.readFileSync(retPath, 'utf8');
+
+      // 1. :latest + key: latest
+      fs.writeFileSync(
+        retPath,
+        base
+          .replace('@sha256:STAGING_IMAGE_DIGEST', ':latest')
+          .replace('key: REPLACE_WITH_PINNED_SECRET_VERSION', 'key: latest'),
+        'utf8'
+      );
+      let res = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(res.valid, false);
+      assert.equal(res.templateStatus, 'INVALID CONFIGURATION');
+      assert.ok(res.errors.some((e) => e.includes(':latest')));
+      assert.ok(res.errors.some((e) => e.includes('must never use key "latest"')));
+
+      // 2. Invalid image digest + wrong region
+      fs.writeFileSync(
+        retPath,
+        base
+          .replace('cloud.googleapis.com/location: asia-southeast1', 'cloud.googleapis.com/location: us-central1')
+          .replace('asia-southeast1-docker.pkg.dev', 'us-central1-docker.pkg.dev')
+          .replace('@sha256:STAGING_IMAGE_DIGEST', '@sha256:bad-short-digest'),
+        'utf8'
+      );
+      res = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(res.valid, false);
+      assert.ok(res.errors.some((e) => e.includes('cloud.googleapis.com/location')));
+      assert.ok(res.errors.some((e) => e.includes('image region')));
+      assert.ok(res.errors.some((e) => e.includes('64-character lowercase SHA-256 hex digest')));
+
+      // 3. Valid sha256 format that mismatches staging-service.yaml digest
+      fs.writeFileSync(
+        retPath,
+        base.replace(
+          '@sha256:STAGING_IMAGE_DIGEST',
+          `@sha256:${'a'.repeat(64)}`
+        ),
+        'utf8'
+      );
+      res = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(res.valid, false);
+      assert.ok(res.errors.some((e) => e.includes('Staging image parity mismatch') && e.includes('staging-retention-job.yaml')));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('negative (staging-retention-job): rejects non-numeric secret versions, Production secret, Production SA, and excess secrets', () => {
+    const tmpDir = copyStagingCloudRunFixturesToTempDir();
+    try {
+      const retPath = path.join(tmpDir, 'deploy/cloudrun/staging-retention-job.yaml');
+      const base = fs.readFileSync(retPath, 'utf8');
+
+      // 1. Non-numeric secret version ("v1"), Production secret, Production SA, and forbidden extra secret
+      const modified =
+        base
+          .replace('aixshop-staging-retention@STAGING_PROJECT_ID.iam.gserviceaccount.com', 'aixshop-retention@prod-proj.iam.gserviceaccount.com')
+          .replace('name: aixshop-staging-database-url', 'name: aixshop-database-url')
+          .replace('key: REPLACE_WITH_PINNED_SECRET_VERSION', 'key: v1') +
+        '                - name: STRIPE_SECRET_KEY\n' +
+        '                  valueFrom:\n' +
+        '                    secretKeyRef:\n' +
+        '                      name: aixshop-staging-stripe-secret-key\n' +
+        '                      key: "1"\n';
+      fs.writeFileSync(retPath, modified, 'utf8');
+
+      const res = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(res.valid, false);
+      assert.equal(res.templateStatus, 'INVALID CONFIGURATION');
+      assert.ok(res.errors.some((e) => e.includes('aixshop-staging-retention@')));
+      assert.ok(res.errors.some((e) => e.includes('Production secret "aixshop-database-url"')));
+      assert.ok(res.errors.some((e) => e.includes('positive numeric version')));
+      assert.ok(res.errors.some((e) => e.includes('least-privilege violation')));
+
+      // 2. Numeric zero version "0" must also be rejected
+      fs.writeFileSync(retPath, base.replace('key: REPLACE_WITH_PINNED_SECRET_VERSION', 'key: "0"'), 'utf8');
+      const zeroRes = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(zeroRes.valid, false);
+      assert.ok(zeroRes.errors.some((e) => e.includes('positive numeric version')));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('negative (staging-retention-job): rejects missing/wrong command, invalid job settings, wrong name, and plaintext credentials', () => {
+    const tmpDir = copyStagingCloudRunFixturesToTempDir();
+    try {
+      const retPath = path.join(tmpDir, 'deploy/cloudrun/staging-retention-job.yaml');
+      const base = fs.readFileSync(retPath, 'utf8');
+
+      // 1. Wrong command/args, wrong job name, invalid taskCount/parallelism/maxRetries/timeout/resources
+      fs.writeFileSync(
+        retPath,
+        base
+          .replace('name: aixshop-staging-retention-cleanup', 'name: aixshop-retention-cleanup')
+          .replace('taskCount: 1', 'taskCount: 2')
+          .replace('parallelism: 1', 'parallelism: 2')
+          .replace('maxRetries: 0', 'maxRetries: 1')
+          .replace('timeoutSeconds: 300', 'timeoutSeconds: 600')
+          .replace('cpu: "500m"', 'cpu: "1000m"')
+          .replace('memory: "256Mi"', 'memory: "512Mi"')
+          .replace('args: ["run", "retention:cleanup"]', 'args: ["run", "dev"]'),
+        'utf8'
+      );
+
+      let res = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(res.valid, false);
+      assert.ok(res.errors.some((e) => e.includes('expected metadata.name "aixshop-staging-retention-cleanup"')));
+      assert.ok(res.errors.some((e) => e.includes('taskCount must be 1')));
+      assert.ok(res.errors.some((e) => e.includes('parallelism must be 1')));
+      assert.ok(res.errors.some((e) => e.includes('maxRetries must be 0')));
+      assert.ok(res.errors.some((e) => e.includes('timeoutSeconds must be > 0 and <= 300')));
+      assert.ok(res.errors.some((e) => e.includes('resources.limits.cpu must be "500m"')));
+      assert.ok(res.errors.some((e) => e.includes('resources.limits.memory must be "256Mi"')));
+      assert.ok(res.errors.some((e) => e.includes('retention:cleanup')));
+
+      // 2. Missing command altogether + plaintext DATABASE_URL value
+      fs.writeFileSync(
+        retPath,
+        base
+          .replace('              command: ["npm"]\n              args: ["run", "retention:cleanup"]\n', '')
+          .replace(
+            /- name: DATABASE_URL\s*\n\s*valueFrom:\s*\n\s*secretKeyRef:\s*\n\s*name: aixshop-staging-database-url\s*\n\s*key: REPLACE_WITH_PINNED_SECRET_VERSION/,
+            '- name: DATABASE_URL\n                  value: "postgresql://user:secretpass@10.0.0.1:5432/aixshop"'
+          ),
+        'utf8'
+      );
+      res = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(res.valid, false);
+      assert.ok(res.errors.some((e) => e.includes('expected command ["npm"]')));
+      assert.ok(res.errors.some((e) => e.includes('plaintext')));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('positive (staging): fully resolved Staging configuration with immutable sha256 digest and numeric secret versions passes with zero placeholders', () => {
+    const tmpDir = copyStagingCloudRunFixturesToTempDir();
+    try {
+      const digest = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const files = [
+        'staging-service.yaml',
+        'staging-migrate-job.yaml',
+        'staging-status-job.yaml',
+        'staging-retention-job.yaml',
+      ];
+      for (const file of files) {
+        const p = path.join(tmpDir, 'deploy/cloudrun', file);
+        let content = fs.readFileSync(p, 'utf8');
+        content = content
+          .replace(/# run\.googleapis\.com\/cloudsql-instances: STAGING_PROJECT_ID:asia-southeast1:STAGING_CLOUD_SQL_INSTANCE/g, 'run.googleapis.com/cloudsql-instances: aixshop-staging-001:asia-southeast1:aixshop-staging-pg')
+          .replace(/STAGING_PROJECT_ID/g, 'aixshop-staging-001')
+          .replace(/STAGING_IMAGE_DIGEST/g, digest)
+          .replace(/REPLACE_WITH_PINNED_SECRET_VERSION/g, '"2"')
+          .replace(/REPLACE_WITH_STAGING_HTTPS_DOMAIN/g, 'staging.aixshop.example')
+          .replace(/REPLACE_WITH_STRIPE_TEST_PRICE_STARTER/g, 'price_test_starter_01')
+          .replace(/REPLACE_WITH_STRIPE_TEST_PRICE_GROWTH/g, 'price_test_growth_01')
+          .replace(/REPLACE_WITH_STRIPE_TEST_PRICE_ENTERPRISE/g, 'price_test_enterprise_01')
+          .replace(/REPLACE_WITH_STAGING_SMTP_HOST/g, 'smtp.resend.com')
+          .replace(/REPLACE_WITH_STAGING_SENDER_DOMAIN/g, 'mail-staging.aixshop.example');
+        fs.writeFileSync(p, content, 'utf8');
+      }
+
+      const result = validateStagingCloudRunManifests({ rootDir: tmpDir });
+      assert.equal(result.valid, true, `Expected resolved staging manifests to pass, errors: ${result.errors.join('; ')}`);
+      assert.equal(result.errors.length, 0);
+      assert.equal(result.warnings.length, 0);
+      assert.equal(result.files.length, 4);
+      assert.equal(result.templateStatus, 'TEMPLATE VALID');
+      assert.equal(result.deploymentStatus, 'NO PLACEHOLDERS (VERIFY IN GCP)');
+      assert.equal(result.deployable, true);
+      assert.deepEqual(result.placeholders, []);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
