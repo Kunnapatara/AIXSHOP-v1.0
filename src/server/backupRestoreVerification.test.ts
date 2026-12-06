@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   checkMigrationStatus,
   computeMigrationChecksum,
@@ -329,6 +329,491 @@ exit 0
       const sentSql = fs.readFileSync(capturedSqlPath, 'utf8');
       assert.match(sentSql, /v_migration_count < 21 OR NOT v_has_latest/);
       assert.match(sentSql, /021_email_verification_and_compliance_events\.sql/);
+    });
+
+    test('backup-postgres.sh passes sanitized URI without password to pg_dump, creates 0600 PGPASSFILE without PGPASSWORD, and deletes PGPASSFILE after success', () => {
+      const binDir = path.join(tmpDir, 'bin');
+      const outDir = path.join(tmpDir, 'backups');
+      const captureFile = path.join(tmpDir, 'pg_dump_capture.json');
+      fs.mkdirSync(binDir);
+
+      createExecutable(
+        path.join(binDir, 'pg_dump'),
+        `#!/usr/bin/env bash
+set -euo pipefail
+MODE="$(stat -c '%a' "\${PGPASSFILE:-}" 2>/dev/null || stat -f '%Lp' "\${PGPASSFILE:-}")"
+PGPASS_CONTENT="$(cat "\${PGPASSFILE:-}")"
+FILE_ARG=""
+ARGS_OUT=""
+for arg in "$@"; do
+  ARGS_OUT+="\${arg}"$'\\n'
+  case "$arg" in
+    --file=*) FILE_ARG="\${arg#--file=}" ;;
+  esac
+done
+printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nPGDATABASE_URL_SET=%s\\nCONTENT:%s\\n' \\
+  "$ARGS_OUT" "\${PGPASSFILE:-}" "$MODE" "\${PGPASSWORD+yes}" "\${DATABASE_URL+yes}" "$PGPASS_CONTENT" > "${captureFile}"
+printf 'PGDMP_OK\\n' > "$FILE_ARG"
+`
+      );
+
+      const secret = 's3cr3tBackupPass99';
+      const res = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          DATABASE_URL: `postgresql://backup_user:${secret}@127.0.0.1:5433/aixshop_test?sslmode=require`,
+        },
+        encoding: 'utf8',
+      });
+
+      assert.equal(res.status, 0, res.stderr);
+      const captured = fs.readFileSync(captureFile, 'utf8');
+      assert.match(captured, /postgresql:\/\/backup_user@127\.0\.0\.1:5433\/aixshop_test\?sslmode=require/);
+      assert.equal(captured.includes(secret), true, 'Expected password inside captured PGPASSFILE content');
+      const argsSection = captured.split('END_ARGS')[0];
+      assert.equal(argsSection.includes(secret), false, 'Password must NEVER appear in pg_dump argv');
+      assert.match(captured, /MODE=600\n/);
+      assert.match(captured, /PGPASSWORD_SET=\n/);
+      assert.match(captured, /PGDATABASE_URL_SET=\n/);
+      assert.match(captured, /CONTENT:127\.0\.0\.1:5433:aixshop_test:backup_user:s3cr3tBackupPass99\n/);
+
+      // Ensure zero secrets in stdout/stderr and zero leftover pgpass files
+      assert.equal(res.stdout.includes(secret), false);
+      assert.equal(res.stderr.includes(secret), false);
+      const leftovers = fs.readdirSync(tmpDir).filter((f) => f.startsWith('aixshop_pgpass.'));
+      assert.deepEqual(leftovers, [], 'Temp PGPASSFILE must be deleted after backup completes');
+    });
+
+    test('restore-verify-postgres.sh passes sanitized URI without password to both pg_restore and psql, uses 0600 PGPASSFILE, and cleans up on exit', () => {
+      const binDir = path.join(tmpDir, 'bin');
+      const captureRestore = path.join(tmpDir, 'pg_restore_capture.txt');
+      const capturePsql = path.join(tmpDir, 'psql_capture.txt');
+      fs.mkdirSync(binDir);
+
+      const dumpPath = path.join(tmpDir, 'backup.dump');
+      fs.writeFileSync(dumpPath, 'synthetic archive');
+      const shaOut = spawnSync('sha256sum', [dumpPath], { encoding: 'utf8' });
+      assert.equal(shaOut.status, 0);
+      fs.writeFileSync(`${dumpPath}.sha256`, shaOut.stdout);
+
+      createExecutable(
+        path.join(binDir, 'pg_restore'),
+        `#!/usr/bin/env bash
+set -euo pipefail
+MODE="$(stat -c '%a' "\${PGPASSFILE:-}" 2>/dev/null || stat -f '%Lp' "\${PGPASSFILE:-}")"
+PGPASS_CONTENT="$(cat "\${PGPASSFILE:-}")"
+ARGS_OUT=""
+for arg in "$@"; do ARGS_OUT+="\${arg}"$'\\n'; done
+printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nSCRATCH_SET=%s\\nDBURL_SET=%s\\nCONTENT:%s\\n' \\
+  "$ARGS_OUT" "\${PGPASSFILE:-}" "$MODE" "\${PGPASSWORD+yes}" "\${SCRATCH_DATABASE_URL+yes}" "\${DATABASE_URL+yes}" "$PGPASS_CONTENT" > "${captureRestore}"
+`
+      );
+      createExecutable(
+        path.join(binDir, 'psql'),
+        `#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+MODE="$(stat -c '%a' "\${PGPASSFILE:-}" 2>/dev/null || stat -f '%Lp' "\${PGPASSFILE:-}")"
+PGPASS_CONTENT="$(cat "\${PGPASSFILE:-}")"
+ARGS_OUT=""
+for arg in "$@"; do ARGS_OUT+="\${arg}"$'\\n'; done
+printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nSCRATCH_SET=%s\\nDBURL_SET=%s\\nCONTENT:%s\\n' \\
+  "$ARGS_OUT" "\${PGPASSFILE:-}" "$MODE" "\${PGPASSWORD+yes}" "\${SCRATCH_DATABASE_URL+yes}" "\${DATABASE_URL+yes}" "$PGPASS_CONTENT" > "${capturePsql}"
+`
+      );
+
+      const secret = 'ScratchOnlySecret42';
+      const res = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          CONFIRM_SCRATCH_RESTORE: 'true',
+          DATABASE_URL: 'postgresql://app:other_secret@prod-db.internal:5432/aixshop_prod',
+          SCRATCH_DATABASE_URL: `postgresql://restore_user:${secret}@127.0.0.1:5433/aixshop_scratch_verify?sslmode=verify-full`,
+        },
+        encoding: 'utf8',
+      });
+
+      assert.equal(res.status, 0, res.stderr);
+      for (const file of [captureRestore, capturePsql]) {
+        const cap = fs.readFileSync(file, 'utf8');
+        const argsSection = cap.split('END_ARGS')[0];
+        assert.equal(argsSection.includes(secret), false, `Password leaked in CLI args (${file})`);
+        assert.match(argsSection, /postgresql:\/\/restore_user@127\.0\.0\.1:5433\/aixshop_scratch_verify\?sslmode=verify-full/);
+        assert.match(cap, /MODE=600\n/);
+        assert.match(cap, /PGPASSWORD_SET=\n/);
+        assert.match(cap, /SCRATCH_SET=\n/);
+        assert.match(cap, /DBURL_SET=\n/);
+        assert.match(cap, /CONTENT:127\.0\.0\.1:5433:aixshop_scratch_verify:restore_user:ScratchOnlySecret42\n/);
+      }
+
+      assert.equal(res.stdout.includes(secret), false);
+      assert.equal(res.stderr.includes(secret), false);
+      const leftovers = fs.readdirSync(tmpDir).filter((f) => f.startsWith('aixshop_pgpass.'));
+      assert.deepEqual(leftovers, [], 'Temp PGPASSFILE must be deleted after restore completes');
+    });
+
+    test('temporary PGPASSFILE is always removed on error (pg_dump fail, sha256 fail, pg_restore fail, psql fail) and SIGTERM', async () => {
+      const binDir = path.join(tmpDir, 'bin');
+      const outDir = path.join(tmpDir, 'backups');
+      fs.mkdirSync(binDir);
+
+      // 1. pg_dump failure removes temp PGPASSFILE
+      const seenPassfileMarker = path.join(tmpDir, 'seen_pgpass_path');
+      createExecutable(
+        path.join(binDir, 'pg_dump'),
+        `#!/usr/bin/env bash
+printf '%s' "\${PGPASSFILE:-}" > "${seenPassfileMarker}"
+exit 4
+`
+      );
+      const failDump = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          DATABASE_URL: 'postgresql://u:FailSecret1@localhost:5432/aixshop_test',
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(failDump.status, 4);
+      const createdInBackup = fs.readFileSync(seenPassfileMarker, 'utf8');
+      assert.ok(createdInBackup.includes('aixshop_pgpass.'));
+      assert.equal(fs.existsSync(createdInBackup), false, 'Temp PGPASSFILE must be removed on pg_dump failure');
+      assert.equal(failDump.stderr.includes('FailSecret1'), false);
+
+      // Prepare valid dump + bad/good sha256 for restore tests
+      const dumpPath = path.join(tmpDir, 'err.dump');
+      fs.writeFileSync(dumpPath, 'dump bytes');
+      const badSha = `${dumpPath}.sha256`;
+      fs.writeFileSync(badSha, `${'0'.repeat(64)}  ${dumpPath}\n`);
+
+      // 2. Corrupted .sha256 leaves zero PGPASSFILEs
+      createExecutable(path.join(binDir, 'pg_restore'), '#!/usr/bin/env bash\nexit 0\n');
+      createExecutable(path.join(binDir, 'psql'), '#!/usr/bin/env bash\nexit 0\n');
+      const failSha = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          CONFIRM_SCRATCH_RESTORE: 'true',
+          SCRATCH_DATABASE_URL: 'postgresql://u:FailSecret2@localhost:5432/aixshop_scratch',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(failSha.status, 0);
+      assert.deepEqual(fs.readdirSync(tmpDir).filter((f) => f.startsWith('aixshop_pgpass.')), []);
+
+      // Fix checksum for pg_restore & psql error tests
+      const shaOut = spawnSync('sha256sum', [dumpPath], { encoding: 'utf8' });
+      fs.writeFileSync(badSha, shaOut.stdout);
+
+      // 3. pg_restore failure cleans up PGPASSFILE
+      const seenRestorePassfile = path.join(tmpDir, 'seen_restore_pgpass');
+      createExecutable(
+        path.join(binDir, 'pg_restore'),
+        `#!/usr/bin/env bash
+printf '%s' "\${PGPASSFILE:-}" > "${seenRestorePassfile}"
+exit 5
+`
+      );
+      const failRestore = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          CONFIRM_SCRATCH_RESTORE: 'true',
+          SCRATCH_DATABASE_URL: 'postgresql://u:FailSecret3@localhost:5432/aixshop_scratch',
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(failRestore.status, 5);
+      const createdInRestoreFail = fs.readFileSync(seenRestorePassfile, 'utf8');
+      assert.ok(createdInRestoreFail.includes('aixshop_pgpass.'));
+      assert.equal(fs.existsSync(createdInRestoreFail), false);
+
+      // 4. psql failure cleans up PGPASSFILE
+      createExecutable(path.join(binDir, 'pg_restore'), '#!/usr/bin/env bash\nexit 0\n');
+      const seenPsqlPassfile = path.join(tmpDir, 'seen_psql_pgpass');
+      createExecutable(
+        path.join(binDir, 'psql'),
+        `#!/usr/bin/env bash
+cat >/dev/null
+printf '%s' "\${PGPASSFILE:-}" > "${seenPsqlPassfile}"
+exit 6
+`
+      );
+      const failPsql = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          CONFIRM_SCRATCH_RESTORE: 'true',
+          SCRATCH_DATABASE_URL: 'postgresql://u:FailSecret4@localhost:5432/aixshop_scratch',
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(failPsql.status, 6);
+      const createdInPsqlFail = fs.readFileSync(seenPsqlPassfile, 'utf8');
+      assert.ok(createdInPsqlFail.includes('aixshop_pgpass.'));
+      assert.equal(fs.existsSync(createdInPsqlFail), false);
+
+      // 5. SIGTERM during long-running pg_dump triggers trap cleanup
+      const startedMarker = path.join(tmpDir, 'sigterm_started');
+      const sigtermPassfile = path.join(tmpDir, 'sigterm_pgpass_path');
+      createExecutable(
+        path.join(binDir, 'pg_dump'),
+        `#!/usr/bin/env bash
+printf '%s' "\${PGPASSFILE:-}" > "${sigtermPassfile}"
+touch "${startedMarker}"
+sleep 10
+`
+      );
+      const child = spawn('bash', [BACKUP_SCRIPT, outDir], {
+        detached: true,
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          DATABASE_URL: 'postgresql://u:TermSecret5@localhost:5432/aixshop_test',
+        },
+      });
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setInterval(() => {
+          if (fs.existsSync(startedMarker) && child.pid) {
+            clearInterval(timer);
+            process.kill(-child.pid, 'SIGTERM');
+          }
+        }, 20);
+        child.on('error', (err) => {
+          clearInterval(timer);
+          reject(err);
+        });
+        child.on('exit', (code) => {
+          clearInterval(timer);
+          resolve(code);
+        });
+      });
+      assert.notEqual(exitCode, 0);
+      const termPath = fs.readFileSync(sigtermPassfile, 'utf8');
+      assert.ok(termPath.includes('aixshop_pgpass.'));
+      assert.equal(fs.existsSync(termPath), false, 'Temp PGPASSFILE must be removed on SIGTERM');
+    });
+
+    test('URL-encoded credentials and special characters (:, \\, @, $, quotes, space, %s) are decoded and escaped accurately in PGPASSFILE without leaking', () => {
+      const binDir = path.join(tmpDir, 'bin');
+      const outDir = path.join(tmpDir, 'backups');
+      const captureFile = path.join(tmpDir, 'special_capture.txt');
+      const capturedPgpass = path.join(tmpDir, 'special_pgpass.txt');
+      fs.mkdirSync(binDir);
+
+      createExecutable(
+        path.join(binDir, 'pg_dump'),
+        `#!/usr/bin/env bash
+set -euo pipefail
+FILE_ARG=""
+ARGS_OUT=""
+for arg in "$@"; do
+  ARGS_OUT+="\${arg}"$'\\n'
+  case "$arg" in
+    --file=*) FILE_ARG="\${arg#--file=}" ;;
+  esac
+done
+cp "\${PGPASSFILE:-}" "${capturedPgpass}"
+printf 'ARGS:%sEND_ARGS\\n' "$ARGS_OUT" > "${captureFile}"
+printf 'OK\\n' > "$FILE_ARG"
+`
+      );
+
+      // Decoded username: app@user
+      // Decoded password: p@ss:w/ord%123# \$'"%s +end
+      // Expected .pgpass escaped password (backslash -> \\, colon -> \:): p@ss\:w/ord%123# \\$'"%s +end
+      const encodedUser = 'app%40user';
+      const encodedPass = 'p%40ss%3Aw%2Ford%25123%23%20%5C%24%27%22%25s%20+end';
+      const res = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          USER: 'SHOULD_NOT_EXPAND',
+          DATABASE_URL: `postgres://${encodedUser}:${encodedPass}@db.internal:5432/aixshop_test`,
+        },
+        encoding: 'utf8',
+      });
+
+      assert.equal(res.status, 0, res.stderr);
+      const cap = fs.readFileSync(captureFile, 'utf8');
+      const argsPart = cap.split('END_ARGS')[0];
+      const pgpassPart = fs.readFileSync(capturedPgpass, 'utf8');
+
+      assert.match(argsPart, /postgres:\/\/app%40user@db\.internal:5432\/aixshop_test/);
+      assert.equal(argsPart.includes(encodedPass), false);
+      assert.equal(argsPart.includes('p@ss'), false);
+      assert.equal(pgpassPart, 'db.internal:5432:aixshop_test:app@user:p@ss\\:w/ord%123# \\\\$\'"%s +end\n');
+    });
+
+    test('SSL parameters, Cloud SQL Unix socket paths, IPv6 hosts, and ?password= query credentials are handled safely', () => {
+      const binDir = path.join(tmpDir, 'bin');
+      const outDir = path.join(tmpDir, 'backups');
+      const captureFile = path.join(tmpDir, 'conn_capture.txt');
+      const capturedPgpass = path.join(tmpDir, 'conn_pgpass.txt');
+      fs.mkdirSync(binDir);
+
+      createExecutable(
+        path.join(binDir, 'pg_dump'),
+        `#!/usr/bin/env bash
+set -euo pipefail
+FILE_ARG=""
+ARGS_OUT=""
+for arg in "$@"; do
+  ARGS_OUT+="\${arg}"$'\\n'
+  case "$arg" in
+    --file=*) FILE_ARG="\${arg#--file=}" ;;
+  esac
+done
+cp "\${PGPASSFILE:-}" "${capturedPgpass}"
+printf 'ARGS:%sEND_ARGS\\nPGSSLMODE=%s\\nPGSSLROOTCERT=%s\\n' \\
+  "$ARGS_OUT" "\${PGSSLMODE:-}" "\${PGSSLROOTCERT:-}" > "${captureFile}"
+printf 'OK\\n' > "$FILE_ARG"
+`
+      );
+
+      // Case 1: Cloud SQL Unix socket + SSL query & env vars
+      const cloudSqlRes = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          PGSSLMODE: 'verify-full',
+          PGSSLROOTCERT: '/tmp/custom-ca.pem',
+          DATABASE_URL:
+            'postgresql://aixshop_app:Sock%3APass%5C1@localhost/aixshop_staging?host=/cloudsql/myproj:asia-southeast1:inst1&sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem',
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(cloudSqlRes.status, 0, cloudSqlRes.stderr);
+      const cap1 = fs.readFileSync(captureFile, 'utf8');
+      assert.match(
+        cap1.split('END_ARGS')[0],
+        /postgresql:\/\/aixshop_app@localhost\/aixshop_staging\?host=\/cloudsql\/myproj:asia-southeast1:inst1&sslmode=verify-full&sslrootcert=\/etc\/ssl\/ca\.pem/
+      );
+      assert.match(cap1, /PGSSLMODE=verify-full\n/);
+      assert.match(cap1, /PGSSLROOTCERT=\/tmp\/custom-ca\.pem\n/);
+      const pgpass1 = fs.readFileSync(capturedPgpass, 'utf8');
+      assert.equal(
+        pgpass1,
+        '/cloudsql/myproj\\:asia-southeast1\\:inst1:5432:aixshop_staging:aixshop_app:Sock\\:Pass\\\\1\n' +
+          'localhost:5432:aixshop_staging:aixshop_app:Sock\\:Pass\\\\1\n'
+      );
+
+      // Case 2: IPv6 host + ?password= query param stripped from sanitized URI
+      const ipv6Res = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          DATABASE_URL: 'postgresql://postgres@[::1]:5434/aixshop_test?sslmode=require&password=Query%3ASecret',
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(ipv6Res.status, 0, ipv6Res.stderr);
+      const cap2 = fs.readFileSync(captureFile, 'utf8');
+      assert.match(cap2.split('END_ARGS')[0], /postgresql:\/\/postgres@\[::1\]:5434\/aixshop_test\?sslmode=require/);
+      assert.equal(cap2.split('END_ARGS')[0].includes('Query'), false);
+      const pgpass2 = fs.readFileSync(capturedPgpass, 'utf8');
+      assert.equal(pgpass2, '\\:\\:1:5434:aixshop_test:postgres:Query\\:Secret\n');
+    });
+
+    test('unsupported or unsafe connection URI formats fail closed without calling pg_dump/pg_restore or leaking secrets', () => {
+      const binDir = path.join(tmpDir, 'bin');
+      const invokedMarker = path.join(tmpDir, 'should_not_run');
+      fs.mkdirSync(binDir);
+      createExecutable(path.join(binDir, 'pg_dump'), `#!/usr/bin/env bash\ntouch "${invokedMarker}"\nexit 0\n`);
+      createExecutable(path.join(binDir, 'pg_restore'), `#!/usr/bin/env bash\ntouch "${invokedMarker}"\nexit 0\n`);
+      createExecutable(path.join(binDir, 'psql'), `#!/usr/bin/env bash\ntouch "${invokedMarker}"\nexit 0\n`);
+
+      const dumpPath = path.join(tmpDir, 'safe.dump');
+      fs.writeFileSync(dumpPath, 'bytes');
+      const shaOut = spawnSync('sha256sum', [dumpPath], { encoding: 'utf8' });
+      fs.writeFileSync(`${dumpPath}.sha256`, shaOut.stdout);
+
+      const unsafeInputs = [
+        'mysql://u:LEAK_SECRET_99@localhost/aixshop_scratch',
+        'host=localhost dbname=aixshop_scratch user=u password=LEAK_SECRET_99',
+        'postgresql://u:LEAK_SECRET_99%0A@localhost/aixshop_scratch',
+        'postgresql://u:LEAK_SECRET_99%ZZ@localhost/aixshop_scratch',
+        'postgresql://u:LEAK_SECRET_99#frag@localhost/aixshop_scratch',
+        'postgresql://u:LEAK_SECRET_99@localhost/aixshop_scratch?password=LEAK_SECRET_99',
+        'postgresql://:LEAK_SECRET_99@localhost/aixshop_scratch',
+        'postgresql://u:LEAK_SECRET_99@localhost:notaport/aixshop_scratch',
+        'postgresql://u:LEAK_SECRET_99@localhost/aixshop_scratch?passfile=/tmp/other',
+      ];
+
+      for (const badUrl of unsafeInputs) {
+        const bRes = spawnSync('bash', [BACKUP_SCRIPT, tmpDir], {
+          env: {
+            PATH: `${binDir}:/usr/bin:/bin`,
+            TMPDIR: tmpDir,
+            DATABASE_URL: badUrl,
+          },
+          encoding: 'utf8',
+        });
+        assert.notEqual(bRes.status, 0, `backup-postgres.sh should reject malformed URI: ${badUrl}`);
+        assert.equal(bRes.stdout.includes('LEAK_SECRET_99'), false);
+        assert.equal(bRes.stderr.includes('LEAK_SECRET_99'), false);
+
+        const rRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+          env: {
+            PATH: `${binDir}:/usr/bin:/bin`,
+            TMPDIR: tmpDir,
+            CONFIRM_SCRATCH_RESTORE: 'true',
+            SCRATCH_DATABASE_URL: badUrl,
+          },
+          encoding: 'utf8',
+        });
+        assert.notEqual(rRes.status, 0, `restore-verify-postgres.sh should reject malformed URI: ${badUrl}`);
+        assert.equal(rRes.stdout.includes('LEAK_SECRET_99'), false);
+        assert.equal(rRes.stderr.includes('LEAK_SECRET_99'), false);
+      }
+
+      assert.equal(fs.existsSync(invokedMarker), false, 'PG tools must NEVER execute on malformed URIs');
+      assert.deepEqual(fs.readdirSync(tmpDir).filter((f) => f.startsWith('aixshop_pgpass.')), []);
+    });
+
+    test('passwordless URI preserves caller PGPASSFILE without creating temporary password file', () => {
+      const binDir = path.join(tmpDir, 'bin');
+      const outDir = path.join(tmpDir, 'backups');
+      const callerPgpass = path.join(tmpDir, 'caller.pgpass');
+      const captureFile = path.join(tmpDir, 'nopass_capture.txt');
+      fs.mkdirSync(binDir);
+      fs.writeFileSync(callerPgpass, 'localhost:5432:aixshop_test:u:ext\n', { mode: 0o600 });
+
+      createExecutable(
+        path.join(binDir, 'pg_dump'),
+        `#!/usr/bin/env bash
+set -euo pipefail
+FILE_ARG=""
+ARGS_OUT=""
+for arg in "$@"; do
+  ARGS_OUT+="\${arg}"$'\\n'
+  case "$arg" in
+    --file=*) FILE_ARG="\${arg#--file=}" ;;
+  esac
+done
+printf 'ARGS:%sEND_ARGS\\nPGPASSFILE=%s\\n' "$ARGS_OUT" "\${PGPASSFILE:-}" > "${captureFile}"
+printf 'OK\\n' > "$FILE_ARG"
+`
+      );
+
+      const res = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          PGPASSFILE: callerPgpass,
+          DATABASE_URL: 'postgresql://u@localhost:5432/aixshop_test?sslmode=disable',
+        },
+        encoding: 'utf8',
+      });
+
+      assert.equal(res.status, 0, res.stderr);
+      const cap = fs.readFileSync(captureFile, 'utf8');
+      assert.match(cap, /postgresql:\/\/u@localhost:5432\/aixshop_test\?sslmode=disable/);
+      assert.match(cap, new RegExp(`PGPASSFILE=${callerPgpass.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`));
+      assert.equal(fs.existsSync(callerPgpass), true, 'Caller PGPASSFILE must NOT be deleted');
+      assert.deepEqual(fs.readdirSync(tmpDir).filter((f) => f.startsWith('aixshop_pgpass.')), []);
     });
   });
 
