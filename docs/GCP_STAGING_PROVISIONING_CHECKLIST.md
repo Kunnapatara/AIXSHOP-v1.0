@@ -1,8 +1,8 @@
 # AIXSHOP v1.0 — GCP Staging Provisioning Checklist
 
-- **Baseline Commit:** `68dfd247feb5692d36cb0bccefc48da265e4e382` (GitHub CI Run #75 `47525092525` — `4/4` jobs `success`)
+- **Baseline Commit:** `f560c21c6e763a21c11cfddc43b5673e12786129` (pushed to GitHub; GitHub Actions Run #76 passed `4/4` jobs)
 - **Target Region:** `asia-southeast1` (Singapore)
-- **Status:** **TEMPLATE READY / NOT EXECUTED** — Do **not** run any `CREATE/UPDATE` commands without explicit Owner approval, real Staging GCP Project/Billing inputs, and verified non-production values. Never use Production secrets, Production service accounts, or `:latest` aliases in Staging.
+- **Provisioning & Deployment Status:** **NOT PROVISIONED / NOT DEPLOYED** — GCP Staging has **not** been provisioned and GCP Staging has **not** been deployed. Template ready only; do **not** run any `CREATE/UPDATE` commands without explicit Owner approval, real Staging GCP Project/Billing inputs, and verified non-production values. Never use Production secrets, Production service accounts, or `:latest` aliases in Staging.
 
 > **Command Classification Convention:** Every step explicitly separates **`READ-ONLY`** verification commands from **`CREATE / UPDATE`** mutating commands. Always replace `<PLACEHOLDER>` tokens with Staging-only values; never pass plaintext secrets via command-line arguments in committed files or shell history (`--data-file=-` reads from stdin).
 
@@ -485,28 +485,80 @@ gcloud logging read \
 
 ## Step 16 — Run Backup / Restore Scratch Drill
 
-*(Run against an isolated scratch PostgreSQL instance only — NEVER Staging or Production `DATABASE_URL`.)*
+*(Run against an isolated scratch PostgreSQL instance only — **NEVER** restore into Production or Staging, and **NEVER** use Production credentials as scratch credentials. Because GCP Staging has not been provisioned or deployed yet, this drill has not been executed against a live Staging Cloud SQL instance.)*
 
-### `CREATE / UPDATE` Backup Snapshot + Scratch Restore Drill
+### Credential & Shell Safety Rules
+- **Never** write real passwords, tokens, or connection strings into documentation, scripts, or CLI flags.
+- **Never** pass database passwords directly in command-line arguments or inline prefixes that get recorded in shell history.
+- **Never** enable shell tracing (`set -x`) while handling credentials (keep `set +x` active), and **never** `echo`/`printf` secret values.
+- Use `read -rsp` to enter passwords interactively, `export` them strictly as environment variables for the target step, and `unset` all temporary credential variables immediately after use (including on failure via a `trap`).
+- If a password contains URL-reserved characters (`@`, `:`, `/`, `#`, `%`, etc.), URL-encode it before building the PostgreSQL URI.
+
+### `CREATE / UPDATE` Backup Snapshot + Mandatory Checksum Precheck + Scratch Restore Drill
 ```bash
-# 1. Trigger on-demand Cloud SQL backup in Staging
+# Safety baseline: disable shell tracing and ensure temporary credentials are always cleared on exit
+set +x
+trap 'unset STAGING_DB_PASSWORD SCRATCH_DB_PASSWORD DATABASE_URL DATABASE_SSL SCRATCH_DATABASE_URL CONFIRM_SCRATCH_RESTORE' EXIT
+
+# 1. Trigger on-demand Cloud SQL backup in Staging (after Staging Cloud SQL is provisioned)
 gcloud sql backups create \
   --project="<STAGING_PROJECT_ID>" \
   --instance="<STAGING_CLOUD_SQL_INSTANCE>"
 
-# 2. Create logical dump & SHA-256 checksum (via Cloud SQL proxy URL)
-DATABASE_URL="postgresql://aixshop_app:<PASSWORD>@127.0.0.1:5432/aixshop_staging" \
-  ./scripts/ops/backup-postgres.sh ./tmp_backups
+# 2. Prompt interactively for Staging DB password and export DATABASE_URL (via Cloud SQL Auth Proxy)
+read -rsp "Enter Staging DB password for aixshop_app (input hidden): " STAGING_DB_PASSWORD
+echo
+export DATABASE_URL="postgresql://aixshop_app:${STAGING_DB_PASSWORD}@127.0.0.1:5432/aixshop_staging"
+unset STAGING_DB_PASSWORD
 
-# 3. Restore ONLY into an isolated scratch PostgreSQL database
-CONFIRM_SCRATCH_RESTORE="true" \
-SCRATCH_DATABASE_URL="postgresql://postgres:<SCRATCH_PASS>@127.0.0.1:5433/aixshop_scratch_restore" \
-  ./scripts/ops/restore-verify-postgres.sh ./tmp_backups/<DUMP_FILE>.dump
+./scripts/ops/backup-postgres.sh ./tmp_backups
+unset DATABASE_URL
 
-# 4. Verify migration checksums against scratch DB
-DATABASE_URL="postgresql://postgres:<SCRATCH_PASS>@127.0.0.1:5433/aixshop_scratch_restore" \
-DATABASE_SSL="false" \
-  npm run db:status
+# 3. MANDATORY SHA-256 verification BEFORE invoking restore-verify-postgres.sh
+#    (restore-verify-postgres.sh only verifies the sidecar if present and would otherwise proceed,
+#     so this external precheck MUST pass first; run from the same working directory used above.)
+DUMP_FILE="./tmp_backups/<DUMP_FILE>.dump"
+SHA_FILE="${DUMP_FILE}.sha256"
+
+if [ ! -f "$DUMP_FILE" ]; then
+  echo "[ERROR] Dump file not found: ${DUMP_FILE}. Aborting." >&2
+  exit 1
+fi
+if [ ! -s "$SHA_FILE" ]; then
+  echo "[ERROR] Missing or empty SHA-256 sidecar: ${SHA_FILE}. Aborting restore." >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum -c "$SHA_FILE"
+elif command -v shasum >/dev/null 2>&1; then
+  shasum -a 256 -c "$SHA_FILE"
+else
+  echo "[ERROR] Neither sha256sum nor shasum is installed. Aborting restore." >&2
+  exit 1
+fi
+
+# 4. Prompt interactively for isolated scratch DB password and run scratch-only restore drill
+#    Safeguards enforced by scripts/ops/restore-verify-postgres.sh:
+#      - Refuses execution if NODE_ENV=production
+#      - Requires CONFIRM_SCRATCH_RESTORE=true
+#      - Refuses SCRATCH_DATABASE_URL equal to DATABASE_URL or containing prod/production/live/primary
+#      - Requires scratch DB name to contain scratch, restore_verify, drill, or test
+read -rsp "Enter isolated scratch PostgreSQL password (input hidden): " SCRATCH_DB_PASSWORD
+echo
+export CONFIRM_SCRATCH_RESTORE="true"
+export SCRATCH_DATABASE_URL="postgresql://postgres:${SCRATCH_DB_PASSWORD}@127.0.0.1:5433/aixshop_scratch_restore"
+unset SCRATCH_DB_PASSWORD
+
+./scripts/ops/restore-verify-postgres.sh "$DUMP_FILE"
+
+# 5. Verify migrations (001-021) and checksums against the isolated scratch DB via npm run db:status
+#    (`package.json` maps "db:status" -> "tsx src/server/db/migrate.ts --status")
+export DATABASE_URL="$SCRATCH_DATABASE_URL"
+export DATABASE_SSL="false"
+npm run db:status
+
+# Clear all temporary credential variables immediately after verification
+unset DATABASE_URL DATABASE_SSL SCRATCH_DATABASE_URL CONFIRM_SCRATCH_RESTORE
 ```
 
 ### `READ-ONLY` Verification
@@ -517,7 +569,14 @@ gcloud sql backups list \
   --limit=5
 ```
 
-- **Expected Result:** `restore-verify-postgres.sh` exits `0`, `db:status` reports `Total: 21, Applied: 21, Pending: 0, IntegrityVerified: true`, and actual backup/restore elapsed time is recorded. Clean up temporary local dump files and scratch DB afterward.
+- **Expected Result & Tooling Verification Scope:**
+  - `scripts/ops/backup-postgres.sh` accepts `[output_dir]` (default `/tmp/aixshop_pg_backups`), reads `DATABASE_URL` from the environment, runs `pg_dump --format=custom --no-owner --no-privileges`, and writes `<DUMP_FILE>.sha256` when `sha256sum` or `shasum` is available.
+  - The mandatory external checksum precheck confirms `<DUMP_FILE>.sha256` exists, is non-empty, and passes `sha256sum -c` (or `shasum -a 256 -c`) before calling the restore script.
+  - `scripts/ops/restore-verify-postgres.sh` exits `0` after restoring into the isolated scratch database and asserting `schema_migrations` count `>= 21` and presence of `021_email_verification_and_compliance_events.sql` alongside core table row counts.
+  - `npm run db:status` (`tsx src/server/db/migrate.ts --status`) checks all 21 migration files (`001_initial_schema.sql` through `021_email_verification_and_compliance_events.sql`) against `schema_migrations` and prints `[AIXSHOP Migration Status] Total: 21, Applied: 21, Pending: 0, IntegrityVerified: true` followed by `[AIXSHOP Migration Status] Schema and checksums are up to date.` (exit `0`).
+  - **Known Tooling Limitations:**
+    1. `npm run db:status` prints aggregate counts (`Total: 21, Applied: 21, Pending: 0`) rather than listing all 21 individual migration filenames (`001`–`021`) in stdout, and `IntegrityVerified: true` still holds if any legacy row has a `NULL` stored checksum (which is emitted separately as `[AIXSHOP Migration Audit] Legacy NULL-checksum migrations: ...` — verify zero such audit warnings appear).
+    2. Because GCP Staging is **not** provisioned or deployed, this procedure has **not** yet been run against a live Staging Cloud SQL instance. Clean up temporary local dump files and the scratch database after executing the drill.
 
 ---
 

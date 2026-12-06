@@ -1,8 +1,8 @@
 # AIXSHOP v1.0 — Retention Cleanup Scheduler & Cloud Run Deployment Design
 
-- **Baseline Commit:** `1a4ada1d24eedc4cc01e02bdea0e71fd763c61d8`
+- **Baseline Commit:** `f560c21c6e763a21c11cfddc43b5673e12786129` (pushed to GitHub; GitHub Actions Run #76 passed `4/4` jobs)
 - **Target Method:** `DatabaseRepository.purgeExpiredEphemeralRecords` (7 ephemeral categories, bounded `ctid` deletes, preserves active, unexpired, recently used within 7-day window, and committed guest-transfer records)
-- **Production Manifest Policy:** Existing Production manifests (`deploy/cloudrun/service.yaml`, `deploy/cloudrun/migrate-job.yaml`, `deploy/cloudrun/status-job.yaml`) were **not modified**. No cloud resources were created or deployed.
+- **GCP Provisioning & Deployment Status:** GCP Staging has **not** been provisioned and GCP Staging has **not** been deployed. Production Cloud Run / Cloud Scheduler resources are also **not** active or deployed. Existing Production manifests (`deploy/cloudrun/service.yaml`, `deploy/cloudrun/migrate-job.yaml`, `deploy/cloudrun/status-job.yaml`) were **not modified**. No cloud resources have been created.
 
 ---
 
@@ -41,11 +41,11 @@ Implemented in `src/server/services/retentionService.ts`:
 
 ---
 
-## 3. Recommended Cloud Run Job & Cloud Scheduler Configuration (NOT ACTIVE / NOT DEPLOYED)
+## 3. Recommended Production Cloud Run Job & Cloud Scheduler Configuration (NOT ACTIVE / NOT DEPLOYED)
 
-> **Status:** Recommendation only. No Cloud Run Job or Cloud Scheduler trigger is currently active or deployed.
+> **Environment Scope & Status:** This section defines the **Production** reference architecture (distinct from the **Staging** architecture and `aixshop-staging-*` resources documented in Sections 5 and 6). No Production or Staging Cloud Run Job or Cloud Scheduler trigger has been provisioned, created, or deployed.
 
-### A. Recommended Cloud Run Job Specification (`aixshop-retention-cleanup`)
+### A. Recommended Production Cloud Run Job Specification (`aixshop-retention-cleanup`)
 
 Use the exact same immutable Artifact Registry digest (`@sha256:IMAGE_DIGEST`) as `aixshop-web` and the Cloud SQL Auth Proxy Unix Socket architecture (`DATABASE_SSL: "false"`):
 
@@ -81,23 +81,24 @@ Use the exact same immutable Artifact Registry digest (`@sha256:IMAGE_DIGEST`) a
 
 ---
 
-## 4. Remaining External Configuration Before Production Use
+## 4. Verified CI Status & Remaining External Configuration Before Provisioning
 
-1. Push changes and verify GitHub Actions CI passes all 4 jobs (including live PostgreSQL Test 22 and new Test 24).
-2. Obtain explicit approval to provision `aixshop-staging-retention-cleanup` + `Cloud Scheduler` in Staging GCP using `deploy/cloudrun/staging-retention-job.yaml` after substituting verified Staging values.
-3. Provision dedicated least-privilege service accounts (`aixshop-staging-retention`, `aixshop-staging-scheduler`), pin numeric Secret Manager version for `aixshop-staging-database-url`, and verify a manual Cloud Run Job execution (`gcloud run jobs execute aixshop-staging-retention-cleanup --region=asia-southeast1 --wait`) before enabling the Cloud Scheduler cron trigger.
+1. **GitHub CI Verified:** Baseline commit `f560c21c6e763a21c11cfddc43b5673e12786129` is pushed to GitHub and GitHub Actions Run #76 passed all `4/4` jobs.
+2. **Staging (Not Provisioned / Not Deployed):** Obtain explicit Owner approval to provision `aixshop-staging-retention-cleanup` + Cloud Scheduler in an isolated Staging GCP project using `deploy/cloudrun/staging-retention-job.yaml` after substituting verified Staging values. Provision dedicated least-privilege Staging service accounts (`aixshop-staging-retention`, `aixshop-staging-scheduler`), pin a numeric Secret Manager version for `aixshop-staging-database-url`, and verify a manual Cloud Run Job execution (`gcloud run jobs execute aixshop-staging-retention-cleanup --region=asia-southeast1 --wait`) before enabling the Staging Cloud Scheduler cron trigger.
+3. **Production (Separate / Not Provisioned / Not Deployed):** Production remains separate from Staging and requires explicit approval, Production service accounts (`aixshop-retention`, `aixshop-scheduler`), a Production Cloud Run Job (`aixshop-retention-cleanup`), and a pinned numeric Secret Manager version for `aixshop-database-url` before any Production rollout.
 
 ---
 
-## 5. Staging Architecture & End-to-End Component Coordination
+## 5. Staging Architecture & End-to-End Component Coordination (Template Only — Not Provisioned / Not Deployed)
 
-The Staging deployment template is defined in `deploy/cloudrun/staging-retention-job.yaml`:
+The Staging deployment template is defined in `deploy/cloudrun/staging-retention-job.yaml` (no Staging GCP resources have been created or deployed yet):
 
-- **Cloud Run Job:** `aixshop-staging-retention-cleanup` (`asia-southeast1`, `taskCount: 1`, `parallelism: 1`, `maxRetries: 0`, `timeoutSeconds: 300`, `cpu: "500m"`, `memory: "256Mi"`).
+- **Staging Cloud Run Job:** `aixshop-staging-retention-cleanup` (`asia-southeast1`, `taskCount: 1`, `parallelism: 1`, `maxRetries: 0`, `timeoutSeconds: 300`, `cpu: "500m"`, `memory: "256Mi"`).
 - **Execution Command:** `npm run retention:cleanup` (`src/server/db/purgeExpiredRecords.ts`), packaged in the shared `Dockerfile` runtime image alongside `aixshop-staging-web`, `aixshop-staging-db-migrate`, and `aixshop-staging-db-status`.
-- **Service Account & Secret Isolation:** Uses `aixshop-staging-retention@STAGING_PROJECT_ID.iam.gserviceaccount.com` with access **only** to `aixshop-staging-database-url` (explicit numeric version replacing `REPLACE_WITH_PINNED_SECRET_VERSION`).
+- **Staging Runtime Service Account & Secret Isolation:** Uses `aixshop-staging-retention` (`aixshop-staging-retention@STAGING_PROJECT_ID.iam.gserviceaccount.com`) with `roles/secretmanager.secretAccessor` granted **only** on `aixshop-staging-database-url` (explicit numeric version replacing `REPLACE_WITH_PINNED_SECRET_VERSION`).
+- **Staging Scheduler Invoker Service Account:** Uses `aixshop-staging-scheduler` (`aixshop-staging-scheduler@STAGING_PROJECT_ID.iam.gserviceaccount.com`) with `roles/run.invoker` scoped **only** to `aixshop-staging-retention-cleanup`.
 
-### How the Four Components Coordinate
+### How the Four Staging Components Coordinate (Target Design)
 
 1. **Cloud Scheduler (`0 * * * *` UTC):** Fires an OAuth-authenticated HTTPS `:run` request against Cloud Run Job `aixshop-staging-retention-cleanup` using `aixshop-staging-scheduler` (`roles/run.invoker` scoped solely to that job).
 2. **Cloud Run Job (`aixshop-staging-retention-cleanup`):** Starts a single container (`taskCount: 1`, `parallelism: 1`, `maxRetries: 0`) attached to the Staging Cloud SQL instance via Cloud SQL Auth Proxy Unix Socket (`DATABASE_SSL="false"`).
