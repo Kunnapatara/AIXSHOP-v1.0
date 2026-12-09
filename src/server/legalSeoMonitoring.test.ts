@@ -124,6 +124,7 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
     assert.match(robotsText, /Allow:\s*\/privacy/);
     assert.match(robotsText, /Allow:\s*\/terms/);
     assert.match(robotsText, /Disallow:\s*\/api\//);
+    assert.doesNotMatch(robotsText, /^Disallow:\s*\/settings/m);
 
     const sitemapRes = await fetch(`${baseUrl}/sitemap.xml`);
     assert.equal(sitemapRes.status, 200);
@@ -511,13 +512,17 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
       assert.match(prodRobots, /Allow:\s*\/privacy/);
       assert.match(prodRobots, /Allow:\s*\/terms/);
       assert.match(prodRobots, /Disallow:\s*\/api\//);
-      assert.match(prodRobots, /Disallow:\s*\/settings/);
+      assert.doesNotMatch(prodRobots, /^Disallow:\s*\/settings/m);
       assert.doesNotMatch(prodRobots, /^Disallow:\s*\/$/m);
       assert.doesNotMatch(prodRobots, /^Disallow:\s*\/privacy$/m);
       assert.doesNotMatch(prodRobots, /^Disallow:\s*\/terms$/m);
       assert.doesNotMatch(prodRobots, /^Disallow:\s*\/assets\/$/m);
       assert.match(prodRobots, /^Sitemap:\s*https:\/\/prod\.aixshop-review\.example\/sitemap\.xml$/m);
       assert.doesNotMatch(prodRobots, /evil-spoofed-host|evil-forwarded-host/i);
+
+      const staticRobots = fs.readFileSync(path.resolve(process.cwd(), 'public', 'robots.txt'), 'utf-8');
+      assert.match(staticRobots, /Disallow:\s*\/api\//);
+      assert.doesNotMatch(staticRobots, /^Disallow:\s*\/settings/m);
 
       // Missing/invalid APP_URL in production must fail safely on sitemap (503) and omit Sitemap in robots.txt
       for (const badProdUrl of ['', 'MY_APP_URL', 'http://localhost:3000', 'https://example.com']) {

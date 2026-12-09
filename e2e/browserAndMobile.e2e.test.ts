@@ -366,6 +366,9 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
       // 3. SEO, Sitemap, Draft Legal HTTP noindex, Workspace HTTP noindex & API 404 checks
       const robotsRes = await page.request.get(`${baseUrl}/robots.txt`);
       assert.equal(robotsRes.status(), 200);
+      const robotsBody = await robotsRes.text();
+      assert.match(robotsBody, /Disallow:\s*\/api\//);
+      assert.doesNotMatch(robotsBody, /^Disallow:\s*\/settings/m);
       const sitemapRes = await page.request.get(`${baseUrl}/sitemap.xml`);
       assert.equal(sitemapRes.status(), 200);
       const sitemapBody = await sitemapRes.text();

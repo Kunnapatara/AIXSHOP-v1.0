@@ -47,7 +47,7 @@ export interface HtmlSeoMetadata {
   twitterImageUrl: string | null;
 }
 
-const KNOWN_DISALLOW_PATHS = ['/api/', '/settings'];
+const KNOWN_DISALLOW_PATHS = ['/api/'];
 
 const WORKSPACE_QUERY_PAGES = new Set([
   'home',
