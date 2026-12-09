@@ -8,10 +8,13 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createApp } from './app';
 import {
   buildCanonicalUrl,
+  buildLandingSchemaOrgJsonLd,
   injectSeoMetadataIntoHtml,
   normalizeCanonicalRoutePath,
   resolveCanonicalOrigin,
   resolveHtmlSeoMetadata,
+  serializeJsonLdForHtml,
+  SITE_NAME,
 } from './seo/seoFoundation';
 import { MemoryRepository } from './db/memoryRepository';
 import { resolveNavigationPageFromLocation } from '../context/AppContext';
@@ -721,5 +724,173 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
     assert.doesNotMatch(noOriginHtml, /<link\s+rel="canonical"/i);
     assert.doesNotMatch(noOriginHtml, /property="og:image"/i);
     assert.doesNotMatch(noOriginHtml, /name="twitter:image"/i);
+  });
+
+  test('Phase 2 SEO: Public /landing emits valid Schema.org JSON-LD graph while non-landing, private, and invalid-origin routes emit none', () => {
+    const rawIndexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf-8');
+    assert.doesNotMatch(rawIndexHtml, /<script\b[^>]*type=["']application\/ld\+json["']/i);
+
+    const prodOriginResult = resolveCanonicalOrigin({
+      nodeEnv: 'production',
+      rawAppUrl: 'https://prod.aixshop-review.example///',
+      localPort: 3000,
+    });
+    assert.equal(prodOriginResult.available, true);
+    assert.equal(prodOriginResult.origin, 'https://prod.aixshop-review.example');
+
+    const extractJsonLdScripts = (html: string): string[] => {
+      const matches: string[] = [];
+      const re = /<script\b[^>]*\btype=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(html)) !== null) {
+        matches.push(match[1]);
+      }
+      return matches;
+    };
+
+    // 1. Indexable /landing variants emit exactly one valid JSON-LD script matching canonical URL & verified metadata
+    for (const landingCase of [
+      { rawPath: '/landing', rawSearch: '' },
+      { rawPath: '/landing/', rawSearch: '?utm_source=search' },
+      { rawPath: '/', rawSearch: '?page=landing' },
+    ]) {
+      const meta = resolveHtmlSeoMetadata({
+        ...landingCase,
+        isKnownRoute: true,
+        canonicalOrigin: prodOriginResult.origin,
+      });
+      assert.equal(meta.routeKey, 'landing');
+      assert.equal(meta.indexable, true);
+      assert.equal(meta.canonicalUrl, 'https://prod.aixshop-review.example/landing');
+      assert.ok(meta.jsonLd);
+
+      const html = injectSeoMetadataIntoHtml(rawIndexHtml, meta);
+      const scripts = extractJsonLdScripts(html);
+      assert.equal(scripts.length, 1, `Expected 1 JSON-LD script for ${landingCase.rawPath}${landingCase.rawSearch}`);
+
+      const parsed = JSON.parse(scripts[0]);
+      assert.equal(parsed['@context'], 'https://schema.org');
+      assert.ok(Array.isArray(parsed['@graph']));
+      assert.equal(parsed['@graph'].length, 2);
+
+      const websiteNode = parsed['@graph'].find((n: any) => n['@type'] === 'WebSite');
+      const softwareNode = parsed['@graph'].find((n: any) => n['@type'] === 'SoftwareApplication');
+      assert.deepEqual(websiteNode, {
+        '@type': 'WebSite',
+        name: SITE_NAME,
+        url: meta.canonicalUrl,
+      });
+      assert.deepEqual(softwareNode, {
+        '@type': 'SoftwareApplication',
+        name: SITE_NAME,
+        applicationCategory: 'BusinessApplication',
+        operatingSystem: 'Web',
+        description: meta.description,
+        url: meta.canonicalUrl,
+      });
+
+      // Data integrity: no fabricated org/offers/ratings
+      const rawJsonText = scripts[0];
+      assert.doesNotMatch(rawJsonText, /"Organization"|"Offer"|"aggregateRating"|"review"|"price"/);
+
+      // Re-injecting into already-injected HTML never duplicates JSON-LD
+      const reinjected = injectSeoMetadataIntoHtml(html, meta);
+      assert.equal(extractJsonLdScripts(reinjected).length, 1);
+
+      // Switching to a non-landing route strips any pre-existing JSON-LD script cleanly
+      const homeMeta = resolveHtmlSeoMetadata({
+        rawPath: '/',
+        rawSearch: '',
+        isKnownRoute: true,
+        canonicalOrigin: prodOriginResult.origin,
+      });
+      const strippedHtml = injectSeoMetadataIntoHtml(html, homeMeta);
+      assert.equal(extractJsonLdScripts(strippedHtml).length, 0);
+    }
+
+    // 2. Non-landing, root, workspace, settings, legal, auth, Shopify callback, private query, and 404 routes emit NO JSON-LD
+    const excludedCases = [
+      { rawPath: '/', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/home', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/settings', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/settings/connectors', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/privacy', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/privacy-policy', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/terms', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/terms-of-service', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/audit', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/products', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/products/prod_123', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/actions', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/ai-discovery', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/feed-readiness', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/business-profile', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/ai-visibility', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=home', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=audit', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=settings', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=privacy', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=terms', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?shopify=connected&shop=demo.myshopify.com', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?shopify_error=hmac_failed', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?checkout=success&session_id=cs_test_123', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?reset_token=tok_abc123', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?verify_email_token=tok_xyz789', isKnownRoute: true },
+      { rawPath: '/landing', rawSearch: '?shopify=connected', isKnownRoute: true },
+      { rawPath: '/landing', rawSearch: '?reset_token=tok_abc123', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=landing&verify_email_token=tok_xyz', isKnownRoute: true },
+      { rawPath: '/login', rawSearch: '', isKnownRoute: false },
+      { rawPath: '/api/auth/login', rawSearch: '', isKnownRoute: false },
+      { rawPath: '/api/shopify/callback', rawSearch: '?shop=demo.myshopify.com', isKnownRoute: false },
+      { rawPath: '/unknown-route', rawSearch: '', isKnownRoute: false },
+    ];
+    for (const excluded of excludedCases) {
+      const meta = resolveHtmlSeoMetadata({
+        ...excluded,
+        canonicalOrigin: prodOriginResult.origin,
+      });
+      assert.equal(meta.jsonLd, null, `Expected null jsonLd for ${excluded.rawPath}${excluded.rawSearch}`);
+      const html = injectSeoMetadataIntoHtml(rawIndexHtml, meta);
+      assert.equal(
+        extractJsonLdScripts(html).length,
+        0,
+        `Expected 0 JSON-LD scripts for ${excluded.rawPath}${excluded.rawSearch}`
+      );
+    }
+
+    // 3. Invalid or missing production APP_URL does not produce an untrusted canonical URL or JSON-LD
+    for (const badProdUrl of [undefined, '', 'MY_APP_URL', 'http://localhost:3000', 'https://example.com']) {
+      const originRes = resolveCanonicalOrigin({
+        nodeEnv: 'production',
+        rawAppUrl: badProdUrl,
+        localPort: 3000,
+      });
+      assert.equal(originRes.available, false);
+      assert.equal(originRes.origin, null);
+
+      const meta = resolveHtmlSeoMetadata({
+        rawPath: '/landing',
+        rawSearch: '',
+        isKnownRoute: true,
+        canonicalOrigin: originRes.origin,
+      });
+      assert.equal(meta.canonicalUrl, null);
+      assert.equal(meta.jsonLd, null);
+      const html = injectSeoMetadataIntoHtml(rawIndexHtml, meta);
+      assert.equal(extractJsonLdScripts(html).length, 0);
+      assert.doesNotMatch(html, /evil-spoofed-host|example\.com|localhost:3000/i);
+    }
+
+    // 4. Safe HTML script escaping prevents </script> termination and HTML injection while remaining valid JSON
+    const maliciousPayload = buildLandingSchemaOrgJsonLd({
+      name: 'AIXSHOP </script><script>alert(1)</script><!-- $& -->',
+      description: 'Catalog & schema check <img src=x onerror=alert(1)>',
+      canonicalUrl: 'https://prod.aixshop-review.example/landing',
+    });
+    const escaped = serializeJsonLdForHtml(maliciousPayload);
+    assert.doesNotMatch(escaped, /<\/script/i);
+    assert.doesNotMatch(escaped, /<!--/);
+    assert.doesNotMatch(escaped, /[<>]/);
+    assert.deepEqual(JSON.parse(escaped), maliciousPayload);
   });
 });

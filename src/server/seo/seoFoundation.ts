@@ -27,6 +27,26 @@ export const SITEMAP_PUBLIC_ROUTES: readonly SitemapRouteEntry[] = [
 export const SITE_NAME = 'AIXSHOP v1.0';
 export const OG_IMAGE_PATH = '/og-card.png';
 
+export interface SchemaOrgWebSiteNode {
+  '@type': 'WebSite';
+  name: string;
+  url: string;
+}
+
+export interface SchemaOrgSoftwareApplicationNode {
+  '@type': 'SoftwareApplication';
+  name: string;
+  applicationCategory: 'BusinessApplication';
+  operatingSystem: 'Web';
+  description: string;
+  url: string;
+}
+
+export interface LandingSchemaOrgJsonLd {
+  '@context': 'https://schema.org';
+  '@graph': [SchemaOrgWebSiteNode, SchemaOrgSoftwareApplicationNode];
+}
+
 export interface HtmlSeoMetadata {
   routeKey: 'home' | 'landing' | 'privacy' | 'terms' | 'settings' | 'workspace' | 'not-found';
   indexable: boolean;
@@ -45,6 +65,7 @@ export interface HtmlSeoMetadata {
   twitterTitle: string;
   twitterDescription: string;
   twitterImageUrl: string | null;
+  jsonLd: LandingSchemaOrgJsonLd | null;
 }
 
 const KNOWN_DISALLOW_PATHS = ['/api/'];
@@ -115,6 +136,49 @@ function escapeHtmlText(value: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+}
+
+/**
+ * Serializes JSON-LD safely for embedding inside an HTML `<script type="application/ld+json">`
+ * element, escaping characters that could terminate the script element or trigger HTML parsing quirks.
+ */
+export function serializeJsonLdForHtml(value: unknown): string {
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    throw new Error('Cannot serialize undefined JSON-LD payload.');
+  }
+  return serialized
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+export function buildLandingSchemaOrgJsonLd(params: {
+  name?: string;
+  description: string;
+  canonicalUrl: string;
+}): LandingSchemaOrgJsonLd {
+  const name = params.name ?? SITE_NAME;
+  return {
+    '@context': 'https://schema.org',
+    '@graph': [
+      {
+        '@type': 'WebSite',
+        name,
+        url: params.canonicalUrl,
+      },
+      {
+        '@type': 'SoftwareApplication',
+        name,
+        applicationCategory: 'BusinessApplication',
+        operatingSystem: 'Web',
+        description: params.description,
+        url: params.canonicalUrl,
+      },
+    ],
+  };
 }
 
 function resolveFallbackLocalPort(explicitPort?: number): number {
@@ -450,6 +514,15 @@ export function resolveHtmlSeoMetadata(params: {
     ? 'AIXSHOP v1.0 — AI Commerce Visibility & Product Catalog Intelligence'
     : null;
 
+  const jsonLd =
+    routeKey === 'landing' && indexable && canonicalUrl
+      ? buildLandingSchemaOrgJsonLd({
+          name: SITE_NAME,
+          description,
+          canonicalUrl,
+        })
+      : null;
+
   return {
     routeKey,
     indexable,
@@ -468,6 +541,7 @@ export function resolveHtmlSeoMetadata(params: {
     twitterTitle: title,
     twitterDescription: description,
     twitterImageUrl: ogImageUrl,
+    jsonLd,
   };
 }
 
@@ -478,6 +552,7 @@ const MANAGED_SEO_TAG_PATTERNS: readonly RegExp[] = [
   /[ \t]*<link\b[^>]*\brel=["']canonical["'][^>]*>\s*/gi,
   /[ \t]*<meta\b[^>]*\bproperty=["']og:[^"']+["'][^>]*>\s*/gi,
   /[ \t]*<meta\b[^>]*\bname=["']twitter:[^"']+["'][^>]*>\s*/gi,
+  /[ \t]*<script\b[^>]*\btype=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>\s*/gi,
 ];
 
 /**
@@ -531,6 +606,17 @@ export function injectSeoMetadataIntoHtml(rawHtml: string, metadata: HtmlSeoMeta
     );
   }
 
+  if (
+    metadata.routeKey === 'landing' &&
+    metadata.indexable &&
+    metadata.canonicalUrl &&
+    metadata.jsonLd
+  ) {
+    tagLines.push(
+      `    <script type="application/ld+json">${serializeJsonLdForHtml(metadata.jsonLd)}</script>`
+    );
+  }
+
   const block = `${tagLines.join('\n')}\n`;
 
   const referrerMatch = cleaned.match(/([ \t]*<meta\b[^>]*\bname=["']referrer["'][^>]*>\s*)/i);
@@ -540,7 +626,7 @@ export function injectSeoMetadataIntoHtml(rawHtml: string, metadata: HtmlSeoMeta
   }
 
   if (/<\/head>/i.test(cleaned)) {
-    return cleaned.replace(/<\/head>/i, `${block}  </head>`);
+    return cleaned.replace(/<\/head>/i, () => `${block}  </head>`);
   }
 
   return `${block}${cleaned}`;

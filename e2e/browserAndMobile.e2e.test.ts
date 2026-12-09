@@ -335,10 +335,25 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
         canonicals: Array.from(document.querySelectorAll('link[rel="canonical"]')).map((el) =>
           el.getAttribute('href')
         ),
+        jsonLdScripts: Array.from(
+          document.querySelectorAll('script[type="application/ld+json"]')
+        ).map((el) => el.textContent || ''),
       }));
       assert.deepEqual(landingSeoState.robots, ['index, follow']);
       assert.equal(landingSeoState.canonicals.length, 1);
       assert.ok(landingSeoState.canonicals[0]?.endsWith('/landing'));
+      assert.equal(landingSeoState.jsonLdScripts.length, 1);
+      const browserJsonLd = JSON.parse(landingSeoState.jsonLdScripts[0]);
+      assert.equal(browserJsonLd['@context'], 'https://schema.org');
+      assert.equal(browserJsonLd['@graph'].length, 2);
+      assert.equal(
+        browserJsonLd['@graph'].find((n: any) => n['@type'] === 'WebSite')?.url,
+        landingSeoState.canonicals[0]
+      );
+      assert.equal(
+        browserJsonLd['@graph'].find((n: any) => n['@type'] === 'SoftwareApplication')?.url,
+        landingSeoState.canonicals[0]
+      );
 
       const heroCta = page.getByRole('link', { name: /Start Free Store Check/i });
       await heroCta.waitFor({ state: 'visible' });
@@ -378,7 +393,11 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
       assert.doesNotMatch(sitemapBody, /\/(privacy|terms|settings|audit|products)<\/loc>/);
 
       const landingDirectRes = await page.request.get(`${baseUrl}/landing`, {
-        headers: { Accept: 'text/html' },
+        headers: {
+          Accept: 'text/html',
+          Host: 'evil-spoofed-host.example',
+          'X-Forwarded-Host': 'evil-forwarded-host.example',
+        },
       });
       assert.equal(landingDirectRes.status(), 200);
       assert.equal(landingDirectRes.headers()['x-robots-tag'], undefined);
@@ -386,6 +405,28 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
       assert.match(landingDirectHtml, /<meta name="robots" content="index, follow" \/>/);
       assert.equal((landingDirectHtml.match(/<link\s+rel="canonical"/gi) || []).length, 1);
       assert.match(landingDirectHtml, /<link rel="canonical" href="[^"]+\/landing" \/>/);
+      const landingJsonLdMatches =
+        landingDirectHtml.match(
+          /<script\b[^>]*\btype=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/gi
+        ) || [];
+      assert.equal(landingJsonLdMatches.length, 1);
+      const landingCanonicalHref =
+        landingDirectHtml.match(/<link rel="canonical" href="([^"]+)"/i)?.[1] || '';
+      const landingJsonLdRaw = landingJsonLdMatches[0]
+        .replace(/^<script\b[^>]*>/i, '')
+        .replace(/<\/script>$/i, '');
+      const landingJsonLd = JSON.parse(landingJsonLdRaw);
+      assert.equal(landingJsonLd['@context'], 'https://schema.org');
+      assert.equal(landingJsonLd['@graph'].length, 2);
+      assert.equal(
+        landingJsonLd['@graph'].find((n: any) => n['@type'] === 'WebSite')?.url,
+        landingCanonicalHref
+      );
+      assert.equal(
+        landingJsonLd['@graph'].find((n: any) => n['@type'] === 'SoftwareApplication')?.url,
+        landingCanonicalHref
+      );
+      assert.doesNotMatch(landingJsonLdRaw, /evil-spoofed-host|evil-forwarded-host/i);
 
       for (const noindexRoute of [
         '/',
@@ -409,6 +450,7 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
         const bodyHtml = await htmlRes.text();
         assert.match(bodyHtml, /<meta name="robots" content="noindex, nofollow" \/>/);
         assert.doesNotMatch(bodyHtml, /<link\s+rel="canonical"/i);
+        assert.doesNotMatch(bodyHtml, /application\/ld\+json/i);
       }
 
       const faviconRes = await page.request.get(`${baseUrl}/favicon.svg`);
@@ -424,6 +466,10 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
       });
       assert.equal(notFoundNav?.status(), 404);
       assert.equal(notFoundNav?.headers()['x-robots-tag'], 'noindex, nofollow');
+      assert.equal(
+        await page.locator('script[type="application/ld+json"]').count(),
+        0
+      );
       await page.getByText(/HTTP 404 · Page Not Found/i).waitFor({ state: 'visible' });
       await assertNoHorizontalOverflow(page, 'Desktop Custom 404');
       await page.getByRole('button', { name: /Return to Store Overview/i }).click();
