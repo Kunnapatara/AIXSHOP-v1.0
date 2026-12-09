@@ -34,6 +34,12 @@ import {
   redactMonitoringText,
   structuredLog,
 } from './services/monitoringService';
+import {
+  buildRobotsTxt,
+  buildSitemapXml,
+  buildUnavailableSitemapXml,
+  resolveCanonicalOrigin,
+} from './seo/seoFoundation';
 
 const AI_STUDIO_PREVIEW_HOSTNAME_RE = /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i;
 
@@ -267,46 +273,45 @@ export function createApp(
   app.use(blockInternalPromptArtifactsMiddleware);
 
   // SEO & Brand Assets (served directly in both API/test apps and full server mode)
-  const resolveConfiguredPublicBaseUrl = (): string | null => {
-    const raw = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-    if (!raw || raw === 'MY_APP_URL') return null;
-    try {
-      const parsed = new URL(raw);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return raw;
-      }
-    } catch {
-      return null;
+  app.get('/robots.txt', (req, res) => {
+    const localPort = typeof req.socket?.localPort === 'number' ? req.socket.localPort : undefined;
+    const canonical = resolveCanonicalOrigin({ localPort });
+    if (!canonical.available) {
+      res.setHeader('Cache-Control', 'no-store');
     }
-    return null;
-  };
-
-  app.get('/robots.txt', (_req, res) => {
-    const baseUrl = resolveConfiguredPublicBaseUrl();
-    const sitemapLine = baseUrl ? `Sitemap: ${baseUrl}/sitemap.xml\n` : '';
-    res
-      .status(200)
-      .type('text/plain; charset=utf-8')
-      .send(
-        `User-agent: *\nAllow: /\nAllow: /privacy\nAllow: /terms\nDisallow: /api/\nDisallow: /assets/aistudio/\n${sitemapLine}`
-      );
+    const body = buildRobotsTxt({
+      origin: canonical.available ? canonical.origin : null,
+      additionalDisallowPaths: ['/assets/aistudio/'],
+    });
+    res.status(200).type('text/plain; charset=utf-8').send(body);
   });
 
-  app.get('/sitemap.xml', (_req, res) => {
-    const baseUrl = resolveConfiguredPublicBaseUrl();
-    const prefix = baseUrl || '';
-    const urls = [
-      { loc: `${prefix}/`, changefreq: 'weekly', priority: '1.0' },
-      { loc: `${prefix}/privacy`, changefreq: 'monthly', priority: '0.4' },
-      { loc: `${prefix}/terms`, changefreq: 'monthly', priority: '0.4' },
-    ];
-    const body = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls
-      .map(
-        (u) =>
-          `  <url>\n    <loc>${u.loc}</loc>\n    <changefreq>${u.changefreq}</changefreq>\n    <priority>${u.priority}</priority>\n  </url>`
-      )
-      .join('\n')}\n</urlset>\n`;
-    res.status(200).type('application/xml; charset=utf-8').send(body);
+  app.get('/sitemap.xml', (req, res) => {
+    const localPort = typeof req.socket?.localPort === 'number' ? req.socket.localPort : undefined;
+    const canonical = resolveCanonicalOrigin({ localPort });
+    if (!canonical.available || !canonical.origin) {
+      return res
+        .status(503)
+        .set('Cache-Control', 'no-store')
+        .type('application/xml; charset=utf-8')
+        .send(buildUnavailableSitemapXml());
+    }
+    return res
+      .status(200)
+      .type('application/xml; charset=utf-8')
+      .send(buildSitemapXml(canonical.origin));
+  });
+
+  app.get('/og-card.png', (_req, res) => {
+    const publicOgPath = path.resolve(process.cwd(), 'public', 'og-card.png');
+    if (fs.existsSync(publicOgPath)) {
+      return res.status(200).type('image/png').sendFile(publicOgPath);
+    }
+    const distOgPath = path.resolve(process.cwd(), 'dist', 'og-card.png');
+    if (fs.existsSync(distOgPath)) {
+      return res.status(200).type('image/png').sendFile(distOgPath);
+    }
+    return res.status(404).json({ error: 'Resource not found', code: 'RESOURCE_NOT_FOUND' });
   });
 
   app.get('/favicon.svg', (_req, res) => {

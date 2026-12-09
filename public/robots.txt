@@ -1,6 +1,8 @@
 User-agent: *
 Allow: /
+Allow: /landing
 Allow: /privacy
 Allow: /terms
 Disallow: /api/
+Disallow: /settings
 Disallow: /assets/aistudio/

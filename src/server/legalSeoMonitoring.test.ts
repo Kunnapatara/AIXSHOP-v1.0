@@ -1,9 +1,18 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import test, { describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createApp } from './app';
+import {
+  buildCanonicalUrl,
+  injectSeoMetadataIntoHtml,
+  normalizeCanonicalRoutePath,
+  resolveCanonicalOrigin,
+  resolveHtmlSeoMetadata,
+} from './seo/seoFoundation';
 import { MemoryRepository } from './db/memoryRepository';
 import { resolveNavigationPageFromLocation } from '../context/AppContext';
 import { AppContext, AppContextType } from '../context/AppContext';
@@ -384,5 +393,209 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
     });
     assert.equal(invalidRes.sent, false);
     assert.equal(invalidRes.reason, 'invalid_webhook_url');
+  });
+
+  test('Phase 1 SEO: Canonical origin resolution enforces production HTTPS validation and ignores untrusted Host headers', () => {
+    // Production rejects missing, placeholder, HTTP, localhost, credentials, and query/hash
+    const invalidProdInputs = [
+      undefined,
+      '',
+      'MY_APP_URL',
+      'http://merchants.example.com',
+      'https://localhost:3000',
+      'http://127.0.0.1:3000',
+      'https://example.com',
+      'https://user:pass@merchants.example.com',
+      'https://merchants.example.com/?foo=bar',
+      'https://merchants.example.com/#section',
+    ];
+    for (const rawAppUrl of invalidProdInputs) {
+      const res = resolveCanonicalOrigin({ nodeEnv: 'production', rawAppUrl, localPort: 3000 });
+      assert.equal(res.available, false, `Expected production origin rejection for ${String(rawAppUrl)}`);
+      assert.equal(res.origin, null);
+    }
+
+    // Production normalizes trailing slashes on valid HTTPS URL
+    const validProd = resolveCanonicalOrigin({
+      nodeEnv: 'production',
+      rawAppUrl: 'https://catalog.aixshop-merchant.example///',
+      localPort: 3000,
+    });
+    assert.equal(validProd.available, true);
+    assert.equal(validProd.origin, 'https://catalog.aixshop-merchant.example');
+
+    // Dev/test defaults to local port origin cleanly and accepts loopback APP_URL
+    const devDefault = resolveCanonicalOrigin({ nodeEnv: 'development', rawAppUrl: '', localPort: 4321 });
+    assert.equal(devDefault.available, true);
+    assert.equal(devDefault.origin, 'http://localhost:4321');
+
+    const devLoopback = resolveCanonicalOrigin({
+      nodeEnv: 'test',
+      rawAppUrl: 'http://localhost:5173/',
+      localPort: 3000,
+    });
+    assert.equal(devLoopback.available, true);
+    assert.equal(devLoopback.origin, 'http://localhost:5173');
+
+    const devPlaceholder = resolveCanonicalOrigin({
+      nodeEnv: 'development',
+      rawAppUrl: 'https://example.com',
+    });
+    assert.equal(devPlaceholder.available, false);
+
+    // Path normalization & legal alias canonicalization
+    assert.equal(normalizeCanonicalRoutePath('/'), '/');
+    assert.equal(normalizeCanonicalRoutePath('/landing/'), '/landing');
+    assert.equal(normalizeCanonicalRoutePath('/privacy-policy/'), '/privacy');
+    assert.equal(normalizeCanonicalRoutePath('/terms-of-service///'), '/terms');
+    assert.equal(
+      buildCanonicalUrl('https://catalog.aixshop-merchant.example/', '/privacy-policy/'),
+      'https://catalog.aixshop-merchant.example/privacy'
+    );
+  });
+
+  test('Phase 1 SEO: /sitemap.xml, /robots.txt, and /og-card.png enforce safe production rules and absolute URLs', async () => {
+    // 1. Static public/sitemap.xml must never emit relative <loc> entries
+    const staticSitemap = fs.readFileSync(path.resolve(process.cwd(), 'public', 'sitemap.xml'), 'utf-8');
+    assert.doesNotMatch(staticSitemap, /<loc>\s*\//);
+
+    // 2. Real OG PNG asset serves valid PNG bytes over HTTP
+    const ogRes = await fetch(`${baseUrl}/og-card.png`);
+    assert.equal(ogRes.status, 200);
+    assert.match(ogRes.headers.get('content-type') || '', /image\/png/i);
+    const ogBytes = Buffer.from(await ogRes.arrayBuffer());
+    assert.ok(ogBytes.length > 1000, 'og-card.png must be a non-trivial valid image');
+    assert.deepEqual(ogBytes.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+    // 3. Production HTTP behavior with valid vs invalid APP_URL & untrusted Host/X-Forwarded-Host headers
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevAppUrl = process.env.APP_URL;
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.APP_URL = 'https://prod.aixshop-review.example/';
+
+      const prodSitemapRes = await fetch(`${baseUrl}/sitemap.xml`, {
+        headers: {
+          Host: 'evil-spoofed-host.example',
+          'X-Forwarded-Host': 'evil-forwarded-host.example',
+        },
+      });
+      assert.equal(prodSitemapRes.status, 200);
+      assert.match(prodSitemapRes.headers.get('content-type') || '', /application\/xml/i);
+      const prodSitemapXml = await prodSitemapRes.text();
+      assert.match(prodSitemapXml, /<loc>https:\/\/prod\.aixshop-review\.example\/<\/loc>/);
+      assert.match(prodSitemapXml, /<loc>https:\/\/prod\.aixshop-review\.example\/landing<\/loc>/);
+      assert.match(prodSitemapXml, /<loc>https:\/\/prod\.aixshop-review\.example\/privacy<\/loc>/);
+      assert.match(prodSitemapXml, /<loc>https:\/\/prod\.aixshop-review\.example\/terms<\/loc>/);
+      assert.doesNotMatch(prodSitemapXml, /\/settings|\/api\/|localhost|evil-spoofed-host|evil-forwarded-host/i);
+
+      const prodRobotsRes = await fetch(`${baseUrl}/robots.txt`, {
+        headers: {
+          Host: 'evil-spoofed-host.example',
+          'X-Forwarded-Host': 'evil-forwarded-host.example',
+        },
+      });
+      assert.equal(prodRobotsRes.status, 200);
+      const prodRobots = await prodRobotsRes.text();
+      assert.match(prodRobots, /Allow:\s*\/landing/);
+      assert.match(prodRobots, /Disallow:\s*\/api\//);
+      assert.match(prodRobots, /Disallow:\s*\/settings/);
+      assert.doesNotMatch(prodRobots, /^Disallow:\s*\/assets\/$/m);
+      assert.match(prodRobots, /^Sitemap:\s*https:\/\/prod\.aixshop-review\.example\/sitemap\.xml$/m);
+      assert.doesNotMatch(prodRobots, /evil-spoofed-host|evil-forwarded-host/i);
+
+      // Missing/invalid APP_URL in production must fail safely on sitemap (503) and omit Sitemap in robots.txt
+      for (const badProdUrl of ['', 'MY_APP_URL', 'http://localhost:3000', 'https://example.com']) {
+        process.env.APP_URL = badProdUrl;
+        const failSitemapRes = await fetch(`${baseUrl}/sitemap.xml`, {
+          headers: { 'X-Forwarded-Host': 'evil-forwarded-host.example' },
+        });
+        assert.equal(failSitemapRes.status, 503);
+        assert.equal(failSitemapRes.headers.get('cache-control'), 'no-store');
+        assert.match(failSitemapRes.headers.get('content-type') || '', /application\/xml/i);
+        const failXml = await failSitemapRes.text();
+        assert.doesNotMatch(failXml, /<loc>/);
+        assert.doesNotMatch(failXml, /localhost|evil-forwarded-host/i);
+
+        const safeRobotsRes = await fetch(`${baseUrl}/robots.txt`);
+        assert.equal(safeRobotsRes.status, 200);
+        assert.equal(safeRobotsRes.headers.get('cache-control'), 'no-store');
+        const safeRobots = await safeRobotsRes.text();
+        assert.doesNotMatch(safeRobots, /^Sitemap:/m);
+      }
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+    }
+  });
+
+  test('Phase 1 SEO: HTML metadata injection sets accurate route metadata, canonicals, and no duplicate tags', () => {
+    const rawIndexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf-8');
+    const origin = 'https://prod.aixshop-review.example';
+
+    // Public legal alias /privacy-policy canonicalizes to /privacy with single head tags
+    const privacyMeta = resolveHtmlSeoMetadata({
+      rawPath: '/privacy-policy/',
+      rawSearch: '?utm_source=test',
+      isKnownRoute: true,
+      canonicalOrigin: origin,
+    });
+    assert.equal(privacyMeta.indexable, true);
+    assert.equal(privacyMeta.robots, 'index, follow');
+    assert.equal(privacyMeta.canonicalUrl, `${origin}/privacy`);
+    assert.equal(privacyMeta.ogUrl, `${origin}/privacy`);
+    assert.equal(privacyMeta.ogImageUrl, `${origin}/og-card.png`);
+    assert.equal(privacyMeta.twitterCard, 'summary_large_image');
+
+    const privacyHtml = injectSeoMetadataIntoHtml(rawIndexHtml, privacyMeta);
+    assert.equal((privacyHtml.match(/<title>/gi) || []).length, 1);
+    assert.equal((privacyHtml.match(/<meta\s+name="description"/gi) || []).length, 1);
+    assert.equal((privacyHtml.match(/<meta\s+name="robots"/gi) || []).length, 1);
+    assert.equal((privacyHtml.match(/<link\s+rel="canonical"/gi) || []).length, 1);
+    assert.equal((privacyHtml.match(/<meta\s+name="referrer"\s+content="no-referrer"/gi) || []).length, 1);
+    assert.match(
+      privacyHtml,
+      /<link rel="canonical" href="https:\/\/prod\.aixshop-review\.example\/privacy" \/>/
+    );
+    assert.match(
+      privacyHtml,
+      /<meta property="og:image" content="https:\/\/prod\.aixshop-review\.example\/og-card\.png" \/>/
+    );
+
+    // /settings, workspace query views, and HTTP 404 routes must emit noindex, nofollow and no canonical link
+    const nonIndexableCases = [
+      { rawPath: '/settings', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=audit', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?shopify=demo.myshopify.com', isKnownRoute: true },
+      { rawPath: '/unknown-route', rawSearch: '', isKnownRoute: false },
+    ];
+    for (const c of nonIndexableCases) {
+      const meta = resolveHtmlSeoMetadata({ ...c, canonicalOrigin: origin });
+      assert.equal(meta.indexable, false);
+      assert.equal(meta.robots, 'noindex, nofollow');
+      assert.equal(meta.canonicalUrl, null);
+      assert.equal(meta.ogUrl, null);
+      const html = injectSeoMetadataIntoHtml(rawIndexHtml, meta);
+      assert.match(html, /<meta name="robots" content="noindex, nofollow" \/>/);
+      assert.doesNotMatch(html, /<link\s+rel="canonical"/i);
+      assert.doesNotMatch(html, /<meta\s+property="og:url"/i);
+    }
+
+    // Missing canonical origin omits canonical, og:url, og:image, and twitter:image safely
+    const noOriginMeta = resolveHtmlSeoMetadata({
+      rawPath: '/landing',
+      rawSearch: '',
+      isKnownRoute: true,
+      canonicalOrigin: null,
+    });
+    assert.equal(noOriginMeta.canonicalUrl, null);
+    assert.equal(noOriginMeta.ogImageUrl, null);
+    assert.equal(noOriginMeta.twitterCard, 'summary');
+    const noOriginHtml = injectSeoMetadataIntoHtml(rawIndexHtml, noOriginMeta);
+    assert.doesNotMatch(noOriginHtml, /<link\s+rel="canonical"/i);
+    assert.doesNotMatch(noOriginHtml, /property="og:image"/i);
+    assert.doesNotMatch(noOriginHtml, /name="twitter:image"/i);
   });
 });

@@ -9,6 +9,11 @@ import { validateProductionConfig } from './src/server/config/productionConfig';
 import { getBillingProvider } from './src/server/billing/providerAdapter';
 import { createSessionPresenceHtmlMiddleware } from './src/server/middleware/auth';
 import {
+  injectSeoMetadataIntoHtml,
+  resolveCanonicalOrigin,
+  resolveHtmlSeoMetadata,
+} from './src/server/seo/seoFoundation';
+import {
   BillingEmailRetrySchedulerHandle,
   BillingService,
   DEFAULT_BILLING_RECOVERY_POLICY,
@@ -45,6 +50,33 @@ export function normalizeSpaPath(rawPath: string): string {
 
 export function isKnownSpaFrontendPath(rawPath: string): boolean {
   return KNOWN_SPA_PATHS.has(normalizeSpaPath(rawPath));
+}
+
+export function injectRequestSeoHtml(
+  rawHtml: string,
+  req: { originalUrl?: string; path?: string; socket?: { localPort?: number } },
+  defaultPort: number,
+  isKnownRoute: boolean
+): string {
+  const localPort =
+    typeof req.socket?.localPort === 'number' ? req.socket.localPort : defaultPort;
+  const canonical = resolveCanonicalOrigin({ localPort });
+  let pathname = req.path || '/';
+  let search = '';
+  try {
+    const parsedUrl = new URL(req.originalUrl || pathname, 'http://local.internal');
+    pathname = parsedUrl.pathname;
+    search = parsedUrl.search;
+  } catch {
+    // fallback cleanly to raw req.path
+  }
+  const metadata = resolveHtmlSeoMetadata({
+    rawPath: pathname,
+    rawSearch: search,
+    isKnownRoute,
+    canonicalOrigin: canonical.available ? canonical.origin : null,
+  });
+  return injectSeoMetadataIntoHtml(rawHtml, metadata);
 }
 
 async function start() {
@@ -148,7 +180,7 @@ export class ErrorOverlay extends HTMLElement {}
       });
     }
 
-    // Return genuine HTTP 404 status for unknown frontend HTML routes while rendering the SPA Custom 404 page
+    // Serve HTML routes with genuine 200/404 status and route-aware Phase 1 SEO metadata
     app.get('*', async (req, res, next) => {
       const normalized = normalizeSpaPath(req.path);
       const isViteOrAssetPath =
@@ -159,10 +191,11 @@ export class ErrorOverlay extends HTMLElement {}
         normalized.startsWith('/assets/') ||
         normalized === '/robots.txt' ||
         normalized === '/sitemap.xml' ||
+        normalized === '/og-card.png' ||
         normalized === '/favicon.svg' ||
         /\.[a-z0-9]{1,8}$/i.test(normalized);
 
-      if (isViteOrAssetPath || isKnownSpaFrontendPath(normalized) || !req.accepts('html')) {
+      if (isViteOrAssetPath || !req.accepts('html')) {
         return next();
       }
 
@@ -170,7 +203,12 @@ export class ErrorOverlay extends HTMLElement {}
         const indexTemplatePath = path.resolve(__dirname, 'index.html');
         const rawTemplate = fs.readFileSync(indexTemplatePath, 'utf-8');
         const transformedHtml = await vite.transformIndexHtml(req.originalUrl, rawTemplate);
-        return res.status(404).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(transformedHtml);
+        const isKnownRoute = isKnownSpaFrontendPath(normalized);
+        const seoHtml = injectRequestSeoHtml(transformedHtml, req, PORT, isKnownRoute);
+        return res
+          .status(isKnownRoute ? 200 : 404)
+          .set({ 'Content-Type': 'text/html; charset=utf-8' })
+          .end(seoHtml);
       } catch (err) {
         return next(err);
       }
@@ -181,16 +219,19 @@ export class ErrorOverlay extends HTMLElement {}
     console.log('[AIXSHOP] Serving production build from dist directory...');
     const distPath = path.resolve(__dirname, 'dist');
     const distIndexHtml = path.resolve(distPath, 'index.html');
-    app.use(express.static(distPath));
+    const cachedDistIndexTemplate = fs.readFileSync(distIndexHtml, 'utf-8');
+    app.use(express.static(distPath, { index: false }));
     app.get('*', (req, res) => {
       const normalized = normalizeSpaPath(req.path);
       if (normalized.startsWith('/assets/') || /\.[a-z0-9]{1,8}$/i.test(normalized)) {
         return res.status(404).json({ error: 'Resource not found', code: 'RESOURCE_NOT_FOUND' });
       }
-      if (isKnownSpaFrontendPath(normalized)) {
-        return res.status(200).sendFile(distIndexHtml);
-      }
-      return res.status(404).sendFile(distIndexHtml);
+      const isKnownRoute = isKnownSpaFrontendPath(normalized);
+      const seoHtml = injectRequestSeoHtml(cachedDistIndexTemplate, req, PORT, isKnownRoute);
+      return res
+        .status(isKnownRoute ? 200 : 404)
+        .type('text/html; charset=utf-8')
+        .send(seoHtml);
     });
   }
 
