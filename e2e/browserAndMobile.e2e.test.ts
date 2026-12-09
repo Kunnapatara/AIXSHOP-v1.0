@@ -323,9 +323,23 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
     });
 
     try {
-      // 1. Landing Page + Hero CTA above the fold + Pricing & Footer Legal Links
-      await page.goto(`${baseUrl}/?page=landing`, { waitUntil: 'networkidle' });
+      // 1. Landing Page + Hero CTA above the fold + Single /landing canonical + Pricing & Footer Legal Links
+      const landingNav = await page.goto(`${baseUrl}/?page=landing`, { waitUntil: 'networkidle' });
+      assert.equal(landingNav?.status(), 200);
+      assert.equal(landingNav?.headers()['x-robots-tag'], undefined);
       await page.waitForSelector('h1');
+      const landingSeoState = await page.evaluate(() => ({
+        robots: Array.from(document.querySelectorAll('meta[name="robots"]')).map((el) =>
+          el.getAttribute('content')
+        ),
+        canonicals: Array.from(document.querySelectorAll('link[rel="canonical"]')).map((el) =>
+          el.getAttribute('href')
+        ),
+      }));
+      assert.deepEqual(landingSeoState.robots, ['index, follow']);
+      assert.equal(landingSeoState.canonicals.length, 1);
+      assert.ok(landingSeoState.canonicals[0]?.endsWith('/landing'));
+
       const heroCta = page.getByRole('link', { name: /Start Free Store Check/i });
       await heroCta.waitFor({ state: 'visible' });
       const ctaBox = await heroCta.boundingBox();
@@ -349,11 +363,51 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
       assert.ok(page.url().includes('/terms'));
       await assertNoHorizontalOverflow(page, 'Desktop Terms of Service Draft');
 
-      // 3. SEO & API 404 checks over HTTP
+      // 3. SEO, Sitemap, Draft Legal HTTP noindex, Workspace HTTP noindex & API 404 checks
       const robotsRes = await page.request.get(`${baseUrl}/robots.txt`);
       assert.equal(robotsRes.status(), 200);
       const sitemapRes = await page.request.get(`${baseUrl}/sitemap.xml`);
       assert.equal(sitemapRes.status(), 200);
+      const sitemapBody = await sitemapRes.text();
+      const sitemapLocs = sitemapBody.match(/<loc>[^<]+<\/loc>/g) || [];
+      assert.equal(sitemapLocs.length, 1);
+      assert.match(sitemapLocs[0], /\/landing<\/loc>$/);
+      assert.doesNotMatch(sitemapBody, /\/(privacy|terms|settings|audit|products)<\/loc>/);
+
+      const landingDirectRes = await page.request.get(`${baseUrl}/landing`, {
+        headers: { Accept: 'text/html' },
+      });
+      assert.equal(landingDirectRes.status(), 200);
+      assert.equal(landingDirectRes.headers()['x-robots-tag'], undefined);
+      const landingDirectHtml = await landingDirectRes.text();
+      assert.match(landingDirectHtml, /<meta name="robots" content="index, follow" \/>/);
+      assert.equal((landingDirectHtml.match(/<link\s+rel="canonical"/gi) || []).length, 1);
+      assert.match(landingDirectHtml, /<link rel="canonical" href="[^"]+\/landing" \/>/);
+
+      for (const noindexRoute of [
+        '/',
+        '/?page=audit',
+        '/?shopify=connected&shop=demo.myshopify.com',
+        '/settings',
+        '/privacy',
+        '/privacy-policy',
+        '/terms',
+        '/terms-of-service',
+      ]) {
+        const htmlRes = await page.request.get(`${baseUrl}${noindexRoute}`, {
+          headers: { Accept: 'text/html' },
+        });
+        assert.equal(htmlRes.status(), 200, `Expected 200 HTML for ${noindexRoute}`);
+        assert.equal(
+          htmlRes.headers()['x-robots-tag'],
+          'noindex, nofollow',
+          `Expected X-Robots-Tag noindex, nofollow for ${noindexRoute}`
+        );
+        const bodyHtml = await htmlRes.text();
+        assert.match(bodyHtml, /<meta name="robots" content="noindex, nofollow" \/>/);
+        assert.doesNotMatch(bodyHtml, /<link\s+rel="canonical"/i);
+      }
+
       const faviconRes = await page.request.get(`${baseUrl}/favicon.svg`);
       assert.equal(faviconRes.status(), 200);
       const api404Res = await page.request.get(`${baseUrl}/api/nonexistent-endpoint-e2e`);
@@ -361,11 +415,12 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
       const api404Json = await api404Res.json();
       assert.equal(api404Json.code, 'API_ROUTE_NOT_FOUND');
 
-      // 4. Unknown Browser route -> HTTP 404 + Custom 404 UI + Recovery navigation
+      // 4. Unknown Browser route -> HTTP 404 + noindex, nofollow + Custom 404 UI + Recovery navigation
       const notFoundNav = await page.goto(`${baseUrl}/nonexistent-browser-route-404`, {
         waitUntil: 'networkidle',
       });
       assert.equal(notFoundNav?.status(), 404);
+      assert.equal(notFoundNav?.headers()['x-robots-tag'], 'noindex, nofollow');
       await page.getByText(/HTTP 404 · Page Not Found/i).waitFor({ state: 'visible' });
       await assertNoHorizontalOverflow(page, 'Desktop Custom 404');
       await page.getByRole('button', { name: /Return to Store Overview/i }).click();

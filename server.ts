@@ -52,12 +52,12 @@ export function isKnownSpaFrontendPath(rawPath: string): boolean {
   return KNOWN_SPA_PATHS.has(normalizeSpaPath(rawPath));
 }
 
-export function injectRequestSeoHtml(
+export function resolveRequestSeoHtml(
   rawHtml: string,
   req: { originalUrl?: string; path?: string; socket?: { localPort?: number } },
   defaultPort: number,
   isKnownRoute: boolean
-): string {
+): { html: string; indexable: boolean } {
   const localPort =
     typeof req.socket?.localPort === 'number' ? req.socket.localPort : defaultPort;
   const canonical = resolveCanonicalOrigin({ localPort });
@@ -76,7 +76,19 @@ export function injectRequestSeoHtml(
     isKnownRoute,
     canonicalOrigin: canonical.available ? canonical.origin : null,
   });
-  return injectSeoMetadataIntoHtml(rawHtml, metadata);
+  return {
+    html: injectSeoMetadataIntoHtml(rawHtml, metadata),
+    indexable: metadata.indexable,
+  };
+}
+
+export function injectRequestSeoHtml(
+  rawHtml: string,
+  req: { originalUrl?: string; path?: string; socket?: { localPort?: number } },
+  defaultPort: number,
+  isKnownRoute: boolean
+): string {
+  return resolveRequestSeoHtml(rawHtml, req, defaultPort, isKnownRoute).html;
 }
 
 async function start() {
@@ -204,7 +216,15 @@ export class ErrorOverlay extends HTMLElement {}
         const rawTemplate = fs.readFileSync(indexTemplatePath, 'utf-8');
         const transformedHtml = await vite.transformIndexHtml(req.originalUrl, rawTemplate);
         const isKnownRoute = isKnownSpaFrontendPath(normalized);
-        const seoHtml = injectRequestSeoHtml(transformedHtml, req, PORT, isKnownRoute);
+        const { html: seoHtml, indexable } = resolveRequestSeoHtml(
+          transformedHtml,
+          req,
+          PORT,
+          isKnownRoute
+        );
+        if (!indexable) {
+          res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        }
         return res
           .status(isKnownRoute ? 200 : 404)
           .set({ 'Content-Type': 'text/html; charset=utf-8' })
@@ -227,7 +247,15 @@ export class ErrorOverlay extends HTMLElement {}
         return res.status(404).json({ error: 'Resource not found', code: 'RESOURCE_NOT_FOUND' });
       }
       const isKnownRoute = isKnownSpaFrontendPath(normalized);
-      const seoHtml = injectRequestSeoHtml(cachedDistIndexTemplate, req, PORT, isKnownRoute);
+      const { html: seoHtml, indexable } = resolveRequestSeoHtml(
+        cachedDistIndexTemplate,
+        req,
+        PORT,
+        isKnownRoute
+      );
+      if (!indexable) {
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      }
       return res
         .status(isKnownRoute ? 200 : 404)
         .type('text/html; charset=utf-8')

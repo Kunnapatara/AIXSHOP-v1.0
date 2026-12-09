@@ -15,16 +15,13 @@ export interface CanonicalOriginResult {
 }
 
 export interface SitemapRouteEntry {
-  path: '/' | '/landing' | '/privacy' | '/terms';
+  path: '/landing';
   changefreq: 'weekly' | 'monthly';
   priority: string;
 }
 
 export const SITEMAP_PUBLIC_ROUTES: readonly SitemapRouteEntry[] = [
-  { path: '/', changefreq: 'weekly', priority: '1.0' },
-  { path: '/landing', changefreq: 'weekly', priority: '0.9' },
-  { path: '/privacy', changefreq: 'monthly', priority: '0.4' },
-  { path: '/terms', changefreq: 'monthly', priority: '0.4' },
+  { path: '/landing', changefreq: 'weekly', priority: '1.0' },
 ];
 
 export const SITE_NAME = 'AIXSHOP v1.0';
@@ -56,6 +53,7 @@ const WORKSPACE_QUERY_PAGES = new Set([
   'home',
   'audit',
   'products',
+  'product-detail',
   'actions',
   'ai-discovery',
   'feed-readiness',
@@ -63,6 +61,32 @@ const WORKSPACE_QUERY_PAGES = new Set([
   'ai-visibility',
   'settings',
 ]);
+
+const WORKSPACE_PATH_PREFIXES = [
+  '/audit',
+  '/products',
+  '/product-detail',
+  '/actions',
+  '/ai-discovery',
+  '/feed-readiness',
+  '/business-profile',
+  '/ai-visibility',
+] as const;
+
+const PRIVATE_QUERY_PARAMS = [
+  'shopify',
+  'shopify_error',
+  'shop',
+  'checkout',
+  'session_id',
+  'tab',
+  'reset_token',
+  'verify_email_token',
+] as const;
+
+function matchesPathPrefix(normalizedPath: string, prefix: string): boolean {
+  return normalizedPath === prefix || normalizedPath.startsWith(`${prefix}/`);
+}
 
 function normalizeOriginString(raw: string): string {
   return raw.trim().replace(/\/+$/, '');
@@ -314,6 +338,7 @@ export function resolveHtmlSeoMetadata(params: {
 }): HtmlSeoMetadata {
   const normalizedPath = normalizeCanonicalRoutePath(params.rawPath);
   const searchParams = new URLSearchParams((params.rawSearch || '').replace(/^\?/, ''));
+  const hasPrivateQueryParam = PRIVATE_QUERY_PARAMS.some((key) => searchParams.has(key));
   const cleanOrigin =
     params.canonicalOrigin && /^https?:\/\//i.test(params.canonicalOrigin)
       ? normalizeOriginString(params.canonicalOrigin)
@@ -326,39 +351,45 @@ export function resolveHtmlSeoMetadata(params: {
   if (isKnownRoute) {
     if (normalizedPath === '/landing') {
       routeKey = 'landing';
-      canonicalPath = '/landing';
+      canonicalPath = hasPrivateQueryParam ? null : '/landing';
     } else if (normalizedPath === '/privacy') {
       routeKey = 'privacy';
-      canonicalPath = '/privacy';
     } else if (normalizedPath === '/terms') {
       routeKey = 'terms';
-      canonicalPath = '/terms';
-    } else if (normalizedPath === '/settings') {
+    } else if (matchesPathPrefix(normalizedPath, '/settings')) {
       routeKey = 'settings';
+    } else if (normalizedPath === '/home') {
+      routeKey = 'home';
+    } else if (WORKSPACE_PATH_PREFIXES.some((prefix) => matchesPathPrefix(normalizedPath, prefix))) {
+      routeKey = 'workspace';
     } else if (normalizedPath === '/') {
       const pageParam = searchParams.get('page');
       if (pageParam !== null) {
         if (pageParam === 'landing') {
           routeKey = 'landing';
-          canonicalPath = '/landing';
+          canonicalPath = hasPrivateQueryParam ? null : '/landing';
         } else if (pageParam === 'privacy') {
           routeKey = 'privacy';
-          canonicalPath = '/privacy';
         } else if (pageParam === 'terms') {
           routeKey = 'terms';
-          canonicalPath = '/terms';
         } else if (pageParam === 'settings') {
           routeKey = 'settings';
+        } else if (pageParam === 'home') {
+          routeKey = 'home';
         } else if (WORKSPACE_QUERY_PAGES.has(pageParam)) {
           routeKey = 'workspace';
         } else {
           routeKey = 'not-found';
         }
-      } else if (searchParams.has('shopify') || searchParams.has('shopify_error')) {
+      } else if (
+        searchParams.has('shopify') ||
+        searchParams.has('shopify_error') ||
+        searchParams.has('shop') ||
+        searchParams.has('tab')
+      ) {
         routeKey = 'settings';
       } else {
         routeKey = 'home';
-        canonicalPath = '/';
       }
     }
   }
@@ -369,25 +400,25 @@ export function resolveHtmlSeoMetadata(params: {
 
   switch (routeKey) {
     case 'home':
-      indexable = true;
-      title = 'AIXSHOP v1.0 — AI Commerce Visibility & Product Catalog Intelligence';
+      indexable = false;
+      title = 'Merchant Workspace — AIXSHOP v1.0';
       description =
-        'Evaluate product catalog completeness, GTIN identifiers, schema signals, and Google Merchant feed readiness for online merchants.';
+        'AIXSHOP v1.0 merchant workspace for catalog audits, issue remediation, and product feed diagnostics.';
       break;
     case 'landing':
-      indexable = true;
+      indexable = !hasPrivateQueryParam;
       title = 'AIXSHOP v1.0 — Product Catalog Intelligence for Online Merchants';
       description =
         'Audit Shopify and merchant product catalogs for GTIN validity, variant completeness, evidence-backed attributes, and Google Merchant feed readiness.';
       break;
     case 'privacy':
-      indexable = true;
+      indexable = false;
       title = 'Privacy Policy (Draft) — AIXSHOP v1.0';
       description =
         'Draft Privacy Policy for AIXSHOP v1.0 covering workspace catalog data, merchant integrations, billing records, and operational security.';
       break;
     case 'terms':
-      indexable = true;
+      indexable = false;
       title = 'Terms of Service (Draft) — AIXSHOP v1.0';
       description =
         'Draft Terms of Service for AIXSHOP v1.0 outlining service scope, merchant data responsibilities, and subscription terms.';

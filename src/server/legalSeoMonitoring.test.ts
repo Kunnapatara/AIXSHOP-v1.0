@@ -120,6 +120,7 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
     assert.match(robotsRes.headers.get('content-type') || '', /text\/plain/i);
     const robotsText = await robotsRes.text();
     assert.match(robotsText, /User-agent:\s*\*/);
+    assert.match(robotsText, /Allow:\s*\/landing/);
     assert.match(robotsText, /Allow:\s*\/privacy/);
     assert.match(robotsText, /Allow:\s*\/terms/);
     assert.match(robotsText, /Disallow:\s*\/api\//);
@@ -129,8 +130,10 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
     assert.match(sitemapRes.headers.get('content-type') || '', /application\/xml/i);
     const sitemapXml = await sitemapRes.text();
     assert.match(sitemapXml, /<urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9">/);
-    assert.match(sitemapXml, /<loc>.*\/privacy<\/loc>/);
-    assert.match(sitemapXml, /<loc>.*\/terms<\/loc>/);
+    assert.match(sitemapXml, /<loc>https?:\/\/[^<]+\/landing<\/loc>/);
+    const locMatches = sitemapXml.match(/<loc>[^<]+<\/loc>/g) || [];
+    assert.equal(locMatches.length, 1);
+    assert.doesNotMatch(sitemapXml, /<loc>https?:\/\/[^<]+\/(privacy|terms|settings|audit|products)?<\/loc>/);
 
     const faviconRes = await fetch(`${baseUrl}/favicon.svg`);
     assert.equal(faviconRes.status, 200);
@@ -483,11 +486,17 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
       assert.equal(prodSitemapRes.status, 200);
       assert.match(prodSitemapRes.headers.get('content-type') || '', /application\/xml/i);
       const prodSitemapXml = await prodSitemapRes.text();
-      assert.match(prodSitemapXml, /<loc>https:\/\/prod\.aixshop-review\.example\/<\/loc>/);
       assert.match(prodSitemapXml, /<loc>https:\/\/prod\.aixshop-review\.example\/landing<\/loc>/);
-      assert.match(prodSitemapXml, /<loc>https:\/\/prod\.aixshop-review\.example\/privacy<\/loc>/);
-      assert.match(prodSitemapXml, /<loc>https:\/\/prod\.aixshop-review\.example\/terms<\/loc>/);
-      assert.doesNotMatch(prodSitemapXml, /\/settings|\/api\/|localhost|evil-spoofed-host|evil-forwarded-host/i);
+      const prodLocs = prodSitemapXml.match(/<loc>[^<]+<\/loc>/g) || [];
+      assert.deepEqual(prodLocs, ['<loc>https://prod.aixshop-review.example/landing</loc>']);
+      assert.doesNotMatch(
+        prodSitemapXml,
+        /\/privacy|\/terms|\/settings|\/audit|\/products|\/actions|\/api\/|localhost|evil-spoofed-host|evil-forwarded-host/i
+      );
+      assert.doesNotMatch(
+        prodSitemapXml,
+        /<loc>https:\/\/prod\.aixshop-review\.example\/<\/loc>/
+      );
 
       const prodRobotsRes = await fetch(`${baseUrl}/robots.txt`, {
         headers: {
@@ -497,9 +506,15 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
       });
       assert.equal(prodRobotsRes.status, 200);
       const prodRobots = await prodRobotsRes.text();
+      assert.match(prodRobots, /Allow:\s*\//);
       assert.match(prodRobots, /Allow:\s*\/landing/);
+      assert.match(prodRobots, /Allow:\s*\/privacy/);
+      assert.match(prodRobots, /Allow:\s*\/terms/);
       assert.match(prodRobots, /Disallow:\s*\/api\//);
       assert.match(prodRobots, /Disallow:\s*\/settings/);
+      assert.doesNotMatch(prodRobots, /^Disallow:\s*\/$/m);
+      assert.doesNotMatch(prodRobots, /^Disallow:\s*\/privacy$/m);
+      assert.doesNotMatch(prodRobots, /^Disallow:\s*\/terms$/m);
       assert.doesNotMatch(prodRobots, /^Disallow:\s*\/assets\/$/m);
       assert.match(prodRobots, /^Sitemap:\s*https:\/\/prod\.aixshop-review\.example\/sitemap\.xml$/m);
       assert.doesNotMatch(prodRobots, /evil-spoofed-host|evil-forwarded-host/i);
@@ -531,59 +546,163 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
     }
   });
 
-  test('Phase 1 SEO: HTML metadata injection sets accurate route metadata, canonicals, and no duplicate tags', () => {
+  test('Phase 1 SEO: Public /landing canonical, root Workspace noindex, Draft legal noindex, and zero duplicate head tags', () => {
     const rawIndexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf-8');
     const origin = 'https://prod.aixshop-review.example';
 
-    // Public legal alias /privacy-policy canonicalizes to /privacy with single head tags
-    const privacyMeta = resolveHtmlSeoMetadata({
-      rawPath: '/privacy-policy/',
-      rawSearch: '?utm_source=test',
+    // Default raw index.html fallback must fail safe to noindex, nofollow
+    assert.match(rawIndexHtml, /<meta\s+name="robots"\s+content="noindex,\s*nofollow"\s*\/>/i);
+
+    // 1. Public Landing (/landing, /landing/, and /?page=landing) consolidates cleanly to single canonical /landing
+    for (const landingCase of [
+      { rawPath: '/landing', rawSearch: '' },
+      { rawPath: '/landing/', rawSearch: '?utm_source=test' },
+      { rawPath: '/', rawSearch: '?page=landing' },
+    ]) {
+      const landingMeta = resolveHtmlSeoMetadata({
+        ...landingCase,
+        isKnownRoute: true,
+        canonicalOrigin: origin,
+      });
+      assert.equal(landingMeta.routeKey, 'landing');
+      assert.equal(landingMeta.indexable, true);
+      assert.equal(landingMeta.robots, 'index, follow');
+      assert.equal(landingMeta.canonicalUrl, `${origin}/landing`);
+      assert.equal(landingMeta.ogUrl, `${origin}/landing`);
+      assert.equal(landingMeta.ogImageUrl, `${origin}/og-card.png`);
+      assert.equal(landingMeta.twitterCard, 'summary_large_image');
+
+      const landingHtml = injectSeoMetadataIntoHtml(rawIndexHtml, landingMeta);
+      assert.equal((landingHtml.match(/<title>/gi) || []).length, 1);
+      assert.equal((landingHtml.match(/<meta\s+name="description"/gi) || []).length, 1);
+      assert.equal((landingHtml.match(/<meta\s+name="robots"/gi) || []).length, 1);
+      assert.equal((landingHtml.match(/<link\s+rel="canonical"/gi) || []).length, 1);
+      assert.equal((landingHtml.match(/<meta\s+property="og:url"/gi) || []).length, 1);
+      assert.equal((landingHtml.match(/<meta\s+name="referrer"\s+content="no-referrer"/gi) || []).length, 1);
+      assert.match(landingHtml, /<meta name="robots" content="index, follow" \/>/);
+      assert.match(
+        landingHtml,
+        /<link rel="canonical" href="https:\/\/prod\.aixshop-review\.example\/landing" \/>/
+      );
+      assert.match(
+        landingHtml,
+        /<meta property="og:image" content="https:\/\/prod\.aixshop-review\.example\/og-card\.png" \/>/
+      );
+
+      // Re-injecting into already-injected HTML must never produce duplicate tags
+      const reinjectedHtml = injectSeoMetadataIntoHtml(landingHtml, landingMeta);
+      assert.equal((reinjectedHtml.match(/<title>/gi) || []).length, 1);
+      assert.equal((reinjectedHtml.match(/<meta\s+name="robots"/gi) || []).length, 1);
+      assert.equal((reinjectedHtml.match(/<link\s+rel="canonical"/gi) || []).length, 1);
+    }
+
+    // 2. Root / renders Workspace HomePage (not LandingPage) -> must return noindex, nofollow with NO canonical
+    assert.equal(resolveNavigationPageFromLocation('/', ''), 'home');
+    const rootHomeMeta = resolveHtmlSeoMetadata({
+      rawPath: '/',
+      rawSearch: '',
       isKnownRoute: true,
       canonicalOrigin: origin,
     });
-    assert.equal(privacyMeta.indexable, true);
-    assert.equal(privacyMeta.robots, 'index, follow');
-    assert.equal(privacyMeta.canonicalUrl, `${origin}/privacy`);
-    assert.equal(privacyMeta.ogUrl, `${origin}/privacy`);
-    assert.equal(privacyMeta.ogImageUrl, `${origin}/og-card.png`);
-    assert.equal(privacyMeta.twitterCard, 'summary_large_image');
+    assert.equal(rootHomeMeta.routeKey, 'home');
+    assert.equal(rootHomeMeta.indexable, false);
+    assert.equal(rootHomeMeta.robots, 'noindex, nofollow');
+    assert.equal(rootHomeMeta.canonicalUrl, null);
+    assert.equal(rootHomeMeta.ogUrl, null);
+    const rootHtml = injectSeoMetadataIntoHtml(rawIndexHtml, rootHomeMeta);
+    assert.match(rootHtml, /<meta name="robots" content="noindex, nofollow" \/>/);
+    assert.doesNotMatch(rootHtml, /<link\s+rel="canonical"/i);
+    assert.doesNotMatch(rootHtml, /<meta\s+property="og:url"/i);
 
-    const privacyHtml = injectSeoMetadataIntoHtml(rawIndexHtml, privacyMeta);
-    assert.equal((privacyHtml.match(/<title>/gi) || []).length, 1);
-    assert.equal((privacyHtml.match(/<meta\s+name="description"/gi) || []).length, 1);
-    assert.equal((privacyHtml.match(/<meta\s+name="robots"/gi) || []).length, 1);
-    assert.equal((privacyHtml.match(/<link\s+rel="canonical"/gi) || []).length, 1);
-    assert.equal((privacyHtml.match(/<meta\s+name="referrer"\s+content="no-referrer"/gi) || []).length, 1);
-    assert.match(
-      privacyHtml,
-      /<link rel="canonical" href="https:\/\/prod\.aixshop-review\.example\/privacy" \/>/
-    );
-    assert.match(
-      privacyHtml,
-      /<meta property="og:image" content="https:\/\/prod\.aixshop-review\.example\/og-card\.png" \/>/
-    );
-
-    // /settings, workspace query views, and HTTP 404 routes must emit noindex, nofollow and no canonical link
-    const nonIndexableCases = [
-      { rawPath: '/settings', rawSearch: '', isKnownRoute: true },
-      { rawPath: '/', rawSearch: '?page=audit', isKnownRoute: true },
-      { rawPath: '/', rawSearch: '?shopify=demo.myshopify.com', isKnownRoute: true },
-      { rawPath: '/unknown-route', rawSearch: '', isKnownRoute: false },
-    ];
-    for (const c of nonIndexableCases) {
-      const meta = resolveHtmlSeoMetadata({ ...c, canonicalOrigin: origin });
+    // 3. Draft legal pages and aliases (/privacy, /privacy-policy, /terms, /terms-of-service, ?page=privacy|terms)
+    // must return noindex, nofollow and emit NO indexable canonical tag while preserving alias normalization
+    for (const legalCase of [
+      { rawPath: '/privacy', rawSearch: '', expectedKey: 'privacy' as const },
+      { rawPath: '/privacy/', rawSearch: '', expectedKey: 'privacy' as const },
+      { rawPath: '/privacy-policy', rawSearch: '', expectedKey: 'privacy' as const },
+      { rawPath: '/privacy-policy/', rawSearch: '?utm_source=test', expectedKey: 'privacy' as const },
+      { rawPath: '/', rawSearch: '?page=privacy', expectedKey: 'privacy' as const },
+      { rawPath: '/terms', rawSearch: '', expectedKey: 'terms' as const },
+      { rawPath: '/terms/', rawSearch: '', expectedKey: 'terms' as const },
+      { rawPath: '/terms-of-service', rawSearch: '', expectedKey: 'terms' as const },
+      { rawPath: '/terms-of-service/', rawSearch: '?utm_source=test', expectedKey: 'terms' as const },
+      { rawPath: '/', rawSearch: '?page=terms', expectedKey: 'terms' as const },
+    ]) {
+      const meta = resolveHtmlSeoMetadata({
+        rawPath: legalCase.rawPath,
+        rawSearch: legalCase.rawSearch,
+        isKnownRoute: true,
+        canonicalOrigin: origin,
+      });
+      assert.equal(meta.routeKey, legalCase.expectedKey);
       assert.equal(meta.indexable, false);
       assert.equal(meta.robots, 'noindex, nofollow');
       assert.equal(meta.canonicalUrl, null);
       assert.equal(meta.ogUrl, null);
       const html = injectSeoMetadataIntoHtml(rawIndexHtml, meta);
+      assert.equal((html.match(/<meta\s+name="robots"/gi) || []).length, 1);
       assert.match(html, /<meta name="robots" content="noindex, nofollow" \/>/);
       assert.doesNotMatch(html, /<link\s+rel="canonical"/i);
       assert.doesNotMatch(html, /<meta\s+property="og:url"/i);
     }
 
-    // Missing canonical origin omits canonical, og:url, og:image, and twitter:image safely
+    // 4. Workspace path-based, query-based, Shopify callback, billing checkout, auth token, and 404 views
+    // must ALL return noindex, nofollow and NEVER canonicalize to unrelated content
+    const nonIndexableCases = [
+      // Root & path-based Workspace routes
+      { rawPath: '/', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/home', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/audit', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/products', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/products/prod_123', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/product-detail', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/actions', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/ai-discovery', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/feed-readiness', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/business-profile', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/ai-visibility', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/settings', rawSearch: '', isKnownRoute: true },
+      { rawPath: '/settings/connectors', rawSearch: '', isKnownRoute: true },
+      // Query-based Workspace routes
+      { rawPath: '/', rawSearch: '?page=home', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=audit', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=products', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=product-detail', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=actions', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=ai-discovery', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=feed-readiness', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=business-profile', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=ai-visibility', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=settings', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?tab=connectors', isKnownRoute: true },
+      // Shopify callback, billing checkout & auth token query views
+      { rawPath: '/', rawSearch: '?shopify=demo.myshopify.com', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?shopify=connected&shop=demo.myshopify.com', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?shopify_error=hmac_failed', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=settings&tab=connectors&shopify=connected', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?checkout=success&session_id=cs_test_123', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?reset_token=tok_abc123', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?verify_email_token=tok_xyz789', isKnownRoute: true },
+      { rawPath: '/landing', rawSearch: '?shopify=connected', isKnownRoute: true },
+      { rawPath: '/landing', rawSearch: '?reset_token=tok_abc123', isKnownRoute: true },
+      { rawPath: '/', rawSearch: '?page=landing&shopify=1', isKnownRoute: true },
+      // 404 unknown route
+      { rawPath: '/unknown-route', rawSearch: '', isKnownRoute: false },
+    ];
+    for (const c of nonIndexableCases) {
+      const meta = resolveHtmlSeoMetadata({ ...c, canonicalOrigin: origin });
+      assert.equal(meta.indexable, false, `Expected noindex for ${c.rawPath}${c.rawSearch}`);
+      assert.equal(meta.robots, 'noindex, nofollow');
+      assert.equal(meta.canonicalUrl, null);
+      assert.equal(meta.ogUrl, null);
+      const html = injectSeoMetadataIntoHtml(rawIndexHtml, meta);
+      assert.equal((html.match(/<meta\s+name="robots"/gi) || []).length, 1);
+      assert.match(html, /<meta name="robots" content="noindex, nofollow" \/>/);
+      assert.doesNotMatch(html, /<link\s+rel="canonical"/i);
+      assert.doesNotMatch(html, /<meta\s+property="og:url"/i);
+    }
+
+    // 5. Missing canonical origin omits canonical, og:url, og:image, and twitter:image safely
     const noOriginMeta = resolveHtmlSeoMetadata({
       rawPath: '/landing',
       rawSearch: '',
