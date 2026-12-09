@@ -379,20 +379,33 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
       await assertNoHorizontalOverflow(page, 'Desktop Terms of Service Draft');
 
       // 3. SEO, Sitemap, Draft Legal HTTP noindex, Workspace HTTP noindex & API 404 checks
-      const robotsRes = await page.request.get(`${baseUrl}/robots.txt`);
+      const robotsRes = await page.request.get(`${baseUrl}/robots.txt`, {
+        headers: {
+          Host: 'evil-spoofed-host.example',
+          'X-Forwarded-Host': 'evil-forwarded-host.example',
+        },
+      });
       assert.equal(robotsRes.status(), 200);
       const robotsBody = await robotsRes.text();
       assert.match(robotsBody, /Disallow:\s*\/api\//);
       assert.doesNotMatch(robotsBody, /^Disallow:\s*\/settings/m);
-      const sitemapRes = await page.request.get(`${baseUrl}/sitemap.xml`);
+      assert.doesNotMatch(robotsBody, /evil-spoofed-host|evil-forwarded-host/i);
+      const sitemapRes = await page.request.get(`${baseUrl}/sitemap.xml`, {
+        headers: {
+          Host: 'evil-spoofed-host.example',
+          'X-Forwarded-Host': 'evil-forwarded-host.example',
+        },
+      });
       assert.equal(sitemapRes.status(), 200);
       const sitemapBody = await sitemapRes.text();
       const sitemapLocs = sitemapBody.match(/<loc>[^<]+<\/loc>/g) || [];
       assert.equal(sitemapLocs.length, 1);
       assert.match(sitemapLocs[0], /\/landing<\/loc>$/);
       assert.doesNotMatch(sitemapBody, /\/(privacy|terms|settings|audit|products)<\/loc>/);
+      assert.doesNotMatch(sitemapBody, /evil-spoofed-host|evil-forwarded-host/i);
 
       const landingDirectRes = await page.request.get(`${baseUrl}/landing`, {
+        maxRedirects: 0,
         headers: {
           Accept: 'text/html',
           Host: 'evil-spoofed-host.example',
@@ -439,9 +452,14 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
         '/terms-of-service',
       ]) {
         const htmlRes = await page.request.get(`${baseUrl}${noindexRoute}`, {
-          headers: { Accept: 'text/html' },
+          maxRedirects: 0,
+          headers: {
+            Accept: 'text/html',
+            Host: 'evil-spoofed-host.example',
+            'X-Forwarded-Host': 'evil-forwarded-host.example',
+          },
         });
-        assert.equal(htmlRes.status(), 200, `Expected 200 HTML for ${noindexRoute}`);
+        assert.equal(htmlRes.status(), 200, `Expected non-redirect 200 HTML for ${noindexRoute}`);
         assert.equal(
           htmlRes.headers()['x-robots-tag'],
           'noindex, nofollow',
@@ -451,6 +469,7 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
         assert.match(bodyHtml, /<meta name="robots" content="noindex, nofollow" \/>/);
         assert.doesNotMatch(bodyHtml, /<link\s+rel="canonical"/i);
         assert.doesNotMatch(bodyHtml, /application\/ld\+json/i);
+        assert.doesNotMatch(bodyHtml, /evil-spoofed-host|evil-forwarded-host/i);
       }
 
       const faviconRes = await page.request.get(`${baseUrl}/favicon.svg`);

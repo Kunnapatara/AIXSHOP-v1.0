@@ -893,4 +893,89 @@ describe('Approved Groups 2 & 3: Legal Drafts, SEO Assets, HTTP 404 & Lightweigh
     assert.doesNotMatch(escaped, /[<>]/);
     assert.deepEqual(JSON.parse(escaped), maliciousPayload);
   });
+
+  test('Phase 3 SEO Audit: Root non-indexable canonical boundary, Sitemap-to-indexable consistency, and Host/X-Forwarded-Host spoofing immunity', async () => {
+    const prodOrigin = 'https://app.aixshop-prod.example';
+    const rawIndexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf-8');
+
+    // 1. Root (/) is Workspace Home (not public Landing) -> noindex, nofollow, no canonical, no JSON-LD
+    const rootMeta = resolveHtmlSeoMetadata({
+      rawPath: '/',
+      rawSearch: '',
+      isKnownRoute: true,
+      canonicalOrigin: prodOrigin,
+    });
+    assert.equal(rootMeta.routeKey, 'home');
+    assert.equal(rootMeta.indexable, false);
+    assert.equal(rootMeta.robots, 'noindex, nofollow');
+    assert.equal(rootMeta.canonicalUrl, null);
+    assert.equal(rootMeta.jsonLd, null);
+
+    // 2. Public /landing is the sole indexable route and consolidates canonical + Schema.org JSON-LD cleanly
+    const landingMeta = resolveHtmlSeoMetadata({
+      rawPath: '/landing',
+      rawSearch: '',
+      isKnownRoute: true,
+      canonicalOrigin: prodOrigin,
+    });
+    assert.equal(landingMeta.routeKey, 'landing');
+    assert.equal(landingMeta.indexable, true);
+    assert.equal(landingMeta.robots, 'index, follow');
+    assert.equal(landingMeta.canonicalUrl, `${prodOrigin}/landing`);
+    assert.ok(landingMeta.jsonLd);
+
+    // 3. Sitemap XML validity & exact 1:1 consistency with indexable routes (no duplicates, no root, no private, no draft legal)
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevAppUrl = process.env.APP_URL;
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.APP_URL = prodOrigin;
+
+      const sitemapRes = await fetch(`${baseUrl}/sitemap.xml`, {
+        headers: {
+          Host: 'spoofed-host.attacker.example',
+          'X-Forwarded-Host': 'forwarded-host.attacker.example',
+        },
+      });
+      assert.equal(sitemapRes.status, 200);
+      const xml = await sitemapRes.text();
+      assert.match(xml, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+      assert.match(xml, /<urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9">/);
+      const locs = Array.from(xml.matchAll(/<loc>([^<]+)<\/loc>/g), (m) => m[1]);
+      assert.deepEqual(locs, [landingMeta.canonicalUrl]);
+      assert.equal(new Set(locs).size, locs.length, 'Sitemap must not contain duplicate URLs');
+      assert.doesNotMatch(
+        xml,
+        /spoofed-host|forwarded-host|\/privacy|\/terms|\/settings|\/audit|\/products|\/actions|\/api\//i
+      );
+      assert.ok(!locs.includes(`${prodOrigin}/`), 'Non-indexable Root / must not appear in sitemap.xml');
+
+      // 4. Robots.txt allows crawler inspection of noindex routes while pointing Sitemap to trusted origin only
+      const robotsRes = await fetch(`${baseUrl}/robots.txt`, {
+        headers: {
+          Host: 'spoofed-host.attacker.example',
+          'X-Forwarded-Host': 'forwarded-host.attacker.example',
+        },
+      });
+      assert.equal(robotsRes.status, 200);
+      const robotsText = await robotsRes.text();
+      assert.match(robotsText, /^Allow:\s*\/$/m);
+      assert.match(robotsText, /^Allow:\s*\/landing$/m);
+      assert.match(robotsText, /^Disallow:\s*\/api\/$/m);
+      assert.match(robotsText, new RegExp(`^Sitemap:\\s*${prodOrigin.replace(/\./g, '\\.')}/sitemap\\.xml$`, 'm'));
+      assert.doesNotMatch(robotsText, /spoofed-host|forwarded-host/i);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+    }
+
+    // 5. HTML injection preserves Phase 2 Schema.org JSON-LD on /landing and omits it on /
+    const landingHtml = injectSeoMetadataIntoHtml(rawIndexHtml, landingMeta);
+    assert.match(landingHtml, /<script type="application\/ld\+json">/);
+    const rootHtml = injectSeoMetadataIntoHtml(rawIndexHtml, rootMeta);
+    assert.doesNotMatch(rootHtml, /<script type="application\/ld\+json">/);
+    assert.doesNotMatch(rootHtml, /<link\s+rel="canonical"/i);
+  });
 });
