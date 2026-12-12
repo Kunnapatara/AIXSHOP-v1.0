@@ -1,0 +1,9 @@
+# Shopify CLI Web Process Configuration for AIXSHOP v1.0
+# Launches the existing monolithic Express + Vite server (server.ts).
+name = "aixshop-web"
+roles = ["frontend", "backend"]
+webhooks_path = "/api/shopify/webhooks"
+
+[commands]
+dev = "npm run dev"
+build = "npm run build"

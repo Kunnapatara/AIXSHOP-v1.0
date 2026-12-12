@@ -29,7 +29,9 @@
     "verify:stripe": "tsx scripts/verify/run-stripe.ts",
     "verify:smtp": "tsx scripts/verify/run-smtp.ts",
     "verify:staging-e2e": "tsx scripts/verify/run-staging-e2e.ts",
-    "verify:commercial:report": "tsx scripts/verify/generate-report.ts"
+    "verify:commercial:report": "tsx scripts/verify/generate-report.ts",
+    "shopify:check": "tsx scripts/shopify-dev.ts --check-only",
+    "shopify:dev": "tsx scripts/shopify-dev.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

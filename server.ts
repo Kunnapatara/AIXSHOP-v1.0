@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import dotenv from 'dotenv';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { createApp } from './src/server/app';
 import { getDatabaseRepository } from './src/server/db/index';
 import { validateProductionConfig } from './src/server/config/productionConfig';
+import { resolveStartupPort } from './src/server/config/shopifyCliConfig';
 import { getBillingProvider } from './src/server/billing/providerAdapter';
 import { createSessionPresenceHtmlMiddleware } from './src/server/middleware/auth';
 import {
@@ -92,7 +94,11 @@ export function injectRequestSeoHtml(
 }
 
 async function start() {
-  const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+  const inheritedParentPort = process.env.PORT;
+  if (process.env.NODE_ENV !== 'production' && process.env.NODE_ENV !== 'test') {
+    dotenv.config();
+  }
+  const PORT = resolveStartupPort(inheritedParentPort, process.env);
   const isProd = process.env.NODE_ENV === 'production';
 
   // Acquire database repository — in production this strictly requires PostgreSQL configuration
@@ -129,10 +135,11 @@ async function start() {
   const app = createApp(repo);
   app.use(createSessionPresenceHtmlMiddleware(repo));
 
+  let vite: Awaited<ReturnType<typeof createViteServer>> | null = null;
   if (!isProd) {
     console.log('[AIXSHOP] Starting development server with Vite middleware...');
     const disableHmr = process.env.DISABLE_HMR === 'true';
-    const vite = await createViteServer({
+    const devVite = await createViteServer({
       server: { 
         middlewareMode: true,
         host: '0.0.0.0',
@@ -143,6 +150,7 @@ async function start() {
       },
       appType: 'spa',
     });
+    vite = devVite;
 
     if (disableHmr) {
       app.get('/@vite/client', (_req, res) => {
@@ -214,7 +222,7 @@ export class ErrorOverlay extends HTMLElement {}
       try {
         const indexTemplatePath = path.resolve(__dirname, 'index.html');
         const rawTemplate = fs.readFileSync(indexTemplatePath, 'utf-8');
-        const transformedHtml = await vite.transformIndexHtml(req.originalUrl, rawTemplate);
+        const transformedHtml = await devVite.transformIndexHtml(req.originalUrl, rawTemplate);
         const isKnownRoute = isKnownSpaFrontendPath(normalized);
         const { html: seoHtml, indexable } = resolveRequestSeoHtml(
           transformedHtml,
@@ -234,7 +242,7 @@ export class ErrorOverlay extends HTMLElement {}
       }
     });
 
-    app.use(vite.middlewares);
+    app.use(devVite.middlewares);
   } else {
     console.log('[AIXSHOP] Serving production build from dist directory...');
     const distPath = path.resolve(__dirname, 'dist');
@@ -391,6 +399,15 @@ export class ErrorOverlay extends HTMLElement {}
         console.log('[AIXSHOP] HTTP server closed.');
       }
 
+      if (vite) {
+        try {
+          await vite.close();
+        } catch (viteErr) {
+          console.error('[AIXSHOP] Error closing Vite dev server:', viteErr);
+        }
+        vite = null;
+      }
+
       await stopRetentionPromise;
 
       if (repo.close) {
@@ -404,6 +421,10 @@ export class ErrorOverlay extends HTMLElement {}
 
       process.exit(err ? 1 : 0);
     });
+
+    if (typeof (server as any).closeIdleConnections === 'function') {
+      (server as any).closeIdleConnections();
+    }
 
     // Force exit if shutdown hangs beyond 10 seconds
     setTimeout(() => {

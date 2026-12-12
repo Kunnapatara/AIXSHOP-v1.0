@@ -7,3 +7,5 @@ reports/
 *.log
 .env*
 !.env.example
+shopify.app.dev.toml
+.shopify/

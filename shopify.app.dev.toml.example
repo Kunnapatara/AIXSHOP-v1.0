@@ -1,0 +1,47 @@
+# Local Development Shopify App Configuration Template for AIXSHOP v1.0
+#
+# USAGE:
+#   1. Copy this file to `shopify.app.dev.toml` (gitignored so local IDs/URLs are never committed):
+#        cp shopify.app.dev.toml.example shopify.app.dev.toml
+#   2. Link ONLY an operator-approved non-production Development App (NEVER modify FeedGenius
+#      or its active version without explicit operator approval):
+#        shopify app config link --config dev
+#      Or set `client_id` to your approved non-production Dev App Client ID below.
+#   3. Run:
+#        npm run shopify:dev
+#      (or: shopify app dev --config dev)
+#
+# SECURITY & PARTNER APP SAFETY:
+#   - Never commit real Client Secrets (`SHOPIFY_API_SECRET`) or Admin access tokens here.
+#   - Keep `automatically_update_urls_on_dev = false` if there is ANY chance the linked app
+#     shares settings with an existing app; set to `true` ONLY when `client_id` belongs to
+#     a dedicated, isolated non-production Development App so Shopify CLI can sync the
+#     ephemeral Cloudflare tunnel URL (`https://<tunnel>.trycloudflare.com`).
+#   - Do NOT add `write_themes` or `write_products` here; Phase 1 storefront & sync require `read_products`.
+
+name = "aixshop-dev"
+# client_id = "<YOUR_NON_PRODUCTION_DEV_APP_CLIENT_ID>"
+application_url = "https://example.com"
+embedded = false
+
+[build]
+automatically_update_urls_on_dev = false
+# dev_store_url = "<your-dev-store>.myshopify.com"
+
+[access_scopes]
+scopes = "read_products"
+
+[auth]
+# Replace https://example.com with your active dev tunnel origin if automatically_update_urls_on_dev = false
+redirect_urls = [
+  "https://example.com/api/shopify/callback"
+]
+
+[webhooks]
+api_version = "2026-10"
+# Operational webhooks are registered at runtime via Admin GraphQL to:
+#   {SHOPIFY_APP_URL}/api/shopify/webhooks
+# Mandatory compliance webhook endpoints exposed by server.ts / shopifyRoutes.ts:
+#   {SHOPIFY_APP_URL}/api/shopify/webhooks/customers/data_request
+#   {SHOPIFY_APP_URL}/api/shopify/webhooks/customers/redact
+#   {SHOPIFY_APP_URL}/api/shopify/webhooks/shop/redact
