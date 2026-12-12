@@ -1015,16 +1015,17 @@ describe('Phase 1: Shopify Storefront Structured Data (Theme App Extension + Bac
       return { userId: regBody.user.id as string, workspaceId: regBody.workspace.id as string, cookie };
     }
 
-    test('builds Shopify App Embed activation URL using SHOPIFY_API_KEY/{handle}, template=product, and URL encoding while keeping deprecated UUID fallback', () => {
+    test('builds Shopify App Embed activation URL strictly from SHOPIFY_API_KEY/{handle}, template=product, and URL encoding while rejecting UUID/UID fallbacks', () => {
       const savedApiKey = process.env.SHOPIFY_API_KEY;
       const savedUuid = process.env.SHOPIFY_THEME_APP_EXTENSION_UUID;
       const savedUid = process.env.SHOPIFY_THEME_APP_EXTENSION_UID;
       const savedHandle = process.env.SHOPIFY_THEME_APP_EXTENSION_HANDLE;
 
       try {
-        // 1. Primary Shopify spec: {api_key}/{handle} with SHOPIFY_API_KEY taking precedence over deprecated UUID
+        // 1. Valid SHOPIFY_API_KEY generates {api_key}/product-schema even if UUID/UID are also present
         process.env.SHOPIFY_API_KEY = '4f9f6772986151b160e59ae5d34ba8dd';
         process.env.SHOPIFY_THEME_APP_EXTENSION_UUID = 'ab12cd34-ef56-7890-1234-abcdef123456';
+        process.env.SHOPIFY_THEME_APP_EXTENSION_UID = 'uid99887766';
         delete process.env.SHOPIFY_THEME_APP_EXTENSION_HANDLE;
 
         assert.equal(
@@ -1052,27 +1053,56 @@ describe('Phase 1: Shopify Storefront Structured Data (Theme App Extension + Bac
         );
         assert.equal(isValidShopifyThemeEditorUrl(primaryLinks.activateAppEmbedUrl, SHOP_DOMAIN), true);
 
-        // 2. Placeholder API key & no fallback -> activateAppEmbedUrl is null, generic editor link remains safe
-        process.env.SHOPIFY_API_KEY = 'your_shopify_client_id';
+        // 2. Missing / empty SHOPIFY_API_KEY -> no activation link, normal Theme Editor link preserved
+        delete process.env.SHOPIFY_API_KEY;
         delete process.env.SHOPIFY_THEME_APP_EXTENSION_UUID;
         delete process.env.SHOPIFY_THEME_APP_EXTENSION_UID;
-        const unconfiguredLinks = buildStorefrontExtensionLinks(SHOP_DOMAIN);
-        assert.equal(unconfiguredLinks.extensionUuidConfigured, false);
-        assert.equal(unconfiguredLinks.activateAppEmbedUrl, null);
-        assert.equal(isValidShopifyThemeEditorUrl(unconfiguredLinks.themeEditorAppsUrl, SHOP_DOMAIN), true);
+        const missingLinks = buildStorefrontExtensionLinks(SHOP_DOMAIN);
+        assert.equal(missingLinks.extensionUuidConfigured, false);
+        assert.equal(missingLinks.activateAppEmbedUrl, null);
+        assert.equal(
+          missingLinks.themeEditorAppsUrl,
+          `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&template=product`
+        );
+        assert.equal(isValidShopifyThemeEditorUrl(missingLinks.themeEditorAppsUrl, SHOP_DOMAIN), true);
 
-        // 3. Legacy fallback only when SHOPIFY_API_KEY is absent
+        // 3. Placeholder SHOPIFY_API_KEY -> no activation link, normal Theme Editor link preserved
+        for (const placeholder of ['your_shopify_client_id', 'replace_me', 'placeholder_client_id', '   ']) {
+          process.env.SHOPIFY_API_KEY = placeholder;
+          const placeholderLinks = buildStorefrontExtensionLinks(SHOP_DOMAIN);
+          assert.equal(placeholderLinks.extensionUuidConfigured, false);
+          assert.equal(placeholderLinks.activateAppEmbedUrl, null);
+          assert.equal(isValidShopifyThemeEditorUrl(placeholderLinks.themeEditorAppsUrl, SHOP_DOMAIN), true);
+        }
+
+        // 4. UUID alone cannot generate an activation link
         delete process.env.SHOPIFY_API_KEY;
         process.env.SHOPIFY_THEME_APP_EXTENSION_UUID = 'ab12cd34-ef56-7890-1234-abcdef123456';
-        const fallbackLinks = buildStorefrontExtensionLinks(SHOP_DOMAIN);
-        assert.equal(fallbackLinks.extensionUuidConfigured, true);
+        delete process.env.SHOPIFY_THEME_APP_EXTENSION_UID;
+        const uuidOnlyLinks = buildStorefrontExtensionLinks(SHOP_DOMAIN);
+        assert.equal(uuidOnlyLinks.extensionUuidConfigured, false);
+        assert.equal(uuidOnlyLinks.activateAppEmbedUrl, null);
         assert.equal(
-          new URL(fallbackLinks.activateAppEmbedUrl!).searchParams.get('activateAppId'),
-          'ab12cd34-ef56-7890-1234-abcdef123456/product-schema'
+          uuidOnlyLinks.themeEditorAppsUrl,
+          `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&template=product`
         );
-        assert.equal(isValidShopifyThemeEditorUrl(fallbackLinks.activateAppEmbedUrl, SHOP_DOMAIN), true);
+        assert.equal(isValidShopifyThemeEditorUrl(uuidOnlyLinks.themeEditorAppsUrl, SHOP_DOMAIN), true);
 
-        // 4. Invalid shop domain returns null links cleanly
+        // 5. UID alone cannot generate an activation link
+        delete process.env.SHOPIFY_API_KEY;
+        delete process.env.SHOPIFY_THEME_APP_EXTENSION_UUID;
+        process.env.SHOPIFY_THEME_APP_EXTENSION_UID = 'ab12cd34-ef56-7890-1234-abcdef123456';
+        const uidOnlyLinks = buildStorefrontExtensionLinks(SHOP_DOMAIN);
+        assert.equal(uidOnlyLinks.extensionUuidConfigured, false);
+        assert.equal(uidOnlyLinks.activateAppEmbedUrl, null);
+        assert.equal(
+          uidOnlyLinks.themeEditorAppsUrl,
+          `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&template=product`
+        );
+        assert.equal(isValidShopifyThemeEditorUrl(uidOnlyLinks.themeEditorAppsUrl, SHOP_DOMAIN), true);
+
+        // 6. Invalid shop domain returns null links cleanly
+        process.env.SHOPIFY_API_KEY = '4f9f6772986151b160e59ae5d34ba8dd';
         assert.deepEqual(buildStorefrontExtensionLinks('evil.example.com'), {
           themeEditorAppsUrl: null,
           activateAppEmbedUrl: null,
