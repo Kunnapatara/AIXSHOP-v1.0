@@ -1,9 +1,11 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   isCompatibleNodeVersion,
   resolveServerPort,
@@ -231,6 +233,125 @@ describe('Shopify CLI Development Integration Configuration', () => {
     assert.match(serverTxt, /resolveStartupPort\(inheritedParentPort, process\.env\)/);
     assert.match(serverTxt, /await vite\.close\(\)/);
     assert.match(serverTxt, /closeIdleConnections/);
+  });
+
+  test('server.ts restricts Vite allowedHosts to .trycloudflare.com without disabling host validation', () => {
+    const serverTxt = fs.readFileSync(path.join(ROOT_DIR, 'server.ts'), 'utf8');
+    assert.match(serverTxt, /allowedHosts:\s*\[\s*'\.trycloudflare\.com'\s*\]/);
+    assert.doesNotMatch(serverTxt, /allowedHosts:\s*true/);
+  });
+
+  test('runtime Vite middleware serves /, /@vite/client, /src/main.tsx, and /@react-refresh for .trycloudflare.com and rejects untrusted Host with 403', async () => {
+    const freePort = await new Promise<number>((resolve, reject) => {
+      const srv = net.createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        srv.close((err) => (err ? reject(err) : resolve(port)));
+      });
+    });
+
+    const tsxBin = path.join(ROOT_DIR, 'node_modules/.bin/tsx');
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.PORT;
+    delete env.SERVER_PORT;
+    delete env.BACKEND_PORT;
+    delete env.FRONTEND_PORT;
+    delete env.DISABLE_HMR;
+    env.NODE_ENV = 'development';
+    env.PORT = String(freePort);
+
+    const child = spawn(tsxBin, ['server.ts'], {
+      cwd: ROOT_DIR,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let logs = '';
+    child.stdout.on('data', (chunk) => {
+      logs += chunk.toString();
+    });
+    child.stderr.on('data', (chunk) => {
+      logs += chunk.toString();
+    });
+
+    const requestWithHost = (
+      reqPath: string,
+      hostHeader: string,
+      accept = '*/*'
+    ): Promise<{ status: number; body: string }> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: freePort,
+            path: reqPath,
+            method: 'GET',
+            headers: {
+              Host: hostHeader,
+              Accept: accept,
+            },
+          },
+          (res) => {
+            let body = '';
+            res.on('data', (d) => {
+              body += d.toString();
+            });
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    try {
+      let ready = false;
+      for (let i = 0; i < 60; i++) {
+        try {
+          const health = await requestWithHost('/api/health/live', `127.0.0.1:${freePort}`);
+          if (health.status === 200) {
+            ready = true;
+            break;
+          }
+        } catch {
+          // wait for server startup
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      assert.equal(ready, true, `server.ts did not become ready on port ${freePort}. Logs:\n${logs}`);
+
+      const tunnelHost = 'shopify-cli-tunnel-verify.trycloudflare.com';
+
+      const rootRes = await requestWithHost('/', tunnelHost, 'text/html');
+      assert.equal(rootRes.status, 200, `GET / via tunnel host failed: ${rootRes.status}`);
+      assert.match(rootRes.body, /\/src\/main\.tsx/);
+
+      const viteClientRes = await requestWithHost('/@vite/client', tunnelHost);
+      assert.equal(viteClientRes.status, 200, `GET /@vite/client via tunnel host returned ${viteClientRes.status}`);
+
+      const mainTsxRes = await requestWithHost('/src/main.tsx', tunnelHost);
+      assert.equal(mainTsxRes.status, 200, `GET /src/main.tsx via tunnel host returned ${mainTsxRes.status}`);
+
+      const reactRefreshRes = await requestWithHost('/@react-refresh', tunnelHost);
+      assert.equal(reactRefreshRes.status, 200, `GET /@react-refresh via tunnel host returned ${reactRefreshRes.status}`);
+
+      const localMainRes = await requestWithHost('/src/main.tsx', `127.0.0.1:${freePort}`);
+      assert.equal(localMainRes.status, 200, `GET /src/main.tsx via localhost failed: ${localMainRes.status}`);
+
+      const blockedRes = await requestWithHost('/src/main.tsx', 'untrusted-rebinding.example.com');
+      assert.equal(blockedRes.status, 403, `Untrusted Host should remain blocked with 403, got ${blockedRes.status}`);
+    } finally {
+      const exitPromise = new Promise<number | null>((resolve) => {
+        if (child.exitCode !== null) {
+          resolve(child.exitCode);
+          return;
+        }
+        child.once('exit', (code) => resolve(code));
+      });
+      child.kill('SIGTERM');
+      const exitCode = await exitPromise;
+      assert.equal(exitCode, 0, `Expected clean exit 0 on SIGTERM, got ${exitCode}. Logs:\n${logs}`);
+    }
   });
 
   test('scripts/shopify-dev.ts --check-only --json reports readiness cleanly', () => {

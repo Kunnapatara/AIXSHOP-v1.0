@@ -144,6 +144,7 @@ async function start() {
         middlewareMode: true,
         host: '0.0.0.0',
         port: PORT,
+        allowedHosts: ['.trycloudflare.com'],
         hmr: !disableHmr,
         ...(disableHmr ? { ws: false } : {}),
         watch: disableHmr ? null : {},
