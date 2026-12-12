@@ -580,6 +580,54 @@ class ApiClient {
     return this.request(`/api/shopify/write-back/history?limit=${limit}`);
   }
 
+  // Shopify Storefront Structured Data (Theme App Extension) Endpoints
+  async getShopifyStorefrontStatus(): Promise<
+    import('../domain/storefront/schemaTypes').StorefrontStatusResponse & { success?: boolean }
+  > {
+    return this.request('/api/shopify/storefront/status');
+  }
+
+  async runShopifyStorefrontPreflight(options?: {
+    productHandle?: string;
+    maxProducts?: number;
+  }): Promise<{
+    success: boolean;
+    preflight: import('../domain/storefront/schemaTypes').PreflightResult;
+    status: import('../domain/storefront/schemaTypes').StorefrontStatusResponse;
+  }> {
+    return this.request('/api/shopify/storefront/preflight', {
+      method: 'POST',
+      body: JSON.stringify(options || {}),
+    });
+  }
+
+  async updateShopifyStorefrontConsent(input: {
+    granted: boolean;
+    consentC?: boolean;
+  }): Promise<{
+    success: boolean;
+    status: import('../domain/storefront/schemaTypes').StorefrontStatusResponse;
+  }> {
+    return this.request('/api/shopify/storefront/consent', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async verifyShopifyStorefrontSchema(options?: {
+    mode?: 'activation' | 'removal';
+    productHandle?: string;
+  }): Promise<{
+    success: boolean;
+    verification: import('../domain/storefront/schemaTypes').VerificationResult;
+    status: import('../domain/storefront/schemaTypes').StorefrontStatusResponse;
+  }> {
+    return this.request('/api/shopify/storefront/verify', {
+      method: 'POST',
+      body: JSON.stringify(options || {}),
+    });
+  }
+
   // AI Discovery Endpoints
   async getDiscoveryAudit(): Promise<{
     success: boolean;

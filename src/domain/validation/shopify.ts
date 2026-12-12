@@ -388,6 +388,50 @@ export function isValidShopifyAuthUrl(rawUrl: unknown): rawUrl is string {
 }
 
 /**
+ * Validates that a Shopify Theme Editor App Embed deep link strictly targets HTTPS
+ * on the expected *.myshopify.com store domain at /admin/themes/current/editor?context=apps.
+ */
+export function isValidShopifyThemeEditorUrl(
+  rawUrl: unknown,
+  expectedShopDomain?: string | null
+): rawUrl is string {
+  if (!isValidExternalHttpUrl(rawUrl, { requireHttps: true })) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.port !== '') {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (!isValidShopDomain(hostname)) {
+      return false;
+    }
+    if (expectedShopDomain) {
+      const normalizedExpected = normalizeShopDomain(expectedShopDomain);
+      if (!normalizedExpected || hostname !== normalizedExpected) {
+        return false;
+      }
+    }
+    if (parsed.pathname !== '/admin/themes/current/editor') {
+      return false;
+    }
+    if (parsed.searchParams.get('context') !== 'apps') {
+      return false;
+    }
+    const activateAppId = parsed.searchParams.get('activateAppId');
+    if (activateAppId !== null) {
+      if (!/^[a-zA-Z0-9_-]{6,128}\/[a-zA-Z0-9_-]{1,64}$/.test(activateAppId)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Safely navigates the browser to a validated external URL.
  */
 export function redirectBrowser(url: string): void {

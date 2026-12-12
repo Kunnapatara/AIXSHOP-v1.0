@@ -1,0 +1,214 @@
+{%- if request.page_type == 'product' and product != blank -%}
+  {%- assign _currency = cart.currency.iso_code | default: shop.currency -%}
+  {%- assign _curr_token = ',' | append: _currency | append: ',' -%}
+  {%- assign _zero_dec_tokens = ',BIF,CLP,DJF,GNF,ISK,JPY,KMF,KRW,MGA,PYG,RWF,UGX,VND,VUV,XAF,XOF,XPF,' -%}
+  {%- assign _desc = product.description | strip_html | strip | truncate: 5000 -%}
+  {%- assign _prod_url = shop.url | append: product.url -%}
+  {%- if product.featured_image != blank -%}
+    {%- assign _feat_img_raw = product.featured_image | image_url: width: 1200 -%}
+    {%- if _feat_img_raw contains '://' -%}
+      {%- assign _feat_img = _feat_img_raw -%}
+    {%- else -%}
+      {%- assign _feat_img = 'https:' | append: _feat_img_raw -%}
+    {%- endif -%}
+  {%- else -%}
+    {%- assign _feat_img = '' -%}
+  {%- endif -%}
+
+  <script type="application/ld+json" id="aixshop-product-schema">
+  {%- if product.has_only_default_variant or product.variants.size <= 1 -%}
+    {%- assign _v = product.selected_or_first_available_variant | default: product.variants.first -%}
+    {%- assign _v_url = _v.url | default: product.url -%}
+    {%- assign _full_v_url = shop.url | append: _v_url -%}
+    {
+      "@context": "https://schema.org",
+      "@type": "Product",
+      "name": {{ product.title | json | replace: '</', '<\/' }},
+      "url": {{ _full_v_url | json | replace: '</', '<\/' }}
+      {%- if _feat_img != blank -%}
+      ,"image": {{ _feat_img | json | replace: '</', '<\/' }}
+      {%- endif -%}
+      {%- if _desc != blank -%}
+      ,"description": {{ _desc | json | replace: '</', '<\/' }}
+      {%- endif -%}
+      {%- if product.vendor != blank -%}
+      ,"brand": {
+        "@type": "Brand",
+        "name": {{ product.vendor | json | replace: '</', '<\/' }}
+      }
+      {%- endif -%}
+      {%- if _v != blank -%}
+        {%- assign _sku = _v.sku | strip -%}
+        {%- if _sku != blank -%}
+        ,"sku": {{ _sku | json | replace: '</', '<\/' }}
+        {%- endif -%}
+        {%- assign _raw_barcode = _v.barcode | strip -%}
+        {%- assign _non_digits = _raw_barcode | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
+        {%- if _raw_barcode != blank and _non_digits == blank -%}
+          {%- if _raw_barcode.size == 8 -%}
+          ,"gtin8": {{ _raw_barcode | json | replace: '</', '<\/' }}
+          {%- elsif _raw_barcode.size == 12 -%}
+          ,"gtin12": {{ _raw_barcode | json | replace: '</', '<\/' }}
+          {%- elsif _raw_barcode.size == 13 -%}
+          ,"gtin13": {{ _raw_barcode | json | replace: '</', '<\/' }}
+          {%- elsif _raw_barcode.size == 14 -%}
+          ,"gtin14": {{ _raw_barcode | json | replace: '</', '<\/' }}
+          {%- endif -%}
+        {%- endif -%}
+        {%- assign _cents = _v.price | plus: 0 -%}
+        {%- if _zero_dec_tokens contains _curr_token -%}
+          {%- assign _price_str = _cents | divided_by: 100 | append: '' -%}
+        {%- else -%}
+          {%- assign _whole = _cents | divided_by: 100 -%}
+          {%- assign _frac = _cents | modulo: 100 -%}
+          {%- if _frac < 10 -%}
+            {%- assign _frac_str = '0' | append: _frac -%}
+          {%- else -%}
+            {%- assign _frac_str = _frac | append: '' -%}
+          {%- endif -%}
+          {%- assign _price_str = _whole | append: '.' | append: _frac_str -%}
+        {%- endif -%}
+        ,"offers": {
+          "@type": "Offer",
+          "url": {{ _full_v_url | json | replace: '</', '<\/' }},
+          "price": {{ _price_str | json | replace: '</', '<\/' }},
+          "priceCurrency": {{ _currency | json | replace: '</', '<\/' }},
+          "availability": "{%- if _v.available -%}https://schema.org/InStock{%- else -%}https://schema.org/OutOfStock{%- endif -%}",
+          "itemCondition": "https://schema.org/NewCondition"
+        }
+      {%- endif -%}
+    }
+  {%- else -%}
+    {
+      "@context": "https://schema.org",
+      "@type": "ProductGroup",
+      "productGroupID": {{ product.id | append: '' | json | replace: '</', '<\/' }},
+      "name": {{ product.title | json | replace: '</', '<\/' }},
+      "url": {{ _prod_url | json | replace: '</', '<\/' }}
+      {%- if _feat_img != blank -%}
+      ,"image": {{ _feat_img | json | replace: '</', '<\/' }}
+      {%- endif -%}
+      {%- if _desc != blank -%}
+      ,"description": {{ _desc | json | replace: '</', '<\/' }}
+      {%- endif -%}
+      {%- if product.vendor != blank -%}
+      ,"brand": {
+        "@type": "Brand",
+        "name": {{ product.vendor | json | replace: '</', '<\/' }}
+      }
+      {%- endif -%}
+      {%- assign _has_varies = false -%}
+      {%- for _opt in product.options_with_values -%}
+        {%- assign _opt_clean = _opt.name | strip -%}
+        {%- if _opt_clean != blank and _opt_clean != 'Title' -%}
+          {%- assign _has_varies = true -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- if _has_varies -%}
+      ,"variesBy": [
+        {%- assign _vb_first = true -%}
+        {%- for _opt in product.options_with_values -%}
+          {%- assign _opt_clean = _opt.name | strip -%}
+          {%- if _opt_clean != blank and _opt_clean != 'Title' -%}
+            {%- unless _vb_first -%},{%- endunless -%}
+            {%- assign _vb_first = false -%}
+            {%- assign _opt_lower = _opt_clean | downcase -%}
+            {%- if _opt_lower == 'color' or _opt_lower == 'colour' -%}
+              "https://schema.org/color"
+            {%- elsif _opt_lower == 'size' -%}
+              "https://schema.org/size"
+            {%- elsif _opt_lower == 'material' -%}
+              "https://schema.org/material"
+            {%- elsif _opt_lower == 'pattern' -%}
+              "https://schema.org/pattern"
+            {%- else -%}
+              {{ _opt_clean | json | replace: '</', '<\/' }}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+      ]
+      {%- endif -%}
+      ,"hasVariant": [
+        {%- for _v in product.variants -%}
+          {%- unless forloop.first -%},{%- endunless -%}
+          {%- assign _v_url = _v.url | default: product.url -%}
+          {%- assign _full_v_url = shop.url | append: _v_url -%}
+          {%- assign _v_title_clean = _v.title | strip -%}
+          {%- if _v_title_clean != blank and _v_title_clean != 'Default Title' -%}
+            {%- assign _v_name = product.title | append: ' - ' | append: _v_title_clean -%}
+          {%- else -%}
+            {%- assign _v_name = product.title -%}
+          {%- endif -%}
+          {%- if _v.featured_image != blank -%}
+            {%- assign _v_img_raw = _v.featured_image | image_url: width: 1200 -%}
+            {%- if _v_img_raw contains '://' -%}
+              {%- assign _v_img = _v_img_raw -%}
+            {%- else -%}
+              {%- assign _v_img = 'https:' | append: _v_img_raw -%}
+            {%- endif -%}
+          {%- else -%}
+            {%- assign _v_img = _feat_img -%}
+          {%- endif -%}
+          {%- assign _cents = _v.price | plus: 0 -%}
+          {%- if _zero_dec_tokens contains _curr_token -%}
+            {%- assign _price_str = _cents | divided_by: 100 | append: '' -%}
+          {%- else -%}
+            {%- assign _whole = _cents | divided_by: 100 -%}
+            {%- assign _frac = _cents | modulo: 100 -%}
+            {%- if _frac < 10 -%}
+              {%- assign _frac_str = '0' | append: _frac -%}
+            {%- else -%}
+              {%- assign _frac_str = _frac | append: '' -%}
+            {%- endif -%}
+            {%- assign _price_str = _whole | append: '.' | append: _frac_str -%}
+          {%- endif -%}
+          {
+            "@type": "Product",
+            "name": {{ _v_name | json | replace: '</', '<\/' }},
+            "url": {{ _full_v_url | json | replace: '</', '<\/' }}
+            {%- if _v_img != blank -%}
+            ,"image": {{ _v_img | json | replace: '</', '<\/' }}
+            {%- endif -%}
+            {%- assign _sku = _v.sku | strip -%}
+            {%- if _sku != blank -%}
+            ,"sku": {{ _sku | json | replace: '</', '<\/' }}
+            {%- endif -%}
+            {%- assign _raw_barcode = _v.barcode | strip -%}
+            {%- assign _non_digits = _raw_barcode | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
+            {%- if _raw_barcode != blank and _non_digits == blank -%}
+              {%- if _raw_barcode.size == 8 -%}
+              ,"gtin8": {{ _raw_barcode | json | replace: '</', '<\/' }}
+              {%- elsif _raw_barcode.size == 12 -%}
+              ,"gtin12": {{ _raw_barcode | json | replace: '</', '<\/' }}
+              {%- elsif _raw_barcode.size == 13 -%}
+              ,"gtin13": {{ _raw_barcode | json | replace: '</', '<\/' }}
+              {%- elsif _raw_barcode.size == 14 -%}
+              ,"gtin14": {{ _raw_barcode | json | replace: '</', '<\/' }}
+              {%- endif -%}
+            {%- endif -%}
+            ,"offers": {
+              "@type": "Offer",
+              "url": {{ _full_v_url | json | replace: '</', '<\/' }},
+              "price": {{ _price_str | json | replace: '</', '<\/' }},
+              "priceCurrency": {{ _currency | json | replace: '</', '<\/' }},
+              "availability": "{%- if _v.available -%}https://schema.org/InStock{%- else -%}https://schema.org/OutOfStock{%- endif -%}",
+              "itemCondition": "https://schema.org/NewCondition"
+            }
+          }
+        {%- endfor -%}
+      ]
+    }
+  {%- endif -%}
+  </script>
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "t:blocks.product_schema.name",
+  "target": "head",
+  "enabled_on": {
+    "templates": ["product"]
+  },
+  "settings": []
+}
+{% endschema %}

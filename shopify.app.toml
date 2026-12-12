@@ -1,0 +1,18 @@
+# Shopify CLI App Configuration for AIXSHOP Theme App Extension
+# Bind this file to your Partner App before deploying extensions:
+#   shopify app config link
+#   shopify app deploy
+# Never commit real API secrets or customer credentials into this file.
+
+name = "aixshop"
+application_url = "https://example.com"
+embedded = false
+
+[access_scopes]
+scopes = "read_products"
+
+[auth]
+redirect_urls = []
+
+[webhooks]
+api_version = "2026-10"

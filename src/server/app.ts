@@ -11,6 +11,7 @@ import { createStoreRoutes } from './routes/storeRoutes';
 import { createBillingRoutes } from './routes/billingRoutes';
 import { createAuditRoutes } from './routes/auditRoutes';
 import { createShopifyRoutes } from './routes/shopifyRoutes';
+import { createShopifyStorefrontRoutes } from './routes/shopifyStorefrontRoutes';
 import { createDiscoveryRoutes } from './routes/discoveryRoutes';
 import { createBusinessProfileRoutes } from './routes/businessProfileRoutes';
 import { createFeedRoutes } from './routes/feedRoutes';
@@ -725,6 +726,7 @@ export function createApp(
   app.use('/api/store', createStoreRoutes(repo));
   app.use('/api/billing', createBillingRoutes(repo));
   app.use('/api/audit', createAuditRoutes(repo));
+  app.use('/api/shopify/storefront', createShopifyStorefrontRoutes(repo));
   app.use('/api/shopify', createShopifyRoutes(repo));
   app.use('/api/discovery', createDiscoveryRoutes(repo));
   app.use('/api/business-profile', createBusinessProfileRoutes(repo));
