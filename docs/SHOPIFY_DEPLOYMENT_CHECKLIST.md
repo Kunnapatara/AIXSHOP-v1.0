@@ -4,31 +4,72 @@ This runbook defines the authoritative deployment, configuration, and verificati
 
 ---
 
-## 1. Prerequisites & Shopify Partner Setup
+## 1. Prerequisites, Existing Shopify App (`FeedGenius`) Policy & Readiness
 
-1. **Shopify Partner Account**:
-   - Log in to your [Shopify Partner Dashboard](https://partners.shopify.com).
-   - Navigate to **Apps** > **Create App** > **Create an app manually**.
-   - App Name: `AIXSHOP Catalog & Truth Auditor` (or your preferred branded name).
+> **IMPORTANT — Existing Shopify Partner App Policy (`FeedGenius`):**
+> - A Shopify Partner App named **`FeedGenius`** already exists in the Partner account.
+> - **Do NOT create a new Shopify Partner App by default.**
+> - **Do NOT modify, rename, delete, rotate credentials for, or publish a new App Version of `FeedGenius`** without explicit operator review and approval.
+> - **Do NOT assume `FeedGenius` can be reused directly for staging** until its existing installations, configuration, and active usage are verified.
 
-2. **App Configuration & Credentials**:
-   - In Partner Dashboard > App Setup:
-     - **Client ID**: Copy into `SHOPIFY_API_KEY`.
-     - **Client Secret**: Copy into `SHOPIFY_API_SECRET`.
-     - **App URL**: Set to your production domain (e.g. `https://your-domain.run.app`).
-     - **Allowed redirection URL(s)**:
-       `https://your-domain.run.app/api/shopify/callback`
+### 1A. Safe Read-Only Evaluation Procedure for `FeedGenius`
 
-3. **Access Scopes**:
-   - Under **Configuration** > **Admin API integration**:
-     - Request access scopes: `read_products` (mandatory).
-     - Optional additional scopes for future extensions: `read_inventory`, `read_orders`.
-   - Set in environment: `SHOPIFY_SCOPES="read_products"`.
+Before linking `shopify.app.toml` or inserting Partner App credentials into staging:
+1. Log in to the [Shopify Partner Dashboard](https://partners.shopify.com) and inspect the existing **`FeedGenius`** app **in read-only mode only**:
+   - **Active Installs / Merchants**: Check whether any live/merchant stores currently have `FeedGenius` installed. If live stores depend on it, keep it untouched and request explicit operator approval before using a separate non-production dev/staging app.
+   - **Existing App URL & Allowed Redirection URL(s)**: Record what `App URL`, `Allowed redirection URL(s)`, and GDPR compliance webhook URLs are currently bound.
+   - **Existing Access Scopes & Distribution**: Inspect configured scopes, webhook subscriptions, and public/custom distribution status.
+   - **Existing Theme App Extensions**: Check whether any Theme App Extension or App Embed already exists under `FeedGenius` so deploying `aixshop-structured-data` will not collide with or overwrite an existing extension.
+2. Only after an operator approves which Shopify Partner App will serve staging:
+   - Copy **Client ID** into server secret manager (`SHOPIFY_API_KEY`).
+   - Copy **Client Secret** into server secret manager (`SHOPIFY_API_SECRET`). **Never commit Client Secrets or access tokens to the repository.**
 
-4. **API Version Pinning**:
-   - Shopify releases quarterly Admin GraphQL API versions (`YYYY-01`, `YYYY-04`, `YYYY-07`, `YYYY-10`).
-   - Pin in environment: `SHOPIFY_API_VERSION="2026-10"`.
-   - Never use `unstable` or release candidates in production.
+### 1B. Settings Requiring a Real Staging HTTPS URL
+
+Do **not** bind `shopify.app.toml` or enable Shopify OAuth in staging until a real deployed staging HTTPS origin (`<STAGING_HTTPS_URL>`) is provisioned. The following settings depend directly on that real staging URL:
+- **Runtime environment variables**:
+  - `APP_URL="<STAGING_HTTPS_URL>"`
+  - `SHOPIFY_APP_URL="<STAGING_HTTPS_URL>"`
+  - `SHOPIFY_REDIRECT_URI="<STAGING_HTTPS_URL>/api/shopify/callback"` (optional override; defaults to `{SHOPIFY_APP_URL}/api/shopify/callback`)
+  - `SHOPIFY_WEBHOOK_URL="<STAGING_HTTPS_URL>/api/shopify/webhooks"` (optional override; defaults to `{SHOPIFY_APP_URL}/api/shopify/webhooks`)
+- **`shopify.app.toml`** (currently keeps non-live placeholders `application_url = "https://example.com"` and `redirect_urls = []` until linked):
+  - `application_url = "<STAGING_HTTPS_URL>"`
+  - `[auth].redirect_urls = ["<STAGING_HTTPS_URL>/api/shopify/callback"]`
+- **Shopify Partner Dashboard** (for the approved staging Partner App):
+  - **App URL**: `<STAGING_HTTPS_URL>`
+  - **Allowed redirection URL(s)**: `<STAGING_HTTPS_URL>/api/shopify/callback`
+  - **GDPR Mandatory Compliance Webhook URLs**:
+    - `<STAGING_HTTPS_URL>/api/shopify/webhooks/customers/data_request`
+    - `<STAGING_HTTPS_URL>/api/shopify/webhooks/customers/redact`
+    - `<STAGING_HTTPS_URL>/api/shopify/webhooks/shop/redact`
+
+### 1C. Minimum Access Scopes & API Version Pinning
+
+- **Phase 1 Storefront Structured Data & Read-Only Catalog Inspection**:
+  - `[access_scopes].scopes = "read_products"` in `shopify.app.toml` and `SHOPIFY_SCOPES="read_products"` in runtime environment.
+  - **Do NOT request `write_themes`** (AIXSHOP never edits merchant theme files).
+  - **Do NOT request `write_products`** for Phase 1 storefront structured data.
+- **API Version Pinning**:
+  - Shopify releases quarterly Admin GraphQL API versions (`YYYY-01`, `YYYY-04`, `YYYY-07`, `YYYY-10`).
+  - Pin `SHOPIFY_API_VERSION="2026-10"` (`[webhooks].api_version = "2026-10"` in `shopify.app.toml`).
+  - Never use `unstable` or release candidates in staging/production.
+
+### 1D. Phase 1 Theme App Extension (`aixshop-structured-data`) Deployment & Consent Model
+
+- **Extension location**: `extensions/aixshop-structured-data/`
+  - App Embed Liquid block: `extensions/aixshop-structured-data/blocks/product-schema.liquid` (`target: "head"`, `enabled_on.templates: ["product"]`, outputs `<script type="application/ld+json" id="aixshop-product-schema">`).
+  - Block handle: `product-schema` (filename stem without `.liquid`).
+- **Deep-Link Format (`activateAppId`)**:
+  - Per Shopify's current App Embed deep-linking specification, AIXSHOP constructs:
+    `https://<myshopifyDomain>/admin/themes/current/editor?context=apps&template=product&activateAppId={api_key}/{handle}`
+  - `{api_key}` is sourced from `SHOPIFY_API_KEY` (the approved Partner App Client ID) and `{handle}` defaults to `product-schema`.
+- **Separated Consents & Manual Merchant Control**:
+  - **Consent A** (Shopify OAuth `read_products`): read-only Admin API access; does not modify storefront output.
+  - **Consent B** (Storefront Schema opt-in): merchant reviews Schema Conflict Preflight and public field disclosures before approving Consent B.
+  - **Consent C** (Product Feed distribution): remains locked inactive in Phase 1.
+  - **Manual Activation / Removal**: Merchants toggle **AIXSHOP Product Structured Data** manually inside Shopify Theme Editor and click **Save**. Revoking Consent B inside AIXSHOP prevents future AIXSHOP-assisted checks, but merchants must also disable the App Embed and click **Save** in Shopify Theme Editor to remove storefront output.
+- **Extension Deployment Prerequisite**:
+  - Deploying the Theme App Extension requires **Shopify CLI** authenticated against the approved Partner App (`shopify app config link` followed by `shopify app deploy`) and manual activation on a Shopify Development Store.
 
 ---
 
@@ -182,23 +223,17 @@ And exposes mandatory Shopify App Store GDPR compliance webhook endpoints (HMAC-
 
 ## 7. Verification Truth Boundary & Test Gate
 
-| Check / Gate | Target | Verification Method | Status |
+This table strictly separates **Code & Local Automated Checks**, **GitHub Actions CI Checks**, and **External Live Shopify Dev Store Validation**:
+
+| Layer / Check | Scope & Environment | Verification Method | Status |
 |:---|:---|:---|:---|
-| **TypeScript Build** | Zero type errors | `npm run lint` / `tsc --noEmit` | **PASS** |
-| **Vite Bundle Build** | Zero bundling errors | `npm run build` | **PASS** |
-| **Unit & Integration Suite** | All unit & integration tests passing | `npm test` | **PASS** (564 passed, 0 failed, 4 external Postgres skipped) |
-| **Composite Snapshot Integrity** | Foreign key on (audit_run_id, workspace_id) | Migration 006 / 008 checks | **PASS** |
-| **AES-256-GCM Encryption** | No plaintext tokens stored | `src/server/security/encryption.ts` | **PASS** |
-| **Multi-Instance Refresh Lock** | Transaction-scoped `saveConnection` inside `withShopifyRefreshLock` | `oauthService.ts` / `postgresRepository.ts` / `shopify.test.ts` | **PASS** |
-| **Variant Loop Hardening** | Explicit `VariantCompletenessStatus` & `partially_completed` enforcement | `client.ts` / `syncService.ts` / `workstreams.test.ts` | **PASS** |
-| **Durable Sync Run Lineage** | Workspace-scoped `resumeShopifySync`, `parentSyncRunId`, `attemptNumber` | Migration 009 / `syncService.ts` / `SettingsPage.tsx` | **PASS** |
-| **Live Webhook Verification** | GraphQL pagination + callback URL matching (`active`, `mismatch`, `partially_registered`) | `webhookService.ts` / `shopify.test.ts` / `workstreams.test.ts` | **PASS** |
-| **AI Discovery & Business Hub** | 8-dimension deterministic scoring, Business Profile CRUD, Hub Checklist | `discoveryEngine.ts` / `discoveryRoutes.ts` / `businessProfileRoutes.ts` | **PASS** |
-| **Feed Readiness & Safe Audit** | GMC, Meta, Schema.org validators, CSV/JSON export, `needsMerchantInput` safety | `feedValidationEngine.ts` / `auditEngine.ts` / `workstreams.test.ts` | **PASS** |
-| **AI Visibility Monitoring** | `DATA_SOURCE_NOT_CONNECTED` empty state & CSV ingestion deduplication | `visibilityRoutes.ts` / `AiVisibilityPage.tsx` / `workstreams.test.ts` | **PASS** |
-| **Billing & Stale Event Recovery** | Stripe webhook idempotency & >5m `processing` lock reclaim | `billingService.ts` / `postgresRepository.ts` / `workstreams.test.ts` | **PASS** |
-| **Real Shopify Store Live OAuth** | Live Admin GraphQL exchange with Shopify | Live merchant install flow | **BLOCKED — AWAITING CREDENTIALS** (Requires live Shopify store & partner app secrets) |
-| **Live PostgreSQL Production DB** | Production Cloud SQL instance (Migrations 001–021) | `DATABASE_URL` provisioned | **BLOCKED — AWAITING CREDENTIALS** (Passes via MemoryRepository & Postgres mock suite in dev/test) |
+| **Local TypeScript Check** | Repo-wide static typing | `npm run lint` (`tsc --noEmit`) | **PASS (Local)** |
+| **Local Vite Bundle Build** | Frontend production bundle | `npm run build` (`vite build`) | **PASS (Local)** |
+| **Local Unit & Mocked Integration Suite** | Liquid block evaluation (`Product` / `ProductGroup`), preflight, consent A/B/C isolation, Theme Editor URL validation, SSRF guards, MemoryRepository routes | `npm test` | **PASS (Local — mocked Shopify/MemoryRepository; live Postgres skipped without `DATABASE_URL`)** |
+| **GitHub Actions CI (`Run #85`, commit `d3ca607e...`)** | Typecheck, unit/integration suite, PostgreSQL 16 integration, Playwright UI tests, Docker container smoke build | `.github/workflows/ci.yml` (`4/4` jobs passed) | **PASS (CI — no live Shopify store)** |
+| **Shopify OAuth & Env Readiness** | Real staging HTTPS URL + approved Partner App (`SHOPIFY_API_KEY`, `SHOPIFY_API_SECRET`, `SHOPIFY_TOKEN_ENCRYPTION_KEY`) | `npm run config:check` / `npm run verify:config` | **NOT READY (BLOCKED)** — requires real staging HTTPS URL and Partner App credentials |
+| **Live Shopify Dev Store & Theme Editor Validation** | Partner App linking (`shopify app config link`), `shopify app deploy`, live OAuth install, manual App Embed activation/save, live `<script id="aixshop-product-schema">` verification, and removal confirmation on a real Dev Store | Shopify CLI + Dev Store Admin & Theme Editor | **NOT RUN (BLOCKED)** — requires Shopify CLI, real staging URL, evaluated Partner App credentials, and Development Store |
+| **Live PostgreSQL Production DB** | Cloud SQL instance (Migrations `001..021`) | `DATABASE_URL` provisioned + `npm run db:status` | **BLOCKED — AWAITING ENVIRONMENT CREDENTIALS** |
 
 ---
 

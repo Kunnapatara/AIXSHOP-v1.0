@@ -218,9 +218,9 @@ function buildStatusFixture(overrides: Partial<StorefrontStatusResponse> = {}): 
     lastPreflight: null,
     lastVerification: null,
     extensionLinks: {
-      themeEditorAppsUrl: 'https://nordic-demo.myshopify.com/admin/themes/current/editor?context=apps',
+      themeEditorAppsUrl: 'https://nordic-demo.myshopify.com/admin/themes/current/editor?context=apps&template=product',
       activateAppEmbedUrl:
-        'https://nordic-demo.myshopify.com/admin/themes/current/editor?context=apps&activateAppId=ext-uuid-1/product-schema',
+        'https://nordic-demo.myshopify.com/admin/themes/current/editor?context=apps&template=product&activateAppId=4f9f6772986151b160e59ae5d34ba8dd%2Fproduct-schema',
       extensionHandle: 'product-schema',
       extensionUuidConfigured: true,
     },
@@ -447,6 +447,10 @@ describe('StorefrontStructuredDataPanel UI Behavior & Safety Controls', () => {
       String(a.getAttribute('href') || '').includes('/admin/themes/current/editor')
     );
     assert.ok(editorAnchor, 'Verified Theme Editor App Embed deep link should render after Consent B');
+    assert.equal(
+      editorAnchor.getAttribute('href'),
+      'https://nordic-demo.myshopify.com/admin/themes/current/editor?context=apps&template=product&activateAppId=4f9f6772986151b160e59ae5d34ba8dd%2Fproduct-schema'
+    );
 
     // 3. Verify Live Storefront Schema
     const verifyBtn = findButtonByText(dom.container, 'Verify Live Storefront Schema');

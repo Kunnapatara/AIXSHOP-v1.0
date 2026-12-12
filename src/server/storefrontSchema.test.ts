@@ -19,6 +19,7 @@ import {
 } from '../domain/storefront/jsonLdInspector';
 import { ShopifyLiveProductReference } from '../domain/storefront/schemaTypes';
 import { fetchPublicStorefrontHtml, isBlockedIpAddress } from './shopify/storefrontFetch';
+import { buildStorefrontExtensionLinks } from './shopify/storefrontSchemaService';
 import { isValidShopifyThemeEditorUrl } from '../domain/validation/shopify';
 
 const ROOT_DIR = process.cwd();
@@ -391,6 +392,27 @@ describe('Phase 1: Shopify Storefront Structured Data (Theme App Extension + Bac
         shop: { url: 'https://test-shop.myshopify.com', currency: 'USD' },
       });
       assert.equal(collectionOut.trim(), '');
+
+      const noVariantsHtml = renderProductSchemaLiquid(liquidTemplate, {
+        request: { page_type: 'product' },
+        shop: { url: 'https://test-shop.myshopify.com', currency: 'USD' },
+        cart: { currency: { iso_code: 'USD' } },
+        product: {
+          id: 9000,
+          title: 'Draft Preview Item',
+          url: '/products/draft-preview-item',
+          description: '',
+          vendor: '',
+          featured_image: null,
+          has_only_default_variant: false,
+          variants: [],
+        },
+      });
+      const noVariantsScripts = extractJsonLdScripts(noVariantsHtml);
+      assert.equal(noVariantsScripts.length, 1);
+      assert.equal(noVariantsScripts[0].parseError, null);
+      assert.equal((noVariantsScripts[0].parsed as Record<string, any>)['@type'], 'Product');
+      assert.equal((noVariantsScripts[0].parsed as Record<string, any>).offers, undefined);
     });
 
     test('renders single-variant Product JSON-LD with USD cents formatting, GTIN-13, SKU, and zero internal metadata', () => {
@@ -830,13 +852,17 @@ describe('Phase 1: Shopify Storefront Structured Data (Theme App Extension + Bac
     before(async () => {
       for (const k of [
         'SHOPIFY_TOKEN_ENCRYPTION_KEY',
+        'SHOPIFY_API_KEY',
         'SHOPIFY_THEME_APP_EXTENSION_UUID',
+        'SHOPIFY_THEME_APP_EXTENSION_UID',
         'SHOPIFY_THEME_APP_EXTENSION_HANDLE',
       ]) {
         prevEnv[k] = process.env[k];
       }
       process.env.SHOPIFY_TOKEN_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
-      process.env.SHOPIFY_THEME_APP_EXTENSION_UUID = 'ab12cd34-ef56-7890-1234-abcdef123456';
+      process.env.SHOPIFY_API_KEY = '4f9f6772986151b160e59ae5d34ba8dd';
+      delete process.env.SHOPIFY_THEME_APP_EXTENSION_UUID;
+      delete process.env.SHOPIFY_THEME_APP_EXTENSION_UID;
       process.env.SHOPIFY_THEME_APP_EXTENSION_HANDLE = 'product-schema';
 
       repo = new MemoryRepository(false);
@@ -989,13 +1015,110 @@ describe('Phase 1: Shopify Storefront Structured Data (Theme App Extension + Bac
       return { userId: regBody.user.id as string, workspaceId: regBody.workspace.id as string, cookie };
     }
 
+    test('builds Shopify App Embed activation URL using SHOPIFY_API_KEY/{handle}, template=product, and URL encoding while keeping deprecated UUID fallback', () => {
+      const savedApiKey = process.env.SHOPIFY_API_KEY;
+      const savedUuid = process.env.SHOPIFY_THEME_APP_EXTENSION_UUID;
+      const savedUid = process.env.SHOPIFY_THEME_APP_EXTENSION_UID;
+      const savedHandle = process.env.SHOPIFY_THEME_APP_EXTENSION_HANDLE;
+
+      try {
+        // 1. Primary Shopify spec: {api_key}/{handle} with SHOPIFY_API_KEY taking precedence over deprecated UUID
+        process.env.SHOPIFY_API_KEY = '4f9f6772986151b160e59ae5d34ba8dd';
+        process.env.SHOPIFY_THEME_APP_EXTENSION_UUID = 'ab12cd34-ef56-7890-1234-abcdef123456';
+        delete process.env.SHOPIFY_THEME_APP_EXTENSION_HANDLE;
+
+        assert.equal(
+          fs.existsSync(path.resolve(ROOT_DIR, 'extensions/aixshop-structured-data/blocks/product-schema.liquid')),
+          true
+        );
+
+        const primaryLinks = buildStorefrontExtensionLinks(SHOP_DOMAIN);
+        assert.equal(primaryLinks.extensionHandle, 'product-schema');
+        assert.equal(primaryLinks.extensionUuidConfigured, true);
+        assert.equal(
+          primaryLinks.themeEditorAppsUrl,
+          `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&template=product`
+        );
+        assert.equal(
+          primaryLinks.activateAppEmbedUrl,
+          `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&template=product&activateAppId=4f9f6772986151b160e59ae5d34ba8dd%2Fproduct-schema`
+        );
+        const parsedPrimary = new URL(primaryLinks.activateAppEmbedUrl!);
+        assert.equal(parsedPrimary.searchParams.get('context'), 'apps');
+        assert.equal(parsedPrimary.searchParams.get('template'), 'product');
+        assert.equal(
+          parsedPrimary.searchParams.get('activateAppId'),
+          '4f9f6772986151b160e59ae5d34ba8dd/product-schema'
+        );
+        assert.equal(isValidShopifyThemeEditorUrl(primaryLinks.activateAppEmbedUrl, SHOP_DOMAIN), true);
+
+        // 2. Placeholder API key & no fallback -> activateAppEmbedUrl is null, generic editor link remains safe
+        process.env.SHOPIFY_API_KEY = 'your_shopify_client_id';
+        delete process.env.SHOPIFY_THEME_APP_EXTENSION_UUID;
+        delete process.env.SHOPIFY_THEME_APP_EXTENSION_UID;
+        const unconfiguredLinks = buildStorefrontExtensionLinks(SHOP_DOMAIN);
+        assert.equal(unconfiguredLinks.extensionUuidConfigured, false);
+        assert.equal(unconfiguredLinks.activateAppEmbedUrl, null);
+        assert.equal(isValidShopifyThemeEditorUrl(unconfiguredLinks.themeEditorAppsUrl, SHOP_DOMAIN), true);
+
+        // 3. Legacy fallback only when SHOPIFY_API_KEY is absent
+        delete process.env.SHOPIFY_API_KEY;
+        process.env.SHOPIFY_THEME_APP_EXTENSION_UUID = 'ab12cd34-ef56-7890-1234-abcdef123456';
+        const fallbackLinks = buildStorefrontExtensionLinks(SHOP_DOMAIN);
+        assert.equal(fallbackLinks.extensionUuidConfigured, true);
+        assert.equal(
+          new URL(fallbackLinks.activateAppEmbedUrl!).searchParams.get('activateAppId'),
+          'ab12cd34-ef56-7890-1234-abcdef123456/product-schema'
+        );
+        assert.equal(isValidShopifyThemeEditorUrl(fallbackLinks.activateAppEmbedUrl, SHOP_DOMAIN), true);
+
+        // 4. Invalid shop domain returns null links cleanly
+        assert.deepEqual(buildStorefrontExtensionLinks('evil.example.com'), {
+          themeEditorAppsUrl: null,
+          activateAppEmbedUrl: null,
+          extensionHandle: 'product-schema',
+          extensionUuidConfigured: true,
+        });
+      } finally {
+        if (savedApiKey === undefined) delete process.env.SHOPIFY_API_KEY;
+        else process.env.SHOPIFY_API_KEY = savedApiKey;
+        if (savedUuid === undefined) delete process.env.SHOPIFY_THEME_APP_EXTENSION_UUID;
+        else process.env.SHOPIFY_THEME_APP_EXTENSION_UUID = savedUuid;
+        if (savedUid === undefined) delete process.env.SHOPIFY_THEME_APP_EXTENSION_UID;
+        else process.env.SHOPIFY_THEME_APP_EXTENSION_UID = savedUid;
+        if (savedHandle === undefined) delete process.env.SHOPIFY_THEME_APP_EXTENSION_HANDLE;
+        else process.env.SHOPIFY_THEME_APP_EXTENSION_HANDLE = savedHandle;
+      }
+    });
+
     test('validates Theme Editor deep links strictly against expected *.myshopify.com shop domain', () => {
+      assert.equal(
+        isValidShopifyThemeEditorUrl(
+          `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&template=product&activateAppId=4f9f6772986151b160e59ae5d34ba8dd%2Fproduct-schema`,
+          SHOP_DOMAIN
+        ),
+        true
+      );
       assert.equal(
         isValidShopifyThemeEditorUrl(
           `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&activateAppId=uuid-1/product-schema`,
           SHOP_DOMAIN
         ),
         true
+      );
+      assert.equal(
+        isValidShopifyThemeEditorUrl(
+          `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&template=evil&activateAppId=4f9f6772986151b160e59ae5d34ba8dd%2Fproduct-schema`,
+          SHOP_DOMAIN
+        ),
+        false
+      );
+      assert.equal(
+        isValidShopifyThemeEditorUrl(
+          `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&activateAppId=too/many/slashes`,
+          SHOP_DOMAIN
+        ),
+        false
       );
       assert.equal(
         isValidShopifyThemeEditorUrl(
@@ -1149,7 +1272,7 @@ describe('Phase 1: Shopify Storefront Structured Data (Theme App Extension + Bac
       assert.equal(consentBody.status.consentC.activeInPhase1, false);
       assert.equal(
         consentBody.status.extensionLinks.activateAppEmbedUrl,
-        `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&activateAppId=ab12cd34-ef56-7890-1234-abcdef123456/product-schema`
+        `https://${SHOP_DOMAIN}/admin/themes/current/editor?context=apps&template=product&activateAppId=4f9f6772986151b160e59ae5d34ba8dd%2Fproduct-schema`
       );
 
       // Verify existing store sourceMetadata keys remained intact alongside storefrontStructuredData

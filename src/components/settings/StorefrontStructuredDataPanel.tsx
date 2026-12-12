@@ -645,9 +645,9 @@ export const StorefrontStructuredDataPanel: React.FC<StorefrontStructuredDataPan
 
             {consentBGranted && !validatedActivateUrl && validatedEditorAppsUrl && (
               <p className="text-[11px] text-stone-500 leading-relaxed">
-                Extension UUID is not configured for direct App Embed auto-selection in this environment; opening
-                Shopify Theme Editor App Embeds list so you can toggle <strong>AIXSHOP Product Schema</strong> manually
-                and click <strong>Save</strong>.
+                Shopify App Client ID (<code className="font-mono">SHOPIFY_API_KEY</code>) is not configured for
+                direct App Embed auto-selection in this environment; opening Shopify Theme Editor App Embeds list so
+                you can toggle <strong>AIXSHOP Product Schema</strong> manually and click <strong>Save</strong>.
               </p>
             )}
           </div>

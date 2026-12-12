@@ -200,26 +200,37 @@ async function persistStorefrontMetadata(
 export function buildStorefrontExtensionLinks(shopDomain: string | null): StorefrontExtensionLinks {
   const configuredHandle =
     process.env.SHOPIFY_THEME_APP_EXTENSION_HANDLE?.trim() || DEFAULT_EXTENSION_HANDLE;
-  const rawUuid =
+
+  // Per Shopify Theme App Extension deep-linking specification, `activateAppId` expects
+  // `{api_key}/{handle}` (where `{api_key}` is the app Client ID / `SHOPIFY_API_KEY` and
+  // `{handle}` is the Liquid block filename stem, e.g. `product-schema`). Extension `uuid`
+  // is deprecated by Shopify and retained only as a secondary fallback when `SHOPIFY_API_KEY` is unset.
+  const rawApiKey = process.env.SHOPIFY_API_KEY?.trim() || '';
+  const rawLegacyUuid =
     process.env.SHOPIFY_THEME_APP_EXTENSION_UUID?.trim() ||
     process.env.SHOPIFY_THEME_APP_EXTENSION_UID?.trim() ||
     '';
 
+  const isValidAppEmbedIdentifier = (raw: string): boolean =>
+    Boolean(raw) &&
+    !/^(replace|placeholder|todo|your_|example)/i.test(raw) &&
+    /^[a-z0-9_-]{6,128}$/i.test(raw);
+
+  const primaryApiKeyValid = isValidAppEmbedIdentifier(rawApiKey);
+  const legacyUuidValid = !primaryApiKeyValid && isValidAppEmbedIdentifier(rawLegacyUuid);
+  const activeIdentifier = primaryApiKeyValid ? rawApiKey : legacyUuidValid ? rawLegacyUuid : '';
+  const isIdentifierConfigured = Boolean(activeIdentifier);
+
   const normalizedHandle = /^[a-z0-9][a-z0-9_-]*$/i.test(configuredHandle)
     ? configuredHandle
     : DEFAULT_EXTENSION_HANDLE;
-
-  const isUuidValid =
-    Boolean(rawUuid) &&
-    !/^(replace|placeholder|todo|your_|example)/i.test(rawUuid) &&
-    /^[a-z0-9_-]{6,128}$/i.test(rawUuid);
 
   if (!shopDomain) {
     return {
       themeEditorAppsUrl: null,
       activateAppEmbedUrl: null,
       extensionHandle: normalizedHandle,
-      extensionUuidConfigured: isUuidValid,
+      extensionUuidConfigured: isIdentifierConfigured,
     };
   }
 
@@ -229,20 +240,27 @@ export function buildStorefrontExtensionLinks(shopDomain: string | null): Storef
       themeEditorAppsUrl: null,
       activateAppEmbedUrl: null,
       extensionHandle: normalizedHandle,
-      extensionUuidConfigured: isUuidValid,
+      extensionUuidConfigured: isIdentifierConfigured,
     };
   }
 
-  const themeEditorAppsUrl = `https://${normalizedShop}/admin/themes/current/editor?context=apps`;
-  const activateAppEmbedUrl = isUuidValid
-    ? `${themeEditorAppsUrl}&activateAppId=${encodeURIComponent(rawUuid)}/${encodeURIComponent(normalizedHandle)}`
-    : null;
+  const editorUrl = new URL(`https://${normalizedShop}/admin/themes/current/editor`);
+  editorUrl.searchParams.set('context', 'apps');
+  editorUrl.searchParams.set('template', 'product');
+  const themeEditorAppsUrl = editorUrl.toString();
+
+  let activateAppEmbedUrl: string | null = null;
+  if (isIdentifierConfigured) {
+    const activateUrl = new URL(themeEditorAppsUrl);
+    activateUrl.searchParams.set('activateAppId', `${activeIdentifier}/${normalizedHandle}`);
+    activateAppEmbedUrl = activateUrl.toString();
+  }
 
   return {
     themeEditorAppsUrl,
     activateAppEmbedUrl,
     extensionHandle: normalizedHandle,
-    extensionUuidConfigured: isUuidValid,
+    extensionUuidConfigured: isIdentifierConfigured,
   };
 }
 

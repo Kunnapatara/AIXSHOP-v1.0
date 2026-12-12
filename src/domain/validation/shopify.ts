@@ -419,6 +419,10 @@ export function isValidShopifyThemeEditorUrl(
     if (parsed.searchParams.get('context') !== 'apps') {
       return false;
     }
+    const templateParam = parsed.searchParams.get('template');
+    if (templateParam !== null && !/^(product|collection|article|blog|index)$/.test(templateParam)) {
+      return false;
+    }
     const activateAppId = parsed.searchParams.get('activateAppId');
     if (activateAppId !== null) {
       if (!/^[a-zA-Z0-9_-]{6,128}\/[a-zA-Z0-9_-]{1,64}$/.test(activateAppId)) {
