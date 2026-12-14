@@ -693,6 +693,36 @@ export interface DatabaseRepository {
     limit?: number
   ): Promise<import('../../domain/monitoring/aiVisibilityTypes').VisibilityObservationHistoryRecord[]>;
   getVisibilitySummary(workspaceId: string): Promise<import('../../domain/monitoring/aiVisibilityTypes').VisibilitySummary>;
+
+  // AI Commerce Phase 1–3: Store Knowledge, Domain Verification, Product Intelligence & Feed Lifecycle (Migration 022)
+  getStoreKnowledgeProfile(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').StoreKnowledgeProfile | null>;
+  saveStoreKnowledgeProfile(
+    profile: import('../../domain/intelligence/types').StoreKnowledgeProfile
+  ): Promise<import('../../domain/intelligence/types').StoreKnowledgeProfile>;
+  saveDomainVerificationChallenge(
+    challenge: import('../../domain/intelligence/types').DomainVerificationChallengeRecord
+  ): Promise<import('../../domain/intelligence/types').DomainVerificationChallengeRecord>;
+  getDomainVerificationChallengeById(
+    workspaceId: string,
+    challengeId: string
+  ): Promise<import('../../domain/intelligence/types').DomainVerificationChallengeRecord | null>;
+  listDomainVerificationChallenges(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').DomainVerificationChallengeRecord[]>;
+  saveProductIntelligenceSnapshot(
+    snapshot: import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot
+  ): Promise<import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot>;
+  getProductIntelligenceSnapshot(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot | null>;
+  saveFeedPlatformStatus(
+    status: import('../../domain/intelligence/types').FeedPlatformStatusRecord
+  ): Promise<import('../../domain/intelligence/types').FeedPlatformStatusRecord>;
+  listFeedPlatformStatuses(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').FeedPlatformStatusRecord[]>;
 }
 
 export type AuditRunStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED';

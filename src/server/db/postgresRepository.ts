@@ -289,6 +289,10 @@ export class PostgresRepository implements DatabaseRepository {
       'billing_email_deliveries',
       'email_verification_tokens',
       'shopify_compliance_events',
+      'store_knowledge_profiles',
+      'domain_verification_challenges',
+      'product_intelligence_snapshots',
+      'feed_platform_statuses',
     ];
 
     try {
@@ -533,6 +537,7 @@ export class PostgresRepository implements DatabaseRepository {
           '019_writeback_and_billing_emails.sql',
           '020_platform_neutral_provenance.sql',
           '021_email_verification_and_compliance_events.sql',
+          '022_ai_commerce_intelligence_and_domain_verification.sql',
         ];
         const pendingMigrations = requiredMigrations.filter(m => !appliedMigrations.includes(m));
 
@@ -4720,15 +4725,20 @@ export class PostgresRepository implements DatabaseRepository {
       if (topicValue === null) {
         await this.query(
           `INSERT INTO ai_visibility_metrics (
-            id, workspace_id, import_id, observation_date, platform, brand_mentions, product_mentions, website_clicks, discovery_topic, topic_presence, evidence_source, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, NOW())
+            id, workspace_id, import_id, observation_date, platform, brand_mentions, product_mentions, website_clicks, discovery_topic, topic_presence, evidence_source,
+            citation_url, mention_context, position_rank, mentioned_products_json, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14::jsonb, NOW())
           ON CONFLICT (workspace_id, observation_date, platform) WHERE discovery_topic IS NULL DO UPDATE SET
             import_id = EXCLUDED.import_id,
             brand_mentions = EXCLUDED.brand_mentions,
             product_mentions = EXCLUDED.product_mentions,
             website_clicks = EXCLUDED.website_clicks,
             topic_presence = EXCLUDED.topic_presence,
-            evidence_source = EXCLUDED.evidence_source`,
+            evidence_source = EXCLUDED.evidence_source,
+            citation_url = EXCLUDED.citation_url,
+            mention_context = EXCLUDED.mention_context,
+            position_rank = EXCLUDED.position_rank,
+            mentioned_products_json = EXCLUDED.mentioned_products_json`,
           [
             m.id,
             m.workspaceId,
@@ -4740,20 +4750,29 @@ export class PostgresRepository implements DatabaseRepository {
             m.websiteClicks,
             topicPresence,
             m.evidenceSource || null,
+            m.citationUrl || null,
+            m.mentionContext || null,
+            typeof m.positionRank === 'number' ? m.positionRank : null,
+            JSON.stringify(Array.isArray(m.mentionedProducts) ? m.mentionedProducts : []),
           ]
         );
       } else {
         await this.query(
           `INSERT INTO ai_visibility_metrics (
-            id, workspace_id, import_id, observation_date, platform, brand_mentions, product_mentions, website_clicks, discovery_topic, topic_presence, evidence_source, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+            id, workspace_id, import_id, observation_date, platform, brand_mentions, product_mentions, website_clicks, discovery_topic, topic_presence, evidence_source,
+            citation_url, mention_context, position_rank, mentioned_products_json, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, NOW())
           ON CONFLICT (workspace_id, observation_date, platform, discovery_topic) DO UPDATE SET
             import_id = EXCLUDED.import_id,
             brand_mentions = EXCLUDED.brand_mentions,
             product_mentions = EXCLUDED.product_mentions,
             website_clicks = EXCLUDED.website_clicks,
             topic_presence = EXCLUDED.topic_presence,
-            evidence_source = EXCLUDED.evidence_source`,
+            evidence_source = EXCLUDED.evidence_source,
+            citation_url = EXCLUDED.citation_url,
+            mention_context = EXCLUDED.mention_context,
+            position_rank = EXCLUDED.position_rank,
+            mentioned_products_json = EXCLUDED.mentioned_products_json`,
           [
             m.id,
             m.workspaceId,
@@ -4766,6 +4785,10 @@ export class PostgresRepository implements DatabaseRepository {
             topicValue,
             topicPresence,
             m.evidenceSource || null,
+            m.citationUrl || null,
+            m.mentionContext || null,
+            typeof m.positionRank === 'number' ? m.positionRank : null,
+            JSON.stringify(Array.isArray(m.mentionedProducts) ? m.mentionedProducts : []),
           ]
         );
       }
@@ -4908,8 +4931,9 @@ export class PostgresRepository implements DatabaseRepository {
           await client.query(
             `INSERT INTO ai_visibility_observation_history (
               id, workspace_id, import_id, observation_date, platform, discovery_topic, topic_presence,
-              brand_mentions, product_mentions, website_clicks, evidence_source, event_type, version_number, supersedes_history_id, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())`,
+              brand_mentions, product_mentions, website_clicks, evidence_source, event_type, version_number, supersedes_history_id,
+              citation_url, mention_context, position_rank, mentioned_products_json, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, NOW())`,
             [
               `vhist_${m.id}`,
               m.workspaceId,
@@ -4925,21 +4949,30 @@ export class PostgresRepository implements DatabaseRepository {
               existingMetric ? 'replaced' : 'recorded',
               nextVersion,
               prevHist?.id || null,
+              m.citationUrl || null,
+              m.mentionContext || null,
+              typeof m.positionRank === 'number' ? m.positionRank : null,
+              JSON.stringify(Array.isArray(m.mentionedProducts) ? m.mentionedProducts : []),
             ]
           );
 
           if (topicValue === null) {
             await client.query(
               `INSERT INTO ai_visibility_metrics (
-                id, workspace_id, import_id, observation_date, platform, brand_mentions, product_mentions, website_clicks, discovery_topic, topic_presence, evidence_source, created_at
-              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, NOW())
+                id, workspace_id, import_id, observation_date, platform, brand_mentions, product_mentions, website_clicks, discovery_topic, topic_presence, evidence_source,
+                citation_url, mention_context, position_rank, mentioned_products_json, created_at
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14::jsonb, NOW())
               ON CONFLICT (workspace_id, observation_date, platform) WHERE discovery_topic IS NULL DO UPDATE SET
                 import_id = EXCLUDED.import_id,
                 brand_mentions = EXCLUDED.brand_mentions,
                 product_mentions = EXCLUDED.product_mentions,
                 website_clicks = EXCLUDED.website_clicks,
                 topic_presence = EXCLUDED.topic_presence,
-                evidence_source = EXCLUDED.evidence_source`,
+                evidence_source = EXCLUDED.evidence_source,
+                citation_url = EXCLUDED.citation_url,
+                mention_context = EXCLUDED.mention_context,
+                position_rank = EXCLUDED.position_rank,
+                mentioned_products_json = EXCLUDED.mentioned_products_json`,
               [
                 m.id,
                 m.workspaceId,
@@ -4951,20 +4984,29 @@ export class PostgresRepository implements DatabaseRepository {
                 m.websiteClicks,
                 topicPresence,
                 m.evidenceSource || null,
+                m.citationUrl || null,
+                m.mentionContext || null,
+                typeof m.positionRank === 'number' ? m.positionRank : null,
+                JSON.stringify(Array.isArray(m.mentionedProducts) ? m.mentionedProducts : []),
               ]
             );
           } else {
             await client.query(
               `INSERT INTO ai_visibility_metrics (
-                id, workspace_id, import_id, observation_date, platform, brand_mentions, product_mentions, website_clicks, discovery_topic, topic_presence, evidence_source, created_at
-              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+                id, workspace_id, import_id, observation_date, platform, brand_mentions, product_mentions, website_clicks, discovery_topic, topic_presence, evidence_source,
+                citation_url, mention_context, position_rank, mentioned_products_json, created_at
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, NOW())
               ON CONFLICT (workspace_id, observation_date, platform, discovery_topic) DO UPDATE SET
                 import_id = EXCLUDED.import_id,
                 brand_mentions = EXCLUDED.brand_mentions,
                 product_mentions = EXCLUDED.product_mentions,
                 website_clicks = EXCLUDED.website_clicks,
                 topic_presence = EXCLUDED.topic_presence,
-                evidence_source = EXCLUDED.evidence_source`,
+                evidence_source = EXCLUDED.evidence_source,
+                citation_url = EXCLUDED.citation_url,
+                mention_context = EXCLUDED.mention_context,
+                position_rank = EXCLUDED.position_rank,
+                mentioned_products_json = EXCLUDED.mentioned_products_json`,
               [
                 m.id,
                 m.workspaceId,
@@ -4977,6 +5019,10 @@ export class PostgresRepository implements DatabaseRepository {
                 topicValue,
                 topicPresence,
                 m.evidenceSource || null,
+                m.citationUrl || null,
+                m.mentionContext || null,
+                typeof m.positionRank === 'number' ? m.positionRank : null,
+                JSON.stringify(Array.isArray(m.mentionedProducts) ? m.mentionedProducts : []),
               ]
             );
           }
@@ -5015,6 +5061,8 @@ export class PostgresRepository implements DatabaseRepository {
         discovery_topic AS "discoveryTopic", topic_presence AS "topicPresence",
         brand_mentions AS "brandMentions", product_mentions AS "productMentions",
         website_clicks AS "websiteClicks", evidence_source AS "evidenceSource",
+        citation_url AS "citationUrl", mention_context AS "mentionContext",
+        position_rank AS "positionRank", mentioned_products_json AS "mentionedProducts",
         event_type AS "eventType", version_number AS "versionNumber",
         supersedes_history_id AS "supersedesHistoryId", created_at AS "createdAt"
        FROM ai_visibility_observation_history
@@ -5023,7 +5071,10 @@ export class PostgresRepository implements DatabaseRepository {
        LIMIT $2`,
       [workspaceId, limit]
     );
-    return res.rows;
+    return res.rows.map((r: any) => ({
+      ...r,
+      mentionedProducts: Array.isArray(r.mentionedProducts) ? r.mentionedProducts : [],
+    }));
   }
 
   async getVisibilitySummary(workspaceId: string): Promise<import('../../domain/monitoring/aiVisibilityTypes').VisibilitySummary> {
@@ -5034,7 +5085,10 @@ export class PostgresRepository implements DatabaseRepository {
         brand_mentions AS "brandMentions", product_mentions AS "productMentions",
         website_clicks AS "websiteClicks", discovery_topic AS "discoveryTopic",
         topic_presence AS "topicPresence",
-        evidence_source AS "evidenceSource", created_at AS "createdAt"
+        evidence_source AS "evidenceSource",
+        citation_url AS "citationUrl", mention_context AS "mentionContext",
+        position_rank AS "positionRank", mentioned_products_json AS "mentionedProducts",
+        created_at AS "createdAt"
        FROM ai_visibility_metrics
        WHERE workspace_id = $1
        ORDER BY observation_date DESC
@@ -7752,7 +7806,244 @@ export class PostgresRepository implements DatabaseRepository {
       throw err;
     }
   }
+
+  async getStoreKnowledgeProfile(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').StoreKnowledgeProfile | null> {
+    const res = await this.query<any>(
+      `SELECT profile_json AS "profileJson"
+       FROM store_knowledge_profiles
+       WHERE workspace_id = $1`,
+      [workspaceId]
+    );
+    if (res.rows.length === 0) return null;
+    const raw = res.rows[0].profileJson;
+    return typeof raw === 'string' ? JSON.parse(raw) : raw;
+  }
+
+  async saveStoreKnowledgeProfile(
+    profile: import('../../domain/intelligence/types').StoreKnowledgeProfile
+  ): Promise<import('../../domain/intelligence/types').StoreKnowledgeProfile> {
+    await this.query(
+      `INSERT INTO store_knowledge_profiles (
+        id, workspace_id, profile_json, ai_provider_status, last_analyzed_at, created_at, updated_at
+      ) VALUES ($1, $2, $3::jsonb, $4, $5, NOW(), NOW())
+      ON CONFLICT (workspace_id) DO UPDATE SET
+        profile_json = EXCLUDED.profile_json,
+        ai_provider_status = EXCLUDED.ai_provider_status,
+        last_analyzed_at = EXCLUDED.last_analyzed_at,
+        updated_at = NOW()`,
+      [
+        profile.id,
+        profile.workspaceId,
+        JSON.stringify(profile),
+        profile.aiProviderStatus,
+        profile.lastAnalyzedAt,
+      ]
+    );
+    return profile;
+  }
+
+  async saveDomainVerificationChallenge(
+    challenge: import('../../domain/intelligence/types').DomainVerificationChallengeRecord
+  ): Promise<import('../../domain/intelligence/types').DomainVerificationChallengeRecord> {
+    const res = await this.query<any>(
+      `INSERT INTO domain_verification_challenges (
+        id, workspace_id, domain, method, token, txt_record_host, txt_record_value,
+        well_known_url, status, failure_reason, evidence_json, expires_at, verified_at, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, NOW(), NOW())
+      ON CONFLICT (id) DO UPDATE SET
+        status = EXCLUDED.status,
+        failure_reason = EXCLUDED.failure_reason,
+        evidence_json = EXCLUDED.evidence_json,
+        verified_at = EXCLUDED.verified_at,
+        updated_at = NOW()
+      RETURNING updated_at AS "updatedAt", created_at AS "createdAt"`,
+      [
+        challenge.id,
+        challenge.workspaceId,
+        challenge.domain,
+        challenge.method,
+        challenge.token,
+        challenge.txtRecordHost,
+        challenge.txtRecordValue,
+        challenge.wellKnownUrl,
+        challenge.status,
+        challenge.failureReason ?? null,
+        challenge.evidence ? JSON.stringify(challenge.evidence) : null,
+        challenge.expiresAt,
+        challenge.verifiedAt ?? null,
+      ]
+    );
+    const r = res.rows[0];
+    return {
+      ...challenge,
+      createdAt: r?.createdAt ? new Date(r.createdAt).toISOString() : challenge.createdAt,
+      updatedAt: r?.updatedAt ? new Date(r.updatedAt).toISOString() : challenge.updatedAt,
+    };
+  }
+
+  async getDomainVerificationChallengeById(
+    workspaceId: string,
+    challengeId: string
+  ): Promise<import('../../domain/intelligence/types').DomainVerificationChallengeRecord | null> {
+    const res = await this.query<any>(
+      `SELECT
+        id, workspace_id AS "workspaceId", domain, method, token,
+        txt_record_host AS "txtRecordHost", txt_record_value AS "txtRecordValue",
+        well_known_url AS "wellKnownUrl", status, failure_reason AS "failureReason",
+        evidence_json AS "evidence", expires_at AS "expiresAt", verified_at AS "verifiedAt",
+        created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM domain_verification_challenges
+       WHERE id = $1 AND workspace_id = $2`,
+      [challengeId, workspaceId]
+    );
+    if (res.rows.length === 0) return null;
+    const r = res.rows[0];
+    return {
+      ...r,
+      evidence: typeof r.evidence === 'string' ? JSON.parse(r.evidence) : (r.evidence ?? null),
+      expiresAt: new Date(r.expiresAt).toISOString(),
+      verifiedAt: r.verifiedAt ? new Date(r.verifiedAt).toISOString() : null,
+      createdAt: new Date(r.createdAt).toISOString(),
+      updatedAt: new Date(r.updatedAt).toISOString(),
+    };
+  }
+
+  async listDomainVerificationChallenges(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').DomainVerificationChallengeRecord[]> {
+    const res = await this.query<any>(
+      `SELECT
+        id, workspace_id AS "workspaceId", domain, method, token,
+        txt_record_host AS "txtRecordHost", txt_record_value AS "txtRecordValue",
+        well_known_url AS "wellKnownUrl", status, failure_reason AS "failureReason",
+        evidence_json AS "evidence", expires_at AS "expiresAt", verified_at AS "verifiedAt",
+        created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM domain_verification_challenges
+       WHERE workspace_id = $1
+       ORDER BY created_at DESC
+       LIMIT 50`,
+      [workspaceId]
+    );
+    return res.rows.map((r: any) => ({
+      ...r,
+      evidence: typeof r.evidence === 'string' ? JSON.parse(r.evidence) : (r.evidence ?? null),
+      expiresAt: new Date(r.expiresAt).toISOString(),
+      verifiedAt: r.verifiedAt ? new Date(r.verifiedAt).toISOString() : null,
+      createdAt: new Date(r.createdAt).toISOString(),
+      updatedAt: new Date(r.updatedAt).toISOString(),
+    }));
+  }
+
+  async saveProductIntelligenceSnapshot(
+    snapshot: import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot
+  ): Promise<import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot> {
+    await this.query(
+      `INSERT INTO product_intelligence_snapshots (
+        id, workspace_id, snapshot_json, ai_provider_status, products_analyzed, variants_analyzed,
+        avg_confidence_score, conflicts_count, analyzed_at, created_at, updated_at
+      ) VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, NOW(), NOW())
+      ON CONFLICT (workspace_id) DO UPDATE SET
+        snapshot_json = EXCLUDED.snapshot_json,
+        ai_provider_status = EXCLUDED.ai_provider_status,
+        products_analyzed = EXCLUDED.products_analyzed,
+        variants_analyzed = EXCLUDED.variants_analyzed,
+        avg_confidence_score = EXCLUDED.avg_confidence_score,
+        conflicts_count = EXCLUDED.conflicts_count,
+        analyzed_at = EXCLUDED.analyzed_at,
+        updated_at = NOW()`,
+      [
+        snapshot.id,
+        snapshot.workspaceId,
+        JSON.stringify(snapshot),
+        snapshot.aiProviderStatus,
+        snapshot.summaryStats.productsAnalyzed,
+        snapshot.summaryStats.variantsAnalyzed,
+        snapshot.summaryStats.avgConfidenceScore,
+        snapshot.summaryStats.conflictsCount,
+        snapshot.analyzedAt,
+      ]
+    );
+    return snapshot;
+  }
+
+  async getProductIntelligenceSnapshot(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot | null> {
+    const res = await this.query<any>(
+      `SELECT snapshot_json AS "snapshotJson"
+       FROM product_intelligence_snapshots
+       WHERE workspace_id = $1`,
+      [workspaceId]
+    );
+    if (res.rows.length === 0) return null;
+    const raw = res.rows[0].snapshotJson;
+    return typeof raw === 'string' ? JSON.parse(raw) : raw;
+  }
+
+  async saveFeedPlatformStatus(
+    status: import('../../domain/intelligence/types').FeedPlatformStatusRecord
+  ): Promise<import('../../domain/intelligence/types').FeedPlatformStatusRecord> {
+    const res = await this.query<any>(
+      `INSERT INTO feed_platform_statuses (
+        id, workspace_id, platform, lifecycle_status, last_validated_at, last_exported_at,
+        last_submitted_at, summary_json, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, NOW(), NOW())
+      ON CONFLICT (workspace_id, platform) DO UPDATE SET
+        lifecycle_status = EXCLUDED.lifecycle_status,
+        last_validated_at = COALESCE(EXCLUDED.last_validated_at, feed_platform_statuses.last_validated_at),
+        last_exported_at = COALESCE(EXCLUDED.last_exported_at, feed_platform_statuses.last_exported_at),
+        last_submitted_at = COALESCE(EXCLUDED.last_submitted_at, feed_platform_statuses.last_submitted_at),
+        summary_json = EXCLUDED.summary_json,
+        updated_at = NOW()
+      RETURNING id, created_at AS "createdAt", updated_at AS "updatedAt"`,
+      [
+        status.id,
+        status.workspaceId,
+        status.platform,
+        status.lifecycleStatus,
+        status.lastValidatedAt ?? null,
+        status.lastExportedAt ?? null,
+        status.lastSubmittedAt ?? null,
+        JSON.stringify(status.summary || {}),
+      ]
+    );
+    const r = res.rows[0];
+    return {
+      ...status,
+      id: r?.id || status.id,
+      createdAt: r?.createdAt ? new Date(r.createdAt).toISOString() : status.createdAt,
+      updatedAt: r?.updatedAt ? new Date(r.updatedAt).toISOString() : status.updatedAt,
+    };
+  }
+
+  async listFeedPlatformStatuses(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').FeedPlatformStatusRecord[]> {
+    const res = await this.query<any>(
+      `SELECT
+        id, workspace_id AS "workspaceId", platform, lifecycle_status AS "lifecycleStatus",
+        last_validated_at AS "lastValidatedAt", last_exported_at AS "lastExportedAt",
+        last_submitted_at AS "lastSubmittedAt", summary_json AS "summary",
+        created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM feed_platform_statuses
+       WHERE workspace_id = $1
+       ORDER BY updated_at DESC`,
+      [workspaceId]
+    );
+    return res.rows.map((r: any) => ({
+      ...r,
+      summary: typeof r.summary === 'string' ? JSON.parse(r.summary) : (r.summary || {}),
+      lastValidatedAt: r.lastValidatedAt ? new Date(r.lastValidatedAt).toISOString() : null,
+      lastExportedAt: r.lastExportedAt ? new Date(r.lastExportedAt).toISOString() : null,
+      lastSubmittedAt: r.lastSubmittedAt ? new Date(r.lastSubmittedAt).toISOString() : null,
+      createdAt: new Date(r.createdAt).toISOString(),
+      updatedAt: new Date(r.updatedAt).toISOString(),
+    }));
+  }
 }
+
 
 
 

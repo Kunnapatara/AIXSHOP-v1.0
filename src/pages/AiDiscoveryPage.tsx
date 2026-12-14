@@ -10,6 +10,12 @@ import {
   DiscoveryDimensionScore,
 } from '../domain/aiDiscovery/discoveryEngine';
 import { BusinessHubChecklistResult } from '../domain/businessProfile/types';
+import { DiscoveryIntelligenceInsights } from '../domain/aiDiscovery/discoveryIntelligenceBridge';
+import { AiProviderRuntimeStatus } from '../domain/intelligence/types';
+import {
+  AiProviderStatusBadge,
+  VerificationStatusBadge,
+} from '../components/intelligence/ProvenanceBadge';
 import {
   Compass,
   CheckCircle2,
@@ -36,6 +42,14 @@ export const AiDiscoveryPage: React.FC = () => {
 
   const [readiness, setReadiness] = useState<DiscoveryAuditResult | null>(null);
   const [hubChecklist, setHubChecklist] = useState<BusinessHubChecklistResult | null>(null);
+  const [intelligenceInsights, setIntelligenceInsights] = useState<DiscoveryIntelligenceInsights | null>(null);
+  const [storeKnowledgeSummary, setStoreKnowledgeSummary] = useState<{
+    brandName?: string;
+    businessType?: string;
+    verificationStatus?: string;
+    aiProviderStatus?: AiProviderRuntimeStatus;
+    primaryProductGroups?: string[];
+  } | null>(null);
   const [discoveryEntitlement, setDiscoveryEntitlement] = useState<ReportEntitlement | null>(null);
   const [isDiscoveryLocked, setIsDiscoveryLocked] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -57,11 +71,15 @@ export const AiDiscoveryPage: React.FC = () => {
         const res = await apiClient.getDiscoveryAudit();
         setReadiness(res.readiness);
         setHubChecklist(res.hubChecklist);
+        setIntelligenceInsights(res.intelligenceInsights || null);
+        setStoreKnowledgeSummary(res.storeKnowledgeSummary || null);
         setDiscoveryEntitlement(res.reportEntitlement || null);
         setIsDiscoveryLocked(Boolean(res.isLocked || (res.reportEntitlement && !res.reportEntitlement.hasFullReportAccess)));
       } else {
         setDiscoveryEntitlement(null);
         setIsDiscoveryLocked(false);
+        setIntelligenceInsights(null);
+        setStoreKnowledgeSummary(null);
         const localReadiness = evaluateDiscoveryReadiness(products, storeProfile.domain);
         const localChecklist = buildBusinessHubChecklist(null, products.length, localReadiness.overallScore);
         setReadiness(localReadiness);
@@ -247,6 +265,76 @@ export const AiDiscoveryPage: React.FC = () => {
             </div>
           </div>
 
+          {/* Store Context Alignment & Semantic Readiness Bridge */}
+          {intelligenceInsights && (
+            <div className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-stone-100">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-bold text-stone-900">Store Knowledge &amp; Product Semantic Readiness</h2>
+                    <VerificationStatusBadge status={intelligenceInsights.storeContextAlignment.verificationStatus} />
+                    {storeKnowledgeSummary?.aiProviderStatus && (
+                      <AiProviderStatusBadge status={storeKnowledgeSummary.aiProviderStatus} />
+                    )}
+                  </div>
+                  <p className="text-xs text-stone-500 mt-0.5">
+                    {intelligenceInsights.storeContextAlignment.trustExplanation}
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono text-stone-500 shrink-0">
+                  Org JSON-LD: {intelligenceInsights.storeContextAlignment.jsonLdOrganizationFound ? 'detected' : 'not detected'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="p-3 bg-stone-50 rounded-lg border border-stone-200/80">
+                  <span className="text-[10px] font-semibold uppercase text-stone-500 block">Business Type</span>
+                  <span className="font-bold text-stone-900 mt-0.5 block">
+                    {intelligenceInsights.storeContextAlignment.businessType || 'Unspecified'}
+                  </span>
+                </div>
+                <div className="p-3 bg-stone-50 rounded-lg border border-stone-200/80">
+                  <span className="text-[10px] font-semibold uppercase text-stone-500 block">Avg Schema Coverage</span>
+                  <span className="font-bold font-mono text-stone-900 mt-0.5 block">
+                    {intelligenceInsights.productSemanticReadiness.avgCategorySchemaCoverage}%
+                  </span>
+                </div>
+                <div className="p-3 bg-stone-50 rounded-lg border border-stone-200/80">
+                  <span className="text-[10px] font-semibold uppercase text-stone-500 block">Semantic Conflicts</span>
+                  <span className="font-bold font-mono text-amber-700 mt-0.5 block">
+                    {intelligenceInsights.productSemanticReadiness.productsWithSemanticConflicts} product(s)
+                  </span>
+                </div>
+                <div className="p-3 bg-stone-50 rounded-lg border border-stone-200/80">
+                  <span className="text-[10px] font-semibold uppercase text-stone-500 block">Variant Collisions</span>
+                  <span className="font-bold font-mono text-red-700 mt-0.5 block">
+                    {intelligenceInsights.productSemanticReadiness.productsWithVariantCollisions} product(s)
+                  </span>
+                </div>
+              </div>
+
+              {intelligenceInsights.prioritizedRemediationPlan.length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-stone-100">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-stone-500">
+                    Prioritized Discovery Remediation Plan
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {intelligenceInsights.prioritizedRemediationPlan.slice(0, 4).map((item, idx) => (
+                      <div key={idx} className="p-3 bg-stone-50 rounded-lg border border-stone-200/80 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-stone-900">{item.title}</span>
+                          <span className="font-mono uppercase text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">{item.priority}</span>
+                        </div>
+                        <p className="text-stone-600">{item.reason}</p>
+                        <p className="text-stone-800 font-medium">Action: {item.action}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Section Segmented Control */}
           <div className="flex items-center gap-1 p-1 bg-stone-100 rounded-lg w-fit border border-stone-200">
             <button
@@ -286,6 +374,9 @@ export const AiDiscoveryPage: React.FC = () => {
             <div className="bg-white border border-stone-200 rounded-xl divide-y divide-stone-100">
               {dimensionList.map((dim) => {
                 const pct = dim.maxScore > 0 ? Math.round((dim.score / dim.maxScore) * 100) : 0;
+                const dimInsight = intelligenceInsights?.dimensionExplanations.find(
+                  (d) => d.dimension === dim.dimension
+                );
                 return (
                   <div key={dim.dimension} className="p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
                     <div className="space-y-1 max-w-xl">
@@ -309,6 +400,14 @@ export const AiDiscoveryPage: React.FC = () => {
                           </>
                         )}
                       </div>
+                      {dimInsight && (
+                        <div className="text-xs text-stone-600 pt-1 space-y-0.5">
+                          <p>{dimInsight.explanation}</p>
+                          {dimInsight.recommendedFix && (
+                            <p className="text-stone-500">Fix: {dimInsight.recommendedFix}</p>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-4 min-w-[240px]">

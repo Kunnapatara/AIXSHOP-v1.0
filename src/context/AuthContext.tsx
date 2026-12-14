@@ -387,6 +387,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   );
 };
 
+export const useOptionalAuth = () => {
+  return useContext(AuthContext);
+};
+
 export const useAuth = () => {
   const context = useContext(AuthContext);
   if (!context) {

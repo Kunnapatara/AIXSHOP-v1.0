@@ -3,6 +3,12 @@ import { DatabaseRepository } from '../db/repository';
 import { createAuthMiddleware, requireRole } from '../middleware/auth';
 import { AuthRequest } from '../types';
 import { WorkspaceBusinessProfile } from '../../domain/businessProfile/types';
+import {
+  createDomainVerificationChallenge,
+  verifyDomainChallenge,
+  VerifyDomainChallengeOptions,
+} from '../services/domainVerificationService';
+import { DomainVerificationMethod } from '../../domain/intelligence/types';
 
 /**
  * Trusted server-side helper for recording independent external verification
@@ -34,7 +40,10 @@ export async function recordIndependentBusinessVerification(
   });
 }
 
-export function createBusinessProfileRoutes(repo: DatabaseRepository): Router {
+export function createBusinessProfileRoutes(
+  repo: DatabaseRepository,
+  verificationOptions: VerifyDomainChallengeOptions = {}
+): Router {
   const router = Router();
   const requireAuth = createAuthMiddleware(repo);
 
@@ -200,6 +209,121 @@ export function createBusinessProfileRoutes(repo: DatabaseRepository): Router {
       return res.status(500).json({ error: 'Failed to save business profile' });
     }
   });
+
+  // GET /api/business-profile/domain-verification — List workspace domain verification challenges & status
+  router.get('/domain-verification', requireAuth, async (req: AuthRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const workspaceId = req.workspace!.id;
+      const [profile, challenges] = await Promise.all([
+        repo.getWorkspaceBusinessProfile(workspaceId),
+        repo.listDomainVerificationChallenges(workspaceId),
+      ]);
+      return res.json({
+        success: true,
+        verificationStatus: profile?.verificationStatus || 'not_verified',
+        verificationSource: profile?.verificationSource || null,
+        verificationEvidence: profile?.verificationEvidence || null,
+        lastVerifiedAt: profile?.lastVerifiedAt || null,
+        primaryDomain: profile?.primaryDomain || null,
+        challenges,
+      });
+    } catch (err: any) {
+      console.error('[Domain Verification API] Error listing challenges:', err);
+      return res.status(500).json({ error: 'Failed to load domain verification status' });
+    }
+  });
+
+  // POST /api/business-profile/domain-verification/challenge — Create DNS TXT or HTTPS .well-known challenge
+  router.post(
+    '/domain-verification/challenge',
+    requireAuth,
+    requireRole(['owner', 'admin']),
+    async (req: AuthRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const workspaceId = req.workspace!.id;
+        const domain = typeof req.body?.domain === 'string' ? req.body.domain.trim() : '';
+        const method = (typeof req.body?.method === 'string' ? req.body.method.trim() : 'dns_txt') as DomainVerificationMethod;
+
+        const created = await createDomainVerificationChallenge(repo, workspaceId, domain, method);
+        if (!created.challenge) {
+          return res.status(400).json({
+            error: created.error || 'Failed to create domain verification challenge',
+            code: created.code || 'INVALID_VERIFICATION_CHALLENGE',
+          });
+        }
+
+        // Move unverified profile into explicit verification_pending state without ever marking verified
+        const existingProfile = await repo.getWorkspaceBusinessProfile(workspaceId);
+        if (existingProfile && existingProfile.verificationStatus !== 'independently_verified') {
+          await repo.saveWorkspaceBusinessProfile({
+            ...existingProfile,
+            primaryDomain: created.challenge.domain,
+            officialWebsite: existingProfile.officialWebsite || `https://${created.challenge.domain}`,
+            verificationStatus: 'verification_pending',
+            updatedAt: new Date().toISOString(),
+          });
+        }
+
+        return res.json({
+          success: true,
+          challenge: created.challenge,
+        });
+      } catch (err: any) {
+        console.error('[Domain Verification API] Error creating challenge:', err);
+        return res.status(500).json({ error: 'Failed to generate domain verification challenge' });
+      }
+    }
+  );
+
+  // POST /api/business-profile/domain-verification/verify — Execute real DNS TXT or HTTPS .well-known verification
+  router.post(
+    '/domain-verification/verify',
+    requireAuth,
+    requireRole(['owner', 'admin']),
+    async (req: AuthRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const workspaceId = req.workspace!.id;
+        const challengeId = typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+        if (!challengeId) {
+          return res.status(400).json({ error: 'challengeId is required', code: 'MISSING_CHALLENGE_ID' });
+        }
+
+        const result = await verifyDomainChallenge(repo, workspaceId, challengeId, verificationOptions);
+        if (result.code === 'CHALLENGE_NOT_FOUND') {
+          return res.status(404).json({ error: result.error, code: result.code });
+        }
+        if (result.code === 'FORBIDDEN_WORKSPACE') {
+          return res.status(403).json({ error: result.error, code: result.code });
+        }
+
+        if (!result.verified) {
+          const existingProfile = await repo.getWorkspaceBusinessProfile(workspaceId);
+          if (existingProfile && existingProfile.verificationStatus !== 'independently_verified') {
+            await repo.saveWorkspaceBusinessProfile({
+              ...existingProfile,
+              verificationStatus: 'verification_failed',
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        }
+
+        return res.json({
+          success: result.verified,
+          verified: result.verified,
+          challenge: result.challenge,
+          businessProfile: result.businessProfile || null,
+          error: result.error || null,
+          code: result.code || null,
+        });
+      } catch (err: any) {
+        console.error('[Domain Verification API] Error verifying challenge:', err);
+        return res.status(500).json({ error: 'Failed to execute domain verification' });
+      }
+    }
+  );
 
   return router;
 }

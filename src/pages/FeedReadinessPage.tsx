@@ -12,7 +12,8 @@ import {
   FeedPlatform,
   FeedReadinessReport,
 } from '../domain/feed/feedValidationEngine';
-import { Download, RefreshCw, CheckCircle2, AlertCircle, AlertTriangle } from 'lucide-react';
+import { FeedPlatformStatusRecord } from '../domain/intelligence/types';
+import { Download, RefreshCw, CheckCircle2, AlertCircle, AlertTriangle, Send, Link2 } from 'lucide-react';
 
 const PLATFORMS: { id: FeedPlatform; label: string }[] = [
   { id: 'google_merchant_center', label: 'Google Merchant Center' },
@@ -39,24 +40,45 @@ export const FeedReadinessPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filterMode, setFilterMode] = useState<'all' | 'invalid' | 'valid'>('all');
+  const [platformStatus, setPlatformStatus] = useState<FeedPlatformStatusRecord | null>(null);
+  const [connectors, setConnectors] = useState<any[]>([]);
+  const [submittingFeed, setSubmittingFeed] = useState(false);
+  const [submissionNotice, setSubmissionNotice] = useState<string | null>(null);
 
   const effectiveEntitlement = feedEntitlement || contextEntitlement || null;
   const exportLocked = Boolean(
     isAuthenticated && (isFeedLocked || (effectiveEntitlement && !effectiveEntitlement.hasFullReportAccess))
   );
 
+  const loadConnectors = React.useCallback(async () => {
+    if (!isAuthenticated) {
+      setConnectors([]);
+      return;
+    }
+    try {
+      const res = await apiClient.getFeedConnectors();
+      setConnectors(res.connectors || []);
+    } catch {
+      // non-blocking
+    }
+  }, [isAuthenticated]);
+
   const runValidation = React.useCallback(async () => {
     setLoading(true);
     setError(null);
+    setSubmissionNotice(null);
     try {
       if (isAuthenticated) {
         const res = await apiClient.validateFeed(platform);
         setReport(res.report);
+        setPlatformStatus(res.platformStatus || null);
         setFeedEntitlement(res.reportEntitlement || null);
         setIsFeedLocked(Boolean(res.isLocked || (res.reportEntitlement && !res.reportEntitlement.hasFullReportAccess)));
+        loadConnectors();
       } else {
         setFeedEntitlement(null);
         setIsFeedLocked(false);
+        setPlatformStatus(null);
         setReport(evaluateFeedReadiness(products, platform));
       }
     } catch (err: any) {
@@ -73,11 +95,33 @@ export const FeedReadinessPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [isAuthenticated, platform, products]);
+  }, [isAuthenticated, platform, products, loadConnectors]);
 
   useEffect(() => {
     runValidation();
   }, [runValidation]);
+
+  const handleSubmitFeed = async () => {
+    if (!isAuthenticated || exportLocked) return;
+    setSubmittingFeed(true);
+    setSubmissionNotice(null);
+    try {
+      const res = await apiClient.submitFeed(platform);
+      if (res.platformStatus) setPlatformStatus(res.platformStatus);
+      setSubmissionNotice(res.submission?.message || 'External connector is not connected.');
+      addToast(
+        res.submission?.submitted ? 'Feed Submitted' : 'External Connector Not Connected',
+        res.submission?.message || 'External credentials are required for live feed submission.',
+        res.submission?.submitted ? 'success' : 'warning'
+      );
+      loadConnectors();
+    } catch (err: any) {
+      setSubmissionNotice(err.message || 'Could not submit feed.');
+      addToast('Submission Error', err.message || 'Failed to check external feed adapter.', 'error');
+    } finally {
+      setSubmittingFeed(false);
+    }
+  };
 
   const handleExport = (exportFilter: 'all' | 'valid_only') => {
     if (exportLocked) {
@@ -256,12 +300,19 @@ export const FeedReadinessPage: React.FC = () => {
         </div>
       ) : report && (
         <>
-          <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-            <span>
-              {report.limitationsNotice ||
-                'Local structural check only: passing validation does not verify Google Merchant Center or Meta Commerce approval.'}
-            </span>
+          <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>
+                {report.limitationsNotice ||
+                  'Local structural check only: passing validation does not verify Google Merchant Center or Meta Commerce approval.'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded border bg-white border-amber-300 text-amber-900">
+                Lifecycle: {(platformStatus?.lifecycleStatus || report.lifecycleStatus || 'locally_validated').replace(/_/g, ' ')}
+              </span>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -291,16 +342,110 @@ export const FeedReadinessPage: React.FC = () => {
             </div>
           </div>
 
-          {Object.keys(report.summaryErrors).length > 0 && (
-            <div className="bg-white border border-stone-200 rounded-xl p-4">
-              <h2 className="text-xs font-bold text-stone-900 mb-2">Blocking Field Defects</h2>
-              <div className="flex flex-wrap gap-4 text-xs font-mono tabular-nums text-stone-700">
-                {Object.entries(report.summaryErrors).map(([field, count]) => (
-                  <span key={field}>
-                    {field}: <strong className="text-red-700">{count}</strong>
-                  </span>
-                ))}
+          {report.variantConsistencySummary && (
+            <div className="bg-white border border-stone-200 rounded-xl p-4 space-y-2">
+              <h2 className="text-xs font-bold text-stone-900">Variant &amp; SKU Consistency Summary</h2>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+                <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200/80">
+                  <span className="text-[10px] text-stone-500 block">Variants Evaluated</span>
+                  <span className="font-bold font-mono text-stone-900">{report.variantConsistencySummary.totalVariantsEvaluated}</span>
+                </div>
+                <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200/80">
+                  <span className="text-[10px] text-stone-500 block">Valid GTINs</span>
+                  <span className="font-bold font-mono text-emerald-700">{report.variantConsistencySummary.variantsWithValidGtin}</span>
+                </div>
+                <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200/80">
+                  <span className="text-[10px] text-stone-500 block">Missing Price</span>
+                  <span className="font-bold font-mono text-amber-700">{report.variantConsistencySummary.variantsMissingPrice}</span>
+                </div>
+                <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200/80">
+                  <span className="text-[10px] text-stone-500 block">Multi-Variant Products</span>
+                  <span className="font-bold font-mono text-stone-900">{report.variantConsistencySummary.multiVariantProductsCount}</span>
+                </div>
+                <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200/80">
+                  <span className="text-[10px] text-stone-500 block">Duplicate SKU Conflicts</span>
+                  <span className="font-bold font-mono text-red-700">{report.variantConsistencySummary.duplicateSkuConflictsCount}</span>
+                </div>
               </div>
+            </div>
+          )}
+
+          {Object.keys(report.summaryErrors).length > 0 && (
+            <div className="bg-white border border-stone-200 rounded-xl p-4 space-y-3">
+              <div>
+                <h2 className="text-xs font-bold text-stone-900 mb-2">Blocking Field Defects</h2>
+                <div className="flex flex-wrap gap-4 text-xs font-mono tabular-nums text-stone-700">
+                  {Object.entries(report.summaryErrors).map(([field, count]) => (
+                    <span key={field}>
+                      {field}: <strong className="text-red-700">{count}</strong>
+                    </span>
+                  ))}
+                </div>
+              </div>
+              {report.remediationHints && report.remediationHints.length > 0 && (
+                <div className="pt-2 border-t border-stone-100 space-y-1.5 text-xs">
+                  <h3 className="text-[11px] font-bold uppercase tracking-wider text-stone-500">Prioritized Feed Remediation Hints</h3>
+                  {report.remediationHints.map((hint, idx) => (
+                    <div key={idx} className="text-stone-700">
+                      <span className="font-mono font-semibold text-stone-900">{hint.field}</span> ({hint.affectedCount}): {hint.guidance}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {isAuthenticated && (
+            <div className="bg-white border border-stone-200 rounded-xl p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Link2 className="w-4 h-4 text-stone-600" />
+                    <h2 className="text-xs font-bold text-stone-900">External Syndication Connectors</h2>
+                  </div>
+                  <p className="text-xs text-stone-500 mt-0.5">
+                    Live submission uses pluggable external API adapters and truthfully reports not_connected unless official credentials are configured.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSubmitFeed}
+                  disabled={submittingFeed || exportLocked}
+                  className="px-3.5 py-2 border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 text-xs font-semibold rounded-lg flex items-center gap-1.5 shrink-0 disabled:opacity-50 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{submittingFeed ? 'Checking Connector...' : 'Attempt Live Feed Submit'}</span>
+                </button>
+              </div>
+
+              {submissionNotice && (
+                <div className="p-3 bg-stone-50 border border-stone-200 rounded-lg text-xs text-stone-800">
+                  {submissionNotice}
+                </div>
+              )}
+
+              {connectors.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  {connectors.map((c) => (
+                    <div key={c.platform} className="p-3 bg-stone-50 rounded-lg border border-stone-200/80 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-stone-900">{c.providerName || c.platform}</span>
+                        <span className={`font-mono text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
+                          c.status === 'configured'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : 'bg-stone-100 text-stone-700 border-stone-200'
+                        }`}>
+                          {c.status}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-stone-600">
+                        Lifecycle: {c.lifecycleStatus}
+                      </div>
+                      <p className="text-[11px] text-stone-500">{c.message}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

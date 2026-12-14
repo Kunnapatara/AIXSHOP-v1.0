@@ -20,6 +20,28 @@ export interface ProductFeedEvaluation {
   warnings: FeedValidationError[];
 }
 
+export type FeedLifecycleStatus =
+  | 'generated'
+  | 'locally_validated'
+  | 'submitted'
+  | 'accepted'
+  | 'rejected'
+  | 'not_connected';
+
+export interface FeedVariantConsistencySummary {
+  totalVariantsEvaluated: number;
+  variantsWithValidGtin: number;
+  variantsMissingPrice: number;
+  multiVariantProductsCount: number;
+  duplicateSkuConflictsCount: number;
+}
+
+export interface FeedRemediationHint {
+  field: string;
+  affectedCount: number;
+  guidance: string;
+}
+
 export interface FeedReadinessReport {
   platform: FeedPlatform;
   totalProducts: number;
@@ -29,6 +51,9 @@ export interface FeedReadinessReport {
   evaluatedAt: string;
   validationScope: 'local_structural_check_only';
   externalPlatformAccepted: false;
+  lifecycleStatus?: FeedLifecycleStatus;
+  variantConsistencySummary?: FeedVariantConsistencySummary;
+  remediationHints?: FeedRemediationHint[];
   limitationsNotice: string;
   evaluations: ProductFeedEvaluation[];
   summaryErrors: Record<string, number>;
@@ -586,6 +611,55 @@ export function evaluateFeedReadiness(
     ? Math.round((validProductsCount / evaluations.length) * 100)
     : 0;
 
+  let totalVariantsEvaluated = 0;
+  let variantsWithValidGtin = 0;
+  let variantsMissingPrice = 0;
+  let multiVariantProductsCount = 0;
+  const skuOwner = new Map<string, string>();
+  let duplicateSkuConflictsCount = 0;
+
+  for (const product of products) {
+    const vars = product.variants || [];
+    if (vars.length > 1) multiVariantProductsCount++;
+    for (const v of vars) {
+      totalVariantsEvaluated++;
+      if (v.barcode && isValidGtin(v.barcode)) variantsWithValidGtin++;
+      if (v.price === null || v.price === undefined || !Number.isFinite(v.price) || v.price <= 0) {
+        variantsMissingPrice++;
+      }
+      const normSku = (v.sku || '').trim().toLowerCase();
+      if (normSku) {
+        const prev = skuOwner.get(normSku);
+        if (prev && prev !== product.id) {
+          duplicateSkuConflictsCount++;
+        } else {
+          skuOwner.set(normSku, product.id);
+        }
+      }
+    }
+  }
+
+  const FIELD_GUIDANCE: Record<string, string> = {
+    gtin: 'Add valid 8/12/13/14-digit GTIN barcodes or verified GTIN exemption proof.',
+    gtin13: 'Add valid GTIN-13 / UPC / EAN barcodes for Schema.org product identification.',
+    brand: 'Populate a canonical non-generic Brand name for each product.',
+    link: 'Configure a canonical HTTPS product URL matching your verified store domain.',
+    'offers.url': 'Provide a canonical HTTPS offer URL for Schema.org Offer.',
+    image_link: 'Provide a valid HTTPS product image URL.',
+    price: 'Ensure each variant has an explicit positive price (multi-variant items cannot inherit fallback pricing).',
+    'offers.price': 'Ensure each variant specifies a valid numeric price.',
+    sku: 'Assign a unique non-empty SKU to every variant.',
+    description: 'Add a factual product description (>= 20 characters).',
+  };
+
+  const remediationHints: FeedRemediationHint[] = Object.entries(summaryErrors)
+    .sort(([, a], [, b]) => b - a)
+    .map(([field, affectedCount]) => ({
+      field,
+      affectedCount,
+      guidance: FIELD_GUIDANCE[field] || `Review and populate valid "${field}" values across affected products.`,
+    }));
+
   return {
     platform,
     totalProducts: evaluations.length,
@@ -595,6 +669,15 @@ export function evaluateFeedReadiness(
     evaluatedAt: new Date().toISOString(),
     validationScope: 'local_structural_check_only',
     externalPlatformAccepted: false,
+    lifecycleStatus: 'locally_validated',
+    variantConsistencySummary: {
+      totalVariantsEvaluated,
+      variantsWithValidGtin,
+      variantsMissingPrice,
+      multiVariantProductsCount,
+      duplicateSkuConflictsCount,
+    },
+    remediationHints,
     limitationsNotice:
       'Local structural validation only. Passing these checks does not verify approval or acceptance by Google Merchant Center, Meta Commerce, or external search platforms.',
     evaluations,

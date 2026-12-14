@@ -17,6 +17,13 @@ import {
   HistoricalEvidenceRecord,
   HistoricalProductRecord
 } from '../domain/audit/historicalTypes';
+import {
+  AiProviderRuntimeStatus,
+  UnifiedProductIntelligenceSnapshot,
+} from '../domain/intelligence/types';
+import {
+  AiProviderStatusBadge,
+} from '../components/intelligence/ProvenanceBadge';
 import { 
   SearchCheck, 
   Filter, 
@@ -60,8 +67,8 @@ export const AuditPage: React.FC = () => {
   const { isAuthenticated, activeWorkspace } = useAuth();
   const isReportLocked = Boolean(isCloudWorkspace && reportEntitlement && !reportEntitlement.hasFullReportAccess);
 
-  // Primary workspace mode: 'current' (Phase 1 live audit view), 'history' (list of past runs), 'detail' (inspecting a snapshot), 'compare' (comparing two snapshots)
-  const [activeTab, setActiveTab] = useState<'current' | 'history' | 'detail' | 'compare'>('current');
+  // Primary workspace mode: 'current' (Phase 1 live audit view), 'history' (list of past runs), 'detail' (inspecting a snapshot), 'compare' (comparing two snapshots), 'intelligence' (Unified Product Intelligence & Duplicates)
+  const [activeTab, setActiveTab] = useState<'current' | 'history' | 'detail' | 'compare' | 'intelligence'>('current');
 
   // Filters for current finding view
   const [scopeFilter, setScopeFilter] = useState<'all' | FindingScope>('all');
@@ -125,11 +132,54 @@ export const AuditPage: React.FC = () => {
     }
   };
 
+  // Product Intelligence & Duplicates State
+  const [intelSnapshot, setIntelSnapshot] = useState<UnifiedProductIntelligenceSnapshot | null>(null);
+  const [intelAiStatus, setIntelAiStatus] = useState<AiProviderRuntimeStatus>('not_configured');
+  const [intelLoading, setIntelLoading] = useState(false);
+  const [intelAnalyzing, setIntelAnalyzing] = useState(false);
+  const [intelError, setIntelError] = useState<string | null>(null);
+
+  const loadIntelligence = React.useCallback(async () => {
+    if (!isAuthenticated || isReportLocked) return;
+    setIntelLoading(true);
+    setIntelError(null);
+    try {
+      const res = await apiClient.getIntelligenceSummary();
+      setIntelSnapshot(res.intelligence);
+      setIntelAiStatus(res.aiProviderStatus || 'not_configured');
+    } catch (err: any) {
+      if (err?.code !== 'REPORT_PAYMENT_REQUIRED' && err?.status !== 403) {
+        setIntelError(err?.message || 'Failed to load Product Intelligence summary.');
+      }
+    } finally {
+      setIntelLoading(false);
+    }
+  }, [isAuthenticated, isReportLocked]);
+
+  const handleAnalyzeIntelligence = async () => {
+    if (!isAuthenticated || isReportLocked) return;
+    setIntelAnalyzing(true);
+    setIntelError(null);
+    try {
+      const res = await apiClient.analyzeIntelligence({ fetchStorefront: true, useAi: true });
+      setIntelSnapshot(res.intelligence);
+      setIntelAiStatus(res.aiProviderStatus || 'not_configured');
+      addToast('Product Intelligence Updated', `Analyzed ${res.intelligence.summaryStats.productsAnalyzed} products.`, 'success');
+    } catch (err: any) {
+      setIntelError(err?.message || 'Failed to analyze Product Intelligence.');
+    } finally {
+      setIntelAnalyzing(false);
+    }
+  };
+
   useEffect(() => {
     if (activeTab === 'history' && !isReportLocked) {
       loadHistory();
     }
-  }, [activeTab, isAuthenticated, activeWorkspace?.id, isReportLocked]);
+    if (activeTab === 'intelligence' && !isReportLocked) {
+      loadIntelligence();
+    }
+  }, [activeTab, isAuthenticated, activeWorkspace?.id, isReportLocked, loadIntelligence]);
 
   // Load historical audit snapshot
   const openAuditDetail = async (runId: string) => {
@@ -316,6 +366,18 @@ export const AuditPage: React.FC = () => {
         >
           <GitCompare className="w-3.5 h-3.5 text-indigo-600" />
           <span>Historical Comparison</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('intelligence')}
+          className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all ${
+            activeTab === 'intelligence'
+              ? 'bg-white text-stone-950 shadow-xs'
+              : 'text-stone-600 hover:text-stone-900'
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5 text-orange-600" />
+          <span>Product Intelligence &amp; Duplicates</span>
         </button>
       </div>
 
@@ -1240,6 +1302,168 @@ export const AuditPage: React.FC = () => {
             </div>
           )}
         </div>
+        )
+      )}
+
+      {/* TAB 5: PRODUCT INTELLIGENCE & DUPLICATES */}
+      {activeTab === 'intelligence' && (
+        isReportLocked ? (
+          <div className="bg-white border border-stone-200 rounded-2xl p-12 text-center shadow-xs">
+            <ShieldCheck className="w-12 h-12 text-amber-500 mx-auto mb-3" />
+            <h3 className="text-base font-bold text-stone-900">Product Intelligence Locked</h3>
+            <p className="text-xs text-stone-500 mt-1 max-w-md mx-auto">
+              Unified Product Intelligence, Duplicate/Conflict detection, and evidence-linked recommendations require an active paid plan.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-6">
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-bold text-stone-950">Unified Product Intelligence &amp; Duplicate Detection</h2>
+                  <AiProviderStatusBadge status={intelAiStatus} />
+                </div>
+                <p className="text-xs text-stone-500 mt-1">
+                  Category-aware attribute extraction, semantic conflict checks, duplicate tiers, and evidence-linked recommendations. Duplicates always require manual review and are never auto-merged.
+                </p>
+              </div>
+              <button
+                onClick={handleAnalyzeIntelligence}
+                disabled={intelAnalyzing || !isAuthenticated}
+                className="px-4 py-2 bg-stone-900 hover:bg-stone-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 shrink-0 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${intelAnalyzing ? 'animate-spin' : ''}`} />
+                <span>{intelAnalyzing ? 'Analyzing...' : 'Run Intelligence Analysis'}</span>
+              </button>
+            </div>
+
+            {intelError && (
+              <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs text-red-900">
+                {intelError}
+              </div>
+            )}
+
+            {intelLoading && !intelSnapshot ? (
+              <div className="h-48 bg-white border border-stone-200 rounded-2xl animate-pulse" />
+            ) : intelSnapshot ? (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                  <div className="bg-white border border-stone-200 rounded-xl p-4">
+                    <span className="text-[11px] font-semibold text-stone-500 uppercase block">Avg Confidence</span>
+                    <span className="text-2xl font-bold font-mono text-stone-950">{intelSnapshot.summaryStats.avgConfidenceScore}/100</span>
+                  </div>
+                  <div className="bg-white border border-stone-200 rounded-xl p-4">
+                    <span className="text-[11px] font-semibold text-stone-500 uppercase block">Externally Verified</span>
+                    <span className="text-2xl font-bold font-mono text-emerald-700">{intelSnapshot.summaryStats.externallyVerifiedProductsCount}</span>
+                  </div>
+                  <div className="bg-white border border-stone-200 rounded-xl p-4">
+                    <span className="text-[11px] font-semibold text-stone-500 uppercase block">Exact Match</span>
+                    <span className="text-2xl font-bold font-mono text-red-700">{intelSnapshot.summaryStats.exactDuplicatesCount}</span>
+                  </div>
+                  <div className="bg-white border border-stone-200 rounded-xl p-4">
+                    <span className="text-[11px] font-semibold text-stone-500 uppercase block">High Similarity</span>
+                    <span className="text-2xl font-bold font-mono text-amber-700">{intelSnapshot.summaryStats.highSimilarityCount}</span>
+                  </div>
+                  <div className="bg-white border border-stone-200 rounded-xl p-4">
+                    <span className="text-[11px] font-semibold text-stone-500 uppercase block">Conflicts / Potential</span>
+                    <span className="text-2xl font-bold font-mono text-stone-900">
+                      {intelSnapshot.summaryStats.conflictsCount} / {intelSnapshot.summaryStats.potentialMatchesCount}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Duplicate Clusters */}
+                <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs space-y-3">
+                  <div className="flex items-center justify-between pb-2 border-b border-stone-100">
+                    <h3 className="text-sm font-bold text-stone-950">Duplicate Clusters (Manual Review Required)</h3>
+                    <span className="text-xs font-mono text-stone-500">{intelSnapshot.duplicateConflictReport.clusters.length} cluster(s)</span>
+                  </div>
+                  {intelSnapshot.duplicateConflictReport.clusters.length === 0 ? (
+                    <p className="text-xs text-stone-500">No duplicate product clusters detected across the catalog.</p>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {intelSnapshot.duplicateConflictReport.clusters.map((cl) => (
+                        <div key={cl.clusterId} className="p-3.5 bg-stone-50 rounded-xl border border-stone-200 text-xs space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className={`font-mono font-bold uppercase px-2 py-0.5 rounded border text-[11px] ${
+                                cl.matchTier === 'exact_match'
+                                  ? 'bg-red-50 text-red-800 border-red-200'
+                                  : cl.matchTier === 'high_similarity'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-stone-100 text-stone-800 border-stone-200'
+                              }`}>
+                                {cl.matchTier.replace(/_/g, ' ')}
+                              </span>
+                              <span className="font-mono text-stone-600">Similarity: {Math.round(cl.similarityScore * 100)}%</span>
+                            </div>
+                            <span className="text-[11px] font-mono text-stone-500">Manual Review Only · Never Auto-Merged</span>
+                          </div>
+                          <div className="font-semibold text-stone-900">{cl.productTitles.join(' vs ')}</div>
+                          <div className="text-stone-600">{cl.reasons.join(' · ')}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Catalog Conflicts */}
+                {intelSnapshot.duplicateConflictReport.conflicts.length > 0 && (
+                  <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs space-y-3">
+                    <h3 className="text-sm font-bold text-stone-950 pb-2 border-b border-stone-100">
+                      Catalog Attribute &amp; Variant Conflicts ({intelSnapshot.duplicateConflictReport.conflicts.length})
+                    </h3>
+                    <div className="space-y-2">
+                      {intelSnapshot.duplicateConflictReport.conflicts.slice(0, 20).map((cf) => (
+                        <div key={cf.id} className="p-3 bg-red-50/50 border border-red-200 rounded-xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-stone-900">{cf.productTitle} — {cf.conflictType.replace(/_/g, ' ')}</div>
+                            <div className="text-stone-700">{cf.description}</div>
+                            <div className="text-[11px] font-mono text-stone-500 mt-0.5">{cf.evidence}</div>
+                          </div>
+                          <button
+                            onClick={() => viewProductDetail(cf.productId, 'audit')}
+                            className="px-3 py-1.5 bg-white border border-stone-200 hover:bg-stone-50 rounded-lg font-medium text-stone-800 shrink-0 cursor-pointer"
+                          >
+                            Inspect Product
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Top Recommendations */}
+                <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs space-y-3">
+                  <h3 className="text-sm font-bold text-stone-950 pb-2 border-b border-stone-100">
+                    Prioritized Evidence-Linked Recommendations ({intelSnapshot.recommendations.length})
+                  </h3>
+                  <div className="space-y-2.5">
+                    {intelSnapshot.recommendations.slice(0, 12).map((rec) => (
+                      <div key={rec.id} className="p-3.5 bg-stone-50 rounded-xl border border-stone-200 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-stone-900">{rec.title}</span>
+                          <span className="font-mono uppercase text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">{rec.priority}</span>
+                        </div>
+                        <p className="text-stone-600">{rec.explanation}</p>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <span className="font-mono text-[11px] text-stone-500">{rec.linkedEvidence.join(' | ')}</span>
+                          {rec.productId && (
+                            <button
+                              onClick={() => viewProductDetail(rec.productId!, 'audit')}
+                              className="text-orange-700 hover:text-orange-800 font-semibold cursor-pointer"
+                            >
+                              Open Product →
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            ) : null}
+          </div>
         )
       )}
     </div>

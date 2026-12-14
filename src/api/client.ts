@@ -636,13 +636,15 @@ class ApiClient {
     productCount: number;
     findingsCount?: number;
     storeDomain: string;
+    intelligenceInsights?: any;
+    storeKnowledgeSummary?: any;
     reportEntitlement?: ReportEntitlement;
     isLocked?: boolean;
   }> {
     return this.request('/api/discovery/audit');
   }
 
-  // Business Profile Endpoints
+  // Business Profile & Domain Verification Endpoints
   async getBusinessProfile(): Promise<{ success: boolean; profile: any }> {
     return this.request('/api/business-profile');
   }
@@ -654,10 +656,120 @@ class ApiClient {
     });
   }
 
-  // Feed Readiness Endpoints
+  async getDomainVerificationStatus(): Promise<{
+    success: boolean;
+    verificationStatus: string;
+    verificationSource?: string | null;
+    verificationEvidence?: any;
+    lastVerifiedAt?: string | null;
+    primaryDomain?: string | null;
+    challenges: import('../domain/intelligence/types').DomainVerificationChallengeRecord[];
+  }> {
+    return this.request('/api/business-profile/domain-verification');
+  }
+
+  async createDomainVerificationChallenge(input: {
+    domain: string;
+    method: import('../domain/intelligence/types').DomainVerificationMethod;
+  }): Promise<{
+    success: boolean;
+    challenge: import('../domain/intelligence/types').DomainVerificationChallengeRecord;
+  }> {
+    return this.request('/api/business-profile/domain-verification/challenge', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async verifyDomainChallenge(challengeId: string): Promise<{
+    success: boolean;
+    verified: boolean;
+    challenge: import('../domain/intelligence/types').DomainVerificationChallengeRecord;
+    businessProfile?: any;
+    error?: string | null;
+    code?: string | null;
+  }> {
+    return this.request('/api/business-profile/domain-verification/verify', {
+      method: 'POST',
+      body: JSON.stringify({ challengeId }),
+    });
+  }
+
+  // Store Knowledge & Unified Product Intelligence Endpoints
+  async getStoreKnowledge(): Promise<{
+    success: boolean;
+    storeKnowledge: import('../domain/intelligence/types').StoreKnowledgeProfile;
+    aiProviderStatus: import('../domain/intelligence/types').AiProviderRuntimeStatus;
+  }> {
+    return this.request('/api/intelligence/store-knowledge');
+  }
+
+  async analyzeStoreKnowledge(options?: {
+    fetchStorefront?: boolean;
+    useAi?: boolean;
+  }): Promise<{
+    success: boolean;
+    storeKnowledge: import('../domain/intelligence/types').StoreKnowledgeProfile;
+    aiProviderStatus: import('../domain/intelligence/types').AiProviderRuntimeStatus;
+    aiInferenceApplied?: boolean;
+    storefrontFetchApplied?: boolean;
+    storefrontFetchNote?: string | null;
+  }> {
+    return this.request('/api/intelligence/store-knowledge/analyze', {
+      method: 'POST',
+      body: JSON.stringify(options || {}),
+    });
+  }
+
+  async getIntelligenceSummary(): Promise<{
+    success: boolean;
+    intelligence: import('../domain/intelligence/types').UnifiedProductIntelligenceSnapshot;
+    aiProviderStatus: import('../domain/intelligence/types').AiProviderRuntimeStatus;
+    reportEntitlement?: ReportEntitlement;
+  }> {
+    return this.request('/api/intelligence/summary');
+  }
+
+  async analyzeIntelligence(options?: {
+    fetchStorefront?: boolean;
+    useAi?: boolean;
+  }): Promise<{
+    success: boolean;
+    intelligence: import('../domain/intelligence/types').UnifiedProductIntelligenceSnapshot;
+    aiProviderStatus: import('../domain/intelligence/types').AiProviderRuntimeStatus;
+    reportEntitlement?: ReportEntitlement;
+  }> {
+    return this.request('/api/intelligence/analyze', {
+      method: 'POST',
+      body: JSON.stringify(options || {}),
+    });
+  }
+
+  async getProductKnowledge(productId: string): Promise<{
+    success: boolean;
+    productKnowledge: import('../domain/intelligence/types').ProductKnowledgeRecord;
+    relatedConflicts: import('../domain/intelligence/types').CatalogConflictIssue[];
+    relatedDuplicateClusters: import('../domain/intelligence/types').DuplicateCluster[];
+    recommendations: import('../domain/intelligence/types').IntelligenceRecommendation[];
+    aiProviderStatus: import('../domain/intelligence/types').AiProviderRuntimeStatus;
+  }> {
+    return this.request(`/api/intelligence/products/${encodeURIComponent(productId)}`);
+  }
+
+  async getDuplicateConflicts(): Promise<{
+    success: boolean;
+    duplicateConflictReport: import('../domain/intelligence/types').DuplicateConflictReport;
+    aiProviderStatus: import('../domain/intelligence/types').AiProviderRuntimeStatus;
+  }> {
+    return this.request('/api/intelligence/duplicates');
+  }
+
+  // Feed Readiness & Connector Endpoints
   async validateFeed(platform: string): Promise<{
     success: boolean;
     report: any;
+    adapterStatus?: any;
+    platformStatus?: import('../domain/intelligence/types').FeedPlatformStatusRecord;
     reportEntitlement?: ReportEntitlement;
     isLocked?: boolean;
   }> {
@@ -667,13 +779,72 @@ class ApiClient {
     });
   }
 
+  async getFeedConnectors(): Promise<{
+    success: boolean;
+    connectors: any[];
+  }> {
+    return this.request('/api/feed/connectors');
+  }
+
+  async submitFeed(platform: string): Promise<{
+    success: boolean;
+    submission: {
+      submitted: boolean;
+      status: string;
+      externalPlatformAccepted: boolean;
+      message: string;
+      platformResponseRef?: string | null;
+    };
+    adapterStatus?: any;
+    platformStatus?: import('../domain/intelligence/types').FeedPlatformStatusRecord;
+  }> {
+    return this.request('/api/feed/submit', {
+      method: 'POST',
+      body: JSON.stringify({ platform }),
+    });
+  }
+
   getFeedExportUrl(platform: string, format: string = 'csv', filter: string = 'all'): string {
     return `/api/feed/export?platform=${encodeURIComponent(platform)}&format=${encodeURIComponent(format)}&filter=${encodeURIComponent(filter)}`;
   }
 
-  // Visibility Monitoring Endpoints
+  // Visibility Monitoring & Trend Analytics Endpoints
   async getVisibilitySummary(): Promise<{ success: boolean; summary: any }> {
     return this.request('/api/visibility/summary');
+  }
+
+  async getVisibilityAnalytics(): Promise<{
+    success: boolean;
+    summary: any;
+    analytics: import('../domain/monitoring/visibilityAnalytics').VisibilityTrendAnalytics;
+    history: import('../domain/monitoring/aiVisibilityTypes').VisibilityObservationHistoryRecord[];
+  }> {
+    return this.request('/api/visibility/analytics');
+  }
+
+  async recordVisibilityObservation(input: {
+    observationDate: string;
+    platform: string;
+    discoveryTopic?: string;
+    brandMentions?: number;
+    productMentions?: number;
+    websiteClicks?: number;
+    citationUrl?: string;
+    mentionContext?: string;
+    positionRank?: number | null;
+    mentionedProducts?: string[];
+    conflictPolicy?: 'reject_on_conflict' | 'replace_versioned';
+  }): Promise<{
+    success: boolean;
+    import: any;
+    summary: any;
+    analytics: import('../domain/monitoring/visibilityAnalytics').VisibilityTrendAnalytics;
+    history: import('../domain/monitoring/aiVisibilityTypes').VisibilityObservationHistoryRecord[];
+  }> {
+    return this.request('/api/visibility/observations', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
   }
 
   async uploadVisibilityCsv(csvContent: string, filename: string): Promise<{ success: boolean; import: any; summary: any }> {

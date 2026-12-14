@@ -16,6 +16,8 @@ import { createDiscoveryRoutes } from './routes/discoveryRoutes';
 import { createBusinessProfileRoutes } from './routes/businessProfileRoutes';
 import { createFeedRoutes } from './routes/feedRoutes';
 import { createVisibilityRoutes } from './routes/visibilityRoutes';
+import { createIntelligenceRoutes, IntelligenceRoutesOptions } from './routes/intelligenceRoutes';
+import { VerifyDomainChallengeOptions } from './services/domainVerificationService';
 import { csrfProtection, getAuthRateLimiterDiagnostics } from './middleware/auth';
 import {
   parseTrustProxySetting,
@@ -217,6 +219,8 @@ export function blockInternalPromptArtifactsMiddleware(req: any, res: any, next:
 
 export interface CreateAppOptions {
   externalRegistryProvider?: ExternalRegistryProviderAdapter;
+  intelligenceOptions?: IntelligenceRoutesOptions;
+  domainVerificationOptions?: VerifyDomainChallengeOptions;
 }
 
 export function createApp(
@@ -729,9 +733,10 @@ export function createApp(
   app.use('/api/shopify/storefront', createShopifyStorefrontRoutes(repo));
   app.use('/api/shopify', createShopifyRoutes(repo));
   app.use('/api/discovery', createDiscoveryRoutes(repo));
-  app.use('/api/business-profile', createBusinessProfileRoutes(repo));
+  app.use('/api/business-profile', createBusinessProfileRoutes(repo, options.domainVerificationOptions));
   app.use('/api/feed', createFeedRoutes(repo));
   app.use('/api/visibility', createVisibilityRoutes(repo));
+  app.use('/api/intelligence', createIntelligenceRoutes(repo, options.intelligenceOptions));
 
   // Explicit API 404 catch-all (prevents unknown /api/* paths from falling through to SPA index.html)
   app.use('/api', (req, res) => {

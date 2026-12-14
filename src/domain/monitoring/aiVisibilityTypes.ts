@@ -14,6 +14,10 @@ export interface VisibilityMetricRecord {
   discoveryTopic?: string | null;
   topicPresence?: TopicPresenceState;
   evidenceSource?: string | null;
+  citationUrl?: string | null;
+  mentionContext?: string | null;
+  positionRank?: number | null;
+  mentionedProducts?: string[];
   createdAt: string;
 }
 
@@ -29,6 +33,10 @@ export interface VisibilityObservationHistoryRecord {
   productMentions: number;
   websiteClicks: number;
   evidenceSource?: string | null;
+  citationUrl?: string | null;
+  mentionContext?: string | null;
+  positionRank?: number | null;
+  mentionedProducts?: string[];
   eventType: 'recorded' | 'superseded' | 'replaced';
   versionNumber: number;
   supersedesHistoryId?: string | null;

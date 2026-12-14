@@ -1,6 +1,7 @@
+import crypto from 'node:crypto';
 import { Router, Response } from 'express';
 import { DatabaseRepository } from '../db/repository';
-import { createAuthMiddleware, createWorkspaceRateLimiter } from '../middleware/auth';
+import { createAuthMiddleware, createWorkspaceRateLimiter, requireRole } from '../middleware/auth';
 import { AuthRequest } from '../types';
 import { Product } from '../../types';
 import {
@@ -13,6 +14,7 @@ import {
   ProductFeedEvaluation,
 } from '../../domain/feed/feedValidationEngine';
 import { resolveReportEntitlement } from '../services/entitlementService';
+import { getExternalFeedAdapter } from '../feed/externalFeedAdapters';
 
 const SUPPORTED_PLATFORMS: ReadonlySet<FeedPlatform> = new Set([
   'google_merchant_center',
@@ -61,6 +63,24 @@ export function createFeedRoutes(repo: DatabaseRepository): Router {
 
       const products: Product[] = catalog?.products || [];
       const fullReport = evaluateFeedReadiness(products, platform, store?.currency || 'USD');
+      const nowIso = new Date().toISOString();
+      const adapterStatus = getExternalFeedAdapter(platform).getConnectorStatus();
+      const platformStatus = await repo.saveFeedPlatformStatus({
+        id: `fps_${workspaceId}_${platform}`,
+        workspaceId,
+        platform,
+        lifecycleStatus: 'locally_validated',
+        lastValidatedAt: nowIso,
+        summary: {
+          readinessScore: fullReport.readinessScore,
+          totalProducts: fullReport.totalProducts,
+          validProductsCount: fullReport.validProductsCount,
+          invalidProductsCount: fullReport.invalidProductsCount,
+          variantConsistencySummary: fullReport.variantConsistencySummary || null,
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
 
       res.setHeader('X-AIXSHOP-Validation-Scope', 'local_structural_check_only');
       res.setHeader('X-AIXSHOP-External-Platform-Accepted', 'false');
@@ -68,6 +88,8 @@ export function createFeedRoutes(repo: DatabaseRepository): Router {
       return res.json({
         success: true,
         report: fullReport,
+        adapterStatus,
+        platformStatus,
         reportEntitlement,
         isLocked: false,
       });
@@ -165,6 +187,20 @@ export function createFeedRoutes(repo: DatabaseRepository): Router {
           }
           return item;
         });
+        const nowIso = new Date().toISOString();
+        await repo.saveFeedPlatformStatus({
+          id: `fps_${workspaceId}_${platform}`,
+          workspaceId,
+          platform,
+          lifecycleStatus: 'generated',
+          lastExportedAt: nowIso,
+          summary: {
+            exportedProductsCount: products.length,
+            readinessScore: report.readinessScore,
+          },
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="${platform}_feed_${Date.now()}.json"`);
         return res.send(JSON.stringify(jsonLdData, null, 2));
@@ -199,6 +235,21 @@ export function createFeedRoutes(repo: DatabaseRepository): Router {
         });
       });
       const csv = exportToCsv(rows);
+      const nowIso = new Date().toISOString();
+      await repo.saveFeedPlatformStatus({
+        id: `fps_${workspaceId}_${platform}`,
+        workspaceId,
+        platform,
+        lifecycleStatus: 'generated',
+        lastExportedAt: nowIso,
+        summary: {
+          exportedProductsCount: products.length,
+          exportedRowsCount: rows.length,
+          readinessScore: report.readinessScore,
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="google_merchant_feed_${Date.now()}.csv"`);
       return res.send(csv);
@@ -207,6 +258,109 @@ export function createFeedRoutes(repo: DatabaseRepository): Router {
       return res.status(500).json({ error: 'Failed to export product feed' });
     }
   });
+
+  // GET /api/feed/connectors — List external feed connector statuses & persisted lifecycle states
+  router.get('/connectors', requireAuth, async (req: AuthRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const workspaceId = req.workspace!.id;
+      const savedStatuses = await repo.listFeedPlatformStatuses(workspaceId);
+      const byPlatform = new Map(savedStatuses.map((s) => [s.platform, s]));
+      const platforms: FeedPlatform[] = ['google_merchant_center', 'meta_commerce', 'schema_org'];
+
+      const connectors = platforms.map((platform) => {
+        const adapterState = getExternalFeedAdapter(platform).getConnectorStatus();
+        const saved = byPlatform.get(platform);
+        return {
+          ...adapterState,
+          lifecycleStatus: saved?.lifecycleStatus || adapterState.status,
+          lastValidatedAt: saved?.lastValidatedAt || null,
+          lastExportedAt: saved?.lastExportedAt || null,
+          lastSubmittedAt: saved?.lastSubmittedAt || null,
+          summary: saved?.summary || null,
+        };
+      });
+
+      return res.json({
+        success: true,
+        connectors,
+      });
+    } catch (err: any) {
+      console.error('[Feed API] Error listing feed connectors:', err);
+      return res.status(500).json({ error: 'Failed to load feed connectors' });
+    }
+  });
+
+  // POST /api/feed/submit — Attempt external feed submission via pluggable adapter (never fakes accepted)
+  router.post(
+    '/submit',
+    requireAuth,
+    requireRole(['owner', 'admin']),
+    feedLimiter,
+    async (req: AuthRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const workspaceId = req.workspace!.id;
+        const platform = (req.body?.platform || 'google_merchant_center') as FeedPlatform;
+        if (!SUPPORTED_PLATFORMS.has(platform)) {
+          return res.status(400).json({ error: `Unsupported feed platform "${platform}".` });
+        }
+
+        const [catalog, store, subscription] = await Promise.all([
+          repo.loadWorkspaceCatalog(workspaceId),
+          repo.getStoreByWorkspace(workspaceId),
+          repo.getSubscriptionByWorkspace(workspaceId),
+        ]);
+        const reportEntitlement = resolveReportEntitlement(store || catalog?.storeProfile, subscription);
+        if (!reportEntitlement.hasFullReportAccess) {
+          return res.status(403).json({
+            error: reportEntitlement.reasonMessage,
+            code: 'REPORT_PAYMENT_REQUIRED',
+            reportEntitlement,
+          });
+        }
+
+        const products = catalog?.products || [];
+        const adapter = getExternalFeedAdapter(platform);
+        const digest = crypto
+          .createHash('sha256')
+          .update(JSON.stringify(products.map((p) => p.id)))
+          .digest('hex')
+          .slice(0, 16);
+
+        const submission = await adapter.submitFeed({
+          workspaceId,
+          rowCount: products.length,
+          payloadDigest: digest,
+        });
+
+        const nowIso = new Date().toISOString();
+        const savedStatus = await repo.saveFeedPlatformStatus({
+          id: `fps_${workspaceId}_${platform}`,
+          workspaceId,
+          platform,
+          lifecycleStatus: submission.status,
+          lastSubmittedAt: submission.submitted ? nowIso : null,
+          summary: {
+            lastSubmissionMessage: submission.message,
+            externalPlatformAccepted: submission.externalPlatformAccepted,
+          },
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+
+        return res.json({
+          success: submission.submitted,
+          submission,
+          adapterStatus: adapter.getConnectorStatus(),
+          platformStatus: savedStatus,
+        });
+      } catch (err: any) {
+        console.error('[Feed API] Error submitting feed:', err);
+        return res.status(500).json({ error: 'Failed to submit product feed' });
+      }
+    }
+  );
 
   return router;
 }

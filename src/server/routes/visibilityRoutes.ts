@@ -11,6 +11,7 @@ import {
   VisibilityMetricRecord,
   VisibilityObservationConflictError,
 } from '../../domain/monitoring/aiVisibilityTypes';
+import { computeVisibilityTrendAnalytics } from '../../domain/monitoring/visibilityAnalytics';
 
 const MAX_CSV_BYTES = 1_048_576; // 1 MB safety limit
 const MAX_CSV_ROWS = 5000;
@@ -233,6 +234,160 @@ export function createVisibilityRoutes(repo: DatabaseRepository): Router {
     }
   });
 
+  // GET /api/visibility/analytics — Trend analytics, tracked prompts, cited sources & history
+  router.get('/analytics', requireAuth, visibilityReadLimiter, async (req: AuthRequest, res: Response) => {
+    try {
+      const workspaceId = req.workspace!.id;
+      const [summary, history] = await Promise.all([
+        repo.getVisibilitySummary(workspaceId),
+        repo.getVisibilityObservationHistory ? repo.getVisibilityObservationHistory(workspaceId, 200) : Promise.resolve([]),
+      ]);
+      const analytics = computeVisibilityTrendAnalytics(summary.recentObservations, history);
+      return res.json({
+        success: true,
+        summary,
+        analytics,
+        history,
+      });
+    } catch (err: any) {
+      console.error('[Visibility API] Error retrieving analytics:', err);
+      return res.status(500).json({ error: 'Failed to retrieve visibility analytics' });
+    }
+  });
+
+  // POST /api/visibility/observations — Record explicit manual prompt/platform/citation observation
+  router.post(
+    '/observations',
+    requireAuth,
+    requireRole(['owner', 'admin']),
+    visibilityUploadLimiter,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const workspaceId = req.workspace!.id;
+        const body = req.body || {};
+        const observationDate = typeof body.observationDate === 'string' ? body.observationDate.trim() : '';
+        const dateCheck = isValidStrictIsoDate(observationDate);
+        if (!dateCheck.valid) {
+          return res.status(400).json({ error: dateCheck.reason || 'Invalid observationDate (YYYY-MM-DD required).' });
+        }
+
+        const rawPlatform = typeof body.platform === 'string' ? body.platform.trim() : '';
+        const canonicalPlatform = rawPlatform ? normalizeSupportedPlatform(rawPlatform) : null;
+        if (!canonicalPlatform) {
+          return res.status(400).json({
+            error: rawPlatform
+              ? `Unsupported AI platform "${rawPlatform}".`
+              : 'platform is required.',
+          });
+        }
+
+        const toNonNegInt = (val: any, fallback = 0): number | null => {
+          if (val === undefined || val === null || val === '') return fallback;
+          const n = Number(val);
+          if (!Number.isSafeInteger(n) || n < 0) return null;
+          return n;
+        };
+
+        const brandMentions = toNonNegInt(body.brandMentions, 0);
+        const productMentions = toNonNegInt(body.productMentions, 0);
+        const websiteClicks = toNonNegInt(body.websiteClicks, 0);
+        if (brandMentions === null || productMentions === null || websiteClicks === null) {
+          return res.status(400).json({ error: 'brandMentions, productMentions, and websiteClicks must be non-negative integers.' });
+        }
+
+        let positionRank: number | null = null;
+        if (body.positionRank !== undefined && body.positionRank !== null && body.positionRank !== '') {
+          const parsedRank = Number(body.positionRank);
+          if (!Number.isSafeInteger(parsedRank) || parsedRank < 1 || parsedRank > 1000) {
+            return res.status(400).json({ error: 'positionRank must be a positive integer between 1 and 1000.' });
+          }
+          positionRank = parsedRank;
+        }
+
+        const rawTopic = typeof body.discoveryTopic === 'string' ? body.discoveryTopic.trim() : '';
+        const topicPresence: TopicPresenceState = rawTopic ? 'specified' : 'explicit_blank';
+        const citationUrl =
+          typeof body.citationUrl === 'string' && /^https?:\/\//i.test(body.citationUrl.trim())
+            ? body.citationUrl.trim().slice(0, 500)
+            : null;
+        const mentionContext =
+          typeof body.mentionContext === 'string' && body.mentionContext.trim()
+            ? body.mentionContext.trim().slice(0, 1000)
+            : null;
+        const mentionedProducts = Array.isArray(body.mentionedProducts)
+          ? body.mentionedProducts.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 25)
+          : [];
+
+        const nowIso = new Date().toISOString();
+        const importId = `vimp_manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const conflictPolicy: VisibilityConflictPolicy =
+          body.conflictPolicy === 'replace_versioned' ? 'replace_versioned' : 'reject_on_conflict';
+
+        const metric: VisibilityMetricRecord = {
+          id: `vm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          workspaceId,
+          importId,
+          observationDate,
+          platform: canonicalPlatform,
+          brandMentions,
+          productMentions,
+          websiteClicks,
+          discoveryTopic: rawTopic,
+          topicPresence,
+          evidenceSource:
+            typeof body.evidenceSource === 'string' && body.evidenceSource.trim()
+              ? body.evidenceSource.trim()
+              : 'manual_observation',
+          citationUrl,
+          mentionContext,
+          positionRank,
+          mentionedProducts,
+          createdAt: nowIso,
+        };
+
+        const importRecord: VisibilityImportRecord = {
+          id: importId,
+          workspaceId,
+          filename: 'manual_observation_entry',
+          contentHash: null,
+          rowCount: 1,
+          rejectedRowCount: 0,
+          status: 'completed',
+          errors: [],
+          reportingPeriodStart: observationDate,
+          reportingPeriodEnd: observationDate,
+          sourcePlatform: 'manual_observation',
+          createdAt: nowIso,
+        };
+
+        const saveResult = await repo.saveVisibilityImportAtomic(importRecord, [metric], { conflictPolicy });
+        const [summary, history] = await Promise.all([
+          repo.getVisibilitySummary(workspaceId),
+          repo.getVisibilityObservationHistory ? repo.getVisibilityObservationHistory(workspaceId, 200) : Promise.resolve([]),
+        ]);
+        const analytics = computeVisibilityTrendAnalytics(summary.recentObservations, history);
+
+        return res.json({
+          success: true,
+          import: saveResult.importRecord,
+          summary,
+          analytics,
+          history,
+        });
+      } catch (err: any) {
+        if (err instanceof VisibilityObservationConflictError || err?.code === 'VISIBILITY_OBSERVATION_CONFLICT') {
+          return res.status(409).json({
+            error: err.message,
+            code: 'VISIBILITY_OBSERVATION_CONFLICT',
+            conflicts: err.conflicts || [],
+          });
+        }
+        console.error('[Visibility API] Error recording manual observation:', err);
+        return res.status(500).json({ error: 'Failed to record manual visibility observation' });
+      }
+    }
+  );
+
   // POST /api/visibility/upload — Strict transactional CSV analytics ingestion with deduplication
   router.post('/upload', requireAuth, requireRole(['owner', 'admin']), visibilityUploadLimiter, async (req: AuthRequest, res: Response) => {
     try {
@@ -297,7 +452,11 @@ export function createVisibilityRoutes(repo: DatabaseRepository): Router {
       const productMentionsIdx = header.findIndex((h) => h.includes('productmention') || h.includes('impressions') || h.includes('citations'));
       const clicksIdx = header.findIndex((h) => h.includes('click') || h.includes('visit') || h.includes('referral'));
       const topicIdx = header.findIndex((h) => h.includes('topic') || h.includes('query') || h.includes('keyword') || h.includes('prompt'));
-      const evidenceIdx = header.findIndex((h) => h.includes('evidence') || h.includes('url') || h.includes('domain'));
+      const citationUrlIdx = header.findIndex((h) => h === 'citationurl' || h === 'sourceurl' || h === 'citedurl');
+      const evidenceIdx = header.findIndex((h, idx) => idx !== citationUrlIdx && (h.includes('evidence') || h.includes('url') || h.includes('domain')));
+      const mentionContextIdx = header.findIndex((h) => h.includes('context') || h.includes('snippet') || h.includes('excerpt'));
+      const positionRankIdx = header.findIndex((h) => h === 'position' || h === 'rank' || h === 'positionrank' || h === 'citationrank');
+      const mentionedProductsIdx = header.findIndex((h) => h.includes('mentionedproduct') || h === 'products' || h === 'skus');
 
       if (dateIdx === -1) {
         return res.status(400).json({
@@ -403,6 +562,23 @@ export function createVisibilityRoutes(repo: DatabaseRepository): Router {
           : 'specified';
         const discoveryTopic: string | null = !hasTopicColumn ? null : rawTopic;
         const evidenceSource = evidenceIdx >= 0 && row[evidenceIdx] ? row[evidenceIdx].trim() : filename || 'merchant_csv';
+        const rawCitationUrl = citationUrlIdx >= 0 ? (row[citationUrlIdx] || '').trim() : '';
+        const citationUrl = rawCitationUrl && /^https?:\/\//i.test(rawCitationUrl) ? rawCitationUrl : null;
+        const mentionContext = mentionContextIdx >= 0 && row[mentionContextIdx] ? row[mentionContextIdx].trim() : null;
+        let positionRank: number | null = null;
+        if (positionRankIdx >= 0 && (row[positionRankIdx] || '').trim()) {
+          const parsedRank = Number((row[positionRankIdx] || '').trim());
+          if (Number.isSafeInteger(parsedRank) && parsedRank >= 1 && parsedRank <= 1000) {
+            positionRank = parsedRank;
+          }
+        }
+        const mentionedProducts =
+          mentionedProductsIdx >= 0 && (row[mentionedProductsIdx] || '').trim()
+            ? row[mentionedProductsIdx]
+                .split(/[|;]/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [];
 
         const dedupeKey = `${rawDate}::${canonicalPlatform!.toLowerCase()}::${topicPresence}::${(discoveryTopic ?? '').toLowerCase()}`;
         const existing = dedupeMap.get(dedupeKey);
@@ -411,6 +587,12 @@ export function createVisibilityRoutes(repo: DatabaseRepository): Router {
           existing.brandMentions += brandMentions;
           existing.productMentions += productMentions;
           existing.websiteClicks += websiteClicks;
+          if (!existing.citationUrl && citationUrl) existing.citationUrl = citationUrl;
+          if (!existing.mentionContext && mentionContext) existing.mentionContext = mentionContext;
+          if (existing.positionRank === null && positionRank !== null) existing.positionRank = positionRank;
+          if (mentionedProducts.length > 0) {
+            existing.mentionedProducts = Array.from(new Set([...(existing.mentionedProducts || []), ...mentionedProducts]));
+          }
         } else {
           dedupeMap.set(dedupeKey, {
             id: `vm_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 6)}`,
@@ -424,6 +606,10 @@ export function createVisibilityRoutes(repo: DatabaseRepository): Router {
             discoveryTopic,
             topicPresence,
             evidenceSource,
+            citationUrl,
+            mentionContext,
+            positionRank,
+            mentionedProducts,
             createdAt: nowIso,
           });
         }

@@ -1,5 +1,19 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
+import { useAuth } from '../context/AuthContext';
+import { apiClient } from '../api/client';
+import {
+  AiProviderRuntimeStatus,
+  CatalogConflictIssue,
+  DuplicateCluster,
+  IntelligenceRecommendation,
+  ProductKnowledgeRecord,
+} from '../domain/intelligence/types';
+import {
+  AiProviderStatusBadge,
+  ProvenanceBadge,
+  VerificationStatusBadge,
+} from '../components/intelligence/ProvenanceBadge';
 import { 
   ArrowLeft, 
   ExternalLink, 
@@ -28,10 +42,50 @@ export const ProductDetailPage: React.FC = () => {
     isCloudWorkspace,
     reportEntitlement,
   } = useApp();
+  const { isAuthenticated } = useAuth();
   const isReportLocked = Boolean(isCloudWorkspace && reportEntitlement && !reportEntitlement.hasFullReportAccess);
 
-  const [activeTab, setActiveTab] = useState<'attributes' | 'variants' | 'offers' | 'evidence' | 'shopper_preview'>('attributes');
+  const [activeTab, setActiveTab] = useState<'attributes' | 'variants' | 'offers' | 'evidence' | 'shopper_preview' | 'intelligence'>('attributes');
   const [isRechecking, setIsRechecking] = useState(false);
+  const [productKnowledge, setProductKnowledge] = useState<ProductKnowledgeRecord | null>(null);
+  const [relatedConflicts, setRelatedConflicts] = useState<CatalogConflictIssue[]>([]);
+  const [relatedClusters, setRelatedClusters] = useState<DuplicateCluster[]>([]);
+  const [recommendations, setRecommendations] = useState<IntelligenceRecommendation[]>([]);
+  const [aiProviderStatus, setAiProviderStatus] = useState<AiProviderRuntimeStatus>('not_configured');
+  const [knowledgeLoading, setKnowledgeLoading] = useState(false);
+  const [knowledgeError, setKnowledgeError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isAuthenticated || isReportLocked || !selectedProduct?.id) {
+      setProductKnowledge(null);
+      return;
+    }
+    let active = true;
+    setKnowledgeLoading(true);
+    setKnowledgeError(null);
+    apiClient
+      .getProductKnowledge(selectedProduct.id)
+      .then((res) => {
+        if (!active) return;
+        setProductKnowledge(res.productKnowledge);
+        setRelatedConflicts(res.relatedConflicts || []);
+        setRelatedClusters(res.relatedDuplicateClusters || []);
+        setRecommendations(res.recommendations || []);
+        setAiProviderStatus(res.aiProviderStatus || 'not_configured');
+      })
+      .catch((err: any) => {
+        if (!active) return;
+        if (err?.code !== 'REPORT_PAYMENT_REQUIRED' && err?.status !== 403) {
+          setKnowledgeError(err?.message || 'Could not load product knowledge details');
+        }
+      })
+      .finally(() => {
+        if (active) setKnowledgeLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated, isReportLocked, selectedProduct?.id]);
 
   // Proper Not-Found Recovery State (Never silently substitute another product)
   if (!selectedProduct) {
@@ -161,6 +215,16 @@ export const ProductDetailPage: React.FC = () => {
                 </span>
               </div>
             </div>
+
+            {productKnowledge && !isReportLocked && (
+              <div className="pt-2 flex flex-wrap items-center gap-2 text-xs">
+                <span className="px-2 py-0.5 rounded border bg-stone-50 border-stone-200 font-mono font-semibold text-stone-800">
+                  Knowledge Confidence: {productKnowledge.confidenceBreakdown.overallScore}/100
+                </span>
+                <VerificationStatusBadge status={productKnowledge.verificationStatus} />
+                <AiProviderStatusBadge status={aiProviderStatus} />
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -257,6 +321,18 @@ export const ProductDetailPage: React.FC = () => {
         >
           <Bot className="w-3.5 h-3.5" />
           <span>Shopper Assistant Preview</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('intelligence')}
+          className={`px-4 py-2.5 text-xs font-semibold whitespace-nowrap border-b-2 transition-colors flex items-center gap-1.5 ${
+            activeTab === 'intelligence'
+              ? 'border-orange-600 text-orange-700'
+              : 'border-transparent text-stone-600 hover:text-stone-900'
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span>Product Knowledge &amp; Provenance</span>
         </button>
       </div>
 
@@ -478,6 +554,199 @@ export const ProductDetailPage: React.FC = () => {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {activeTab === 'intelligence' && (
+        <div className="space-y-6">
+          {!isAuthenticated ? (
+            <div className="bg-white border border-stone-200 rounded-2xl p-8 text-center text-xs text-stone-600">
+              Sign in to inspect server-computed Product Knowledge, Provenance, and Semantic Checks for this product.
+            </div>
+          ) : isReportLocked ? (
+            <div className="bg-white border border-stone-200 rounded-2xl p-8 text-center text-xs text-stone-600">
+              Product Knowledge &amp; Semantic Intelligence requires an active paid plan.
+            </div>
+          ) : knowledgeLoading ? (
+            <div className="h-48 bg-white border border-stone-200 rounded-2xl animate-pulse" />
+          ) : knowledgeError ? (
+            <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800">
+              {knowledgeError}
+            </div>
+          ) : productKnowledge ? (
+            <>
+              {/* Decoupled Confidence Breakdown vs Verification Status */}
+              <div className="bg-white border border-stone-200 rounded-2xl p-6 shadow-xs space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-stone-100">
+                  <div>
+                    <h3 className="text-sm font-bold text-stone-900">Decoupled Confidence &amp; Verification</h3>
+                    <p className="text-xs text-stone-500">
+                      Confidence reflects attribute completeness and consistency; Verification reflects independent proof.
+                    </p>
+                  </div>
+                  <VerificationStatusBadge status={productKnowledge.verificationStatus} />
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                  <div className="p-3 bg-stone-50 rounded-xl border border-stone-200/80">
+                    <span className="text-[10px] font-semibold uppercase text-stone-500 block">Overall Confidence</span>
+                    <span className="text-xl font-bold font-mono text-stone-950">{productKnowledge.confidenceBreakdown.overallScore}</span>
+                  </div>
+                  <div className="p-3 bg-stone-50 rounded-xl border border-stone-200/80">
+                    <span className="text-[10px] font-semibold uppercase text-stone-500 block">Source Trust</span>
+                    <span className="text-xl font-bold font-mono text-stone-900">{productKnowledge.confidenceBreakdown.sourceTrustScore}</span>
+                  </div>
+                  <div className="p-3 bg-stone-50 rounded-xl border border-stone-200/80">
+                    <span className="text-[10px] font-semibold uppercase text-stone-500 block">Consistency</span>
+                    <span className="text-xl font-bold font-mono text-stone-900">{productKnowledge.confidenceBreakdown.consistencyScore}</span>
+                  </div>
+                  <div className="p-3 bg-stone-50 rounded-xl border border-stone-200/80">
+                    <span className="text-[10px] font-semibold uppercase text-stone-500 block">Evidence Depth</span>
+                    <span className="text-xl font-bold font-mono text-stone-900">{productKnowledge.confidenceBreakdown.evidenceDepthScore}</span>
+                  </div>
+                  <div className="p-3 bg-stone-50 rounded-xl border border-stone-200/80">
+                    <span className="text-[10px] font-semibold uppercase text-stone-500 block">Clarity</span>
+                    <span className="text-xl font-bold font-mono text-stone-900">{productKnowledge.confidenceBreakdown.analysisClarityScore}</span>
+                  </div>
+                </div>
+                <p className="text-xs text-stone-600">{productKnowledge.confidenceBreakdown.explanation}</p>
+              </div>
+
+              {/* Category Schema & Semantic Understanding */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="bg-white border border-stone-200 rounded-2xl p-6 shadow-xs space-y-3">
+                  <div className="flex items-center justify-between pb-2 border-b border-stone-100">
+                    <h3 className="text-sm font-bold text-stone-900">Category Schema Assessment</h3>
+                    <span className="text-xs font-mono font-semibold text-stone-700">
+                      {productKnowledge.categorySchema.schemaCategory} · {Math.round(productKnowledge.categorySchema.coverageRatio * 100)}%
+                    </span>
+                  </div>
+                  <div className="text-xs space-y-2">
+                    <div>
+                      <span className="font-semibold text-emerald-700 block">Populated Attributes:</span>
+                      <span className="font-mono text-stone-700">
+                        {productKnowledge.categorySchema.populatedAttributes.join(', ') || 'None'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-amber-700 block">Missing Recommended Attributes:</span>
+                      <span className="font-mono text-stone-700">
+                        {productKnowledge.categorySchema.missingRecommendedAttributes.join(', ') || 'None missing'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-white border border-stone-200 rounded-2xl p-6 shadow-xs space-y-3">
+                  <h3 className="text-sm font-bold text-stone-900 pb-2 border-b border-stone-100">Semantic Understanding</h3>
+                  <div className="text-xs space-y-2 text-stone-700">
+                    <p><strong className="text-stone-900">Purpose:</strong> {productKnowledge.semanticUnderstanding.primaryFunction}</p>
+                    <p><strong className="text-stone-900">Distinction:</strong> {productKnowledge.semanticUnderstanding.distinguishingSummary}</p>
+                    {productKnowledge.semanticUnderstanding.keyFeatures.length > 0 && (
+                      <p><strong className="text-stone-900">Key Features:</strong> {productKnowledge.semanticUnderstanding.keyFeatures.join(' · ')}</p>
+                    )}
+                    {productKnowledge.semanticUnderstanding.similarTitlePeers.length > 0 && (
+                      <div className="pt-1">
+                        <strong className="text-stone-900 block mb-1">Similar-Title Disambiguation:</strong>
+                        {productKnowledge.semanticUnderstanding.similarTitlePeers.map((peer) => (
+                          <div key={peer.productId} className="text-[11px] font-mono text-stone-600">
+                            vs {peer.title}: {peer.distinguishingDifference}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Consistency & Product-vs-Variant Conflicts */}
+              {(productKnowledge.semanticUnderstanding.consistencyChecks.length > 0 ||
+                productKnowledge.semanticUnderstanding.productVsVariantConflicts.length > 0 ||
+                relatedConflicts.length > 0 ||
+                relatedClusters.length > 0) && (
+                <div className="bg-white border border-stone-200 rounded-2xl p-6 shadow-xs space-y-3">
+                  <h3 className="text-sm font-bold text-stone-900 pb-2 border-b border-stone-100">
+                    Semantic Consistency, Variant Conflicts &amp; Duplicate Clusters
+                  </h3>
+                  <div className="space-y-2 text-xs">
+                    {productKnowledge.semanticUnderstanding.consistencyChecks.map((chk) => (
+                      <div key={chk.checkId} className={`p-2.5 rounded-lg border ${
+                        chk.status === 'conflict'
+                          ? 'bg-red-50 border-red-200 text-red-900'
+                          : chk.status === 'warning'
+                          ? 'bg-amber-50 border-amber-200 text-amber-900'
+                          : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      }`}>
+                        <span className="font-mono font-bold uppercase mr-2">{chk.status}</span>
+                        <span>{chk.message}</span>
+                      </div>
+                    ))}
+                    {productKnowledge.semanticUnderstanding.productVsVariantConflicts.map((vc, idx) => (
+                      <div key={idx} className="p-2.5 rounded-lg border bg-red-50 border-red-200 text-red-900">
+                        <span className="font-mono font-bold mr-2">Variant Conflict ({vc.variantSku}):</span>
+                        <span>{vc.message}</span>
+                      </div>
+                    ))}
+                    {relatedClusters.map((cl) => (
+                      <div key={cl.clusterId} className="p-2.5 rounded-lg border bg-amber-50 border-amber-200 text-amber-950">
+                        <span className="font-mono font-bold uppercase mr-2">{cl.matchTier}</span>
+                        <span>{cl.reasons.join('; ')} — Manual Review Required (Never Auto-Merged)</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Attribute Provenance Matrix */}
+              <div className="bg-white border border-stone-200 rounded-2xl p-6 shadow-xs space-y-3">
+                <h3 className="text-sm font-bold text-stone-900 pb-2 border-b border-stone-100">
+                  Field-Level Provenance Records
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {Object.entries(productKnowledge.structuredAttributes).map(([field, attr]) => (
+                    <div key={field} className="p-3 bg-stone-50 rounded-xl border border-stone-200/80 text-xs space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-semibold text-stone-700">{field}</span>
+                        <ProvenanceBadge
+                          source={attr.provenance.source}
+                          verificationStatus={attr.provenance.verificationStatus}
+                          isSimulated={attr.provenance.isSimulated}
+                        />
+                      </div>
+                      <div className="font-semibold text-stone-900 break-words">
+                        {Array.isArray(attr.value) ? attr.value.join(', ') : String(attr.value ?? '—')}
+                      </div>
+                      <div className="text-[11px] font-mono text-stone-500">
+                        Method: {attr.provenance.extractionMethod} · Confidence: {Math.round(attr.provenance.confidence * 100)}%
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Evidence-Linked Recommendations */}
+              {recommendations.length > 0 && (
+                <div className="bg-white border border-stone-200 rounded-2xl p-6 shadow-xs space-y-3">
+                  <h3 className="text-sm font-bold text-stone-900 pb-2 border-b border-stone-100">
+                    Evidence-Linked Intelligence Recommendations
+                  </h3>
+                  <div className="space-y-2.5">
+                    {recommendations.map((rec) => (
+                      <div key={rec.id} className="p-3 bg-stone-50 rounded-xl border border-stone-200 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-stone-900">{rec.title}</span>
+                          <span className="font-mono uppercase text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">{rec.priority}</span>
+                        </div>
+                        <p className="text-stone-600">{rec.explanation}</p>
+                        <p className="text-stone-800 font-medium">Suggested Action: {rec.suggestedAction}</p>
+                        <p className="text-[11px] font-mono text-stone-500">Evidence: {rec.linkedEvidence.join(' | ')}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : null}
         </div>
       )}
     </div>

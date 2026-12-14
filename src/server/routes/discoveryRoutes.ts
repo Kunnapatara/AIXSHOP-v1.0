@@ -3,6 +3,9 @@ import { DatabaseRepository } from '../db/repository';
 import { createAuthMiddleware, createWorkspaceRateLimiter } from '../middleware/auth';
 import { AuthRequest } from '../types';
 import { evaluateDiscoveryReadiness, buildBusinessHubChecklist } from '../../domain/aiDiscovery/discoveryEngine';
+import { buildDiscoveryIntelligenceInsights } from '../../domain/aiDiscovery/discoveryIntelligenceBridge';
+import { buildStoreKnowledgeProfile } from '../../domain/businessProfile/storeUnderstandingEngine';
+import { buildProductKnowledgeRecord } from '../../domain/intelligence/productKnowledgeEngine';
 import { resolveReportEntitlement } from '../services/entitlementService';
 
 export function createDiscoveryRoutes(repo: DatabaseRepository): Router {
@@ -23,13 +26,16 @@ export function createDiscoveryRoutes(repo: DatabaseRepository): Router {
     res.setHeader('Cache-Control', 'no-store');
     try {
       const workspaceId = req.workspace!.id;
-      const [catalog, store, shopifyConn, profile, subscription] = await Promise.all([
-        repo.loadWorkspaceCatalog(workspaceId),
-        repo.getStoreByWorkspace(workspaceId),
-        repo.getShopifyConnection(workspaceId),
-        repo.getWorkspaceBusinessProfile(workspaceId),
-        repo.getSubscriptionByWorkspace(workspaceId),
-      ]);
+      const [catalog, store, shopifyConn, profile, subscription, savedStoreKnowledge, savedIntelSnapshot] =
+        await Promise.all([
+          repo.loadWorkspaceCatalog(workspaceId),
+          repo.getStoreByWorkspace(workspaceId),
+          repo.getShopifyConnection(workspaceId),
+          repo.getWorkspaceBusinessProfile(workspaceId),
+          repo.getSubscriptionByWorkspace(workspaceId),
+          repo.getStoreKnowledgeProfile(workspaceId),
+          repo.getProductIntelligenceSnapshot(workspaceId),
+        ]);
 
       const reportEntitlement = resolveReportEntitlement(store || catalog?.storeProfile, subscription);
       if (!reportEntitlement.hasFullReportAccess) {
@@ -50,6 +56,35 @@ export function createDiscoveryRoutes(repo: DatabaseRepository): Router {
       const readinessResult = evaluateDiscoveryReadiness(products, storeDomain);
       const checklist = buildBusinessHubChecklist(profile, products.length, readinessResult.overallScore);
 
+      const storeKnowledge =
+        savedStoreKnowledge ||
+        buildStoreKnowledgeProfile({
+          workspaceId,
+          storeProfile: store || catalog?.storeProfile || null,
+          businessProfile: profile,
+          shopifyConnection: shopifyConn,
+          products,
+          aiProviderStatus: 'not_configured',
+        });
+
+      const hasExternalStoreVerification = storeKnowledge.verificationStatus === 'independently_verified';
+      const productKnowledgeList =
+        savedIntelSnapshot && savedIntelSnapshot.productKnowledgeList.length === products.length
+          ? savedIntelSnapshot.productKnowledgeList
+          : products.map((product) =>
+              buildProductKnowledgeRecord({
+                product,
+                allProducts: products,
+                hasExternalStoreVerification,
+              })
+            );
+
+      const intelligenceInsights = buildDiscoveryIntelligenceInsights({
+        readiness: readinessResult,
+        storeKnowledge,
+        productKnowledgeList,
+      });
+
       return res.json({
         success: true,
         readiness: readinessResult,
@@ -57,6 +92,14 @@ export function createDiscoveryRoutes(repo: DatabaseRepository): Router {
         hubChecklist: checklist,
         productCount: products.length,
         storeDomain,
+        intelligenceInsights,
+        storeKnowledgeSummary: {
+          brandName: storeKnowledge.brandIdentity.publicBrandName.value,
+          businessType: storeKnowledge.businessType.value,
+          verificationStatus: storeKnowledge.verificationStatus,
+          aiProviderStatus: storeKnowledge.aiProviderStatus,
+          primaryProductGroups: storeKnowledge.primaryProductGroups.value,
+        },
         reportEntitlement,
         isLocked: false,
       });

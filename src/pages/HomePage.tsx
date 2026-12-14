@@ -1,5 +1,15 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
+import { useOptionalAuth } from '../context/AuthContext';
+import { apiClient } from '../api/client';
+import {
+  StoreKnowledgeProfile,
+  UnifiedProductIntelligenceSnapshot,
+} from '../domain/intelligence/types';
+import {
+  AiProviderStatusBadge,
+  VerificationStatusBadge,
+} from '../components/intelligence/ProvenanceBadge';
 import { ReportPaywallBanner } from '../components/billing/ReportPaywallBanner';
 import { 
   ArrowRight, 
@@ -14,7 +24,8 @@ import {
   ExternalLink,
   ChevronRight,
   Sparkles,
-  Info
+  Info,
+  Globe
 } from 'lucide-react';
 
 export const HomePage: React.FC = () => {
@@ -29,6 +40,8 @@ export const HomePage: React.FC = () => {
     reportEntitlement,
     preliminarySummary,
   } = useApp();
+  const auth = useOptionalAuth();
+  const isAuthenticated = Boolean(auth?.isAuthenticated);
 
   const totalVariants = products.reduce((sum, p) => sum + p.variants.length, 0);
   const totalOffers = products.reduce((sum, p) => sum + p.offers.length, 0);
@@ -36,6 +49,43 @@ export const HomePage: React.FC = () => {
   const pendingActions = actionItems.filter(a => a.status === 'pending_review');
   const recentFindings = findings.slice(0, 4);
   const isReportLocked = Boolean(isCloudWorkspace && reportEntitlement && !reportEntitlement.hasFullReportAccess);
+
+  const [storeKnowledge, setStoreKnowledge] = useState<StoreKnowledgeProfile | null>(null);
+  const [intelligenceSummary, setIntelligenceSummary] = useState<UnifiedProductIntelligenceSnapshot | null>(null);
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setStoreKnowledge(null);
+      setIntelligenceSummary(null);
+      return;
+    }
+    let active = true;
+    apiClient
+      .getStoreKnowledge()
+      .then((res) => {
+        if (active && res.storeKnowledge) setStoreKnowledge(res.storeKnowledge);
+      })
+      .catch(() => {
+        // Ignore non-blocking summary load error on home overview
+      });
+
+    if (!isReportLocked) {
+      apiClient
+        .getIntelligenceSummary()
+        .then((res) => {
+          if (active && res.intelligence) setIntelligenceSummary(res.intelligence);
+        })
+        .catch(() => {
+          // Paid-plan gated or empty catalog
+        });
+    } else {
+      setIntelligenceSummary(null);
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated, isReportLocked]);
 
   return (
     <div className="space-y-8">
@@ -224,6 +274,85 @@ export const HomePage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Store Knowledge & Product Intelligence Overview */}
+      {isAuthenticated && (
+        <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-stone-100">
+            <div className="flex flex-wrap items-center gap-2">
+              <Sparkles className="w-4 h-4 text-orange-600" />
+              <h2 className="text-sm font-bold text-stone-950">Store Understanding &amp; Product Intelligence</h2>
+              {storeKnowledge && (
+                <>
+                  <VerificationStatusBadge status={storeKnowledge.verificationStatus} />
+                  <AiProviderStatusBadge status={storeKnowledge.aiProviderStatus} />
+                </>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => navigateTo('business-profile')}
+                className="px-3 py-1.5 border border-stone-200 hover:bg-stone-50 rounded-lg text-xs font-semibold text-stone-800 cursor-pointer flex items-center gap-1"
+              >
+                <Globe className="w-3.5 h-3.5" />
+                <span>Business &amp; Domain Verification</span>
+              </button>
+              <button
+                onClick={() => navigateTo('ai-discovery')}
+                className="px-3 py-1.5 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                AI Discovery
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+            <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200/80 space-y-1">
+              <span className="text-[11px] font-semibold text-stone-500 uppercase block">Store Knowledge</span>
+              <span className="text-sm font-bold text-stone-950 block">
+                {storeKnowledge?.businessType.value || 'Pending Analysis'}
+              </span>
+              <span className="text-stone-600 block">
+                {storeKnowledge?.primaryProductGroups.value.length
+                  ? `Groups: ${storeKnowledge.primaryProductGroups.value.slice(0, 3).join(', ')}`
+                  : 'Open Business Profile to analyze storefront signals'}
+              </span>
+            </div>
+
+            <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200/80 space-y-1">
+              <span className="text-[11px] font-semibold text-stone-500 uppercase block">Confidence vs Verification</span>
+              <span className="text-sm font-bold font-mono text-stone-950 block">
+                {isReportLocked
+                  ? 'Locked (Paid Plan)'
+                  : intelligenceSummary
+                  ? `Avg Confidence ${intelligenceSummary.summaryStats.avgConfidenceScore}/100`
+                  : 'Ready to Analyze'}
+              </span>
+              <span className="text-stone-600 block">
+                {isReportLocked
+                  ? 'Upgrade to unlock product intelligence'
+                  : intelligenceSummary
+                  ? `${intelligenceSummary.summaryStats.externallyVerifiedProductsCount} externally verified of ${intelligenceSummary.summaryStats.productsAnalyzed}`
+                  : 'Run Unified Product Intelligence inside Store Audit'}
+              </span>
+            </div>
+
+            <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200/80 space-y-1">
+              <span className="text-[11px] font-semibold text-stone-500 uppercase block">Duplicates &amp; Conflicts</span>
+              <span className="text-sm font-bold font-mono text-stone-950 block">
+                {isReportLocked
+                  ? 'Locked (Paid Plan)'
+                  : intelligenceSummary
+                  ? `${intelligenceSummary.summaryStats.exactDuplicatesCount + intelligenceSummary.summaryStats.highSimilarityCount + intelligenceSummary.summaryStats.potentialMatchesCount} clusters · ${intelligenceSummary.summaryStats.conflictsCount} conflicts`
+                  : 'No conflicts loaded'}
+              </span>
+              <span className="text-stone-600 block">
+                Manual review only (never auto-merged)
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Two Column Section: Priority Findings & Recommended Next Actions */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

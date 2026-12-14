@@ -16,6 +16,7 @@ export interface StorefrontFetchOptions {
   timeoutMs?: number;
   maxRedirects?: number;
   maxBytes?: number;
+  acceptTextPlain?: boolean;
 }
 
 export interface StorefrontFetchResult {
@@ -480,9 +481,11 @@ export async function fetchPublicStorefrontHtml(
 
       // Inspect Content-Type on HTML or challenge responses
       const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
+      const allowsTextPlain = Boolean(options.acceptTextPlain && contentType.includes('text/plain'));
       if (
         response.ok &&
         contentType &&
+        !allowsTextPlain &&
         !contentType.includes('text/html') &&
         !contentType.includes('application/xhtml+xml')
       ) {

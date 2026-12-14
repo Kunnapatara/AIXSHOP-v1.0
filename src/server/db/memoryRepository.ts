@@ -1487,6 +1487,11 @@ export class MemoryRepository implements DatabaseRepository {
     this.businessProfiles.clear();
     this.visibilityImports.clear();
     this.visibilityMetrics = [];
+    this.visibilityObservationHistory = [];
+    this.storeKnowledgeProfiles.clear();
+    this.domainVerificationChallenges.clear();
+    this.productIntelligenceSnapshots.clear();
+    this.feedPlatformStatuses.clear();
   }
 
   // Catalog Audit Runs
@@ -2263,6 +2268,10 @@ export class MemoryRepository implements DatabaseRepository {
   private businessProfiles = new Map<string, import('../../domain/businessProfile/types').WorkspaceBusinessProfile>();
   private visibilityImports = new Map<string, import('../../domain/monitoring/aiVisibilityTypes').VisibilityImportRecord>();
   private visibilityMetrics: import('../../domain/monitoring/aiVisibilityTypes').VisibilityMetricRecord[] = [];
+  private storeKnowledgeProfiles = new Map<string, import('../../domain/intelligence/types').StoreKnowledgeProfile>();
+  private domainVerificationChallenges = new Map<string, import('../../domain/intelligence/types').DomainVerificationChallengeRecord>();
+  private productIntelligenceSnapshots = new Map<string, import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot>();
+  private feedPlatformStatuses = new Map<string, import('../../domain/intelligence/types').FeedPlatformStatusRecord>();
 
   async getWorkspaceBusinessProfile(workspaceId: string): Promise<import('../../domain/businessProfile/types').WorkspaceBusinessProfile | null> {
     const profile = this.businessProfiles.get(workspaceId);
@@ -2495,6 +2504,10 @@ export class MemoryRepository implements DatabaseRepository {
           productMentions: m.productMentions,
           websiteClicks: m.websiteClicks,
           evidenceSource: m.evidenceSource || null,
+          citationUrl: m.citationUrl || null,
+          mentionContext: m.mentionContext || null,
+          positionRank: typeof m.positionRank === 'number' ? m.positionRank : null,
+          mentionedProducts: Array.isArray(m.mentionedProducts) ? [...m.mentionedProducts] : [],
           eventType: maxVer > 0 ? 'replaced' : 'recorded',
           versionNumber: maxVer + 1,
           supersedesHistoryId: lastHist ? lastHist.id : null,
@@ -4268,6 +4281,88 @@ export class MemoryRepository implements DatabaseRepository {
       this.retentionCleanupLockHeld = false;
     }
   }
+
+  async getStoreKnowledgeProfile(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').StoreKnowledgeProfile | null> {
+    const existing = this.storeKnowledgeProfiles.get(workspaceId);
+    return existing ? JSON.parse(JSON.stringify(existing)) : null;
+  }
+
+  async saveStoreKnowledgeProfile(
+    profile: import('../../domain/intelligence/types').StoreKnowledgeProfile
+  ): Promise<import('../../domain/intelligence/types').StoreKnowledgeProfile> {
+    const copy = JSON.parse(JSON.stringify(profile));
+    this.storeKnowledgeProfiles.set(profile.workspaceId, copy);
+    return JSON.parse(JSON.stringify(copy));
+  }
+
+  async saveDomainVerificationChallenge(
+    challenge: import('../../domain/intelligence/types').DomainVerificationChallengeRecord
+  ): Promise<import('../../domain/intelligence/types').DomainVerificationChallengeRecord> {
+    const copy = JSON.parse(JSON.stringify(challenge));
+    this.domainVerificationChallenges.set(challenge.id, copy);
+    return JSON.parse(JSON.stringify(copy));
+  }
+
+  async getDomainVerificationChallengeById(
+    workspaceId: string,
+    challengeId: string
+  ): Promise<import('../../domain/intelligence/types').DomainVerificationChallengeRecord | null> {
+    const found = this.domainVerificationChallenges.get(challengeId);
+    if (!found || found.workspaceId !== workspaceId) return null;
+    return JSON.parse(JSON.stringify(found));
+  }
+
+  async listDomainVerificationChallenges(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').DomainVerificationChallengeRecord[]> {
+    return Array.from(this.domainVerificationChallenges.values())
+      .filter((c) => c.workspaceId === workspaceId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map((c) => JSON.parse(JSON.stringify(c)));
+  }
+
+  async saveProductIntelligenceSnapshot(
+    snapshot: import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot
+  ): Promise<import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot> {
+    const copy = JSON.parse(JSON.stringify(snapshot));
+    this.productIntelligenceSnapshots.set(snapshot.workspaceId, copy);
+    return JSON.parse(JSON.stringify(copy));
+  }
+
+  async getProductIntelligenceSnapshot(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').UnifiedProductIntelligenceSnapshot | null> {
+    const found = this.productIntelligenceSnapshots.get(workspaceId);
+    return found ? JSON.parse(JSON.stringify(found)) : null;
+  }
+
+  async saveFeedPlatformStatus(
+    status: import('../../domain/intelligence/types').FeedPlatformStatusRecord
+  ): Promise<import('../../domain/intelligence/types').FeedPlatformStatusRecord> {
+    const key = `${status.workspaceId}::${status.platform}`;
+    const existing = this.feedPlatformStatuses.get(key);
+    const now = new Date().toISOString();
+    const record: import('../../domain/intelligence/types').FeedPlatformStatusRecord = {
+      ...JSON.parse(JSON.stringify(status)),
+      id: existing?.id || status.id,
+      createdAt: existing?.createdAt || status.createdAt || now,
+      updatedAt: now,
+    };
+    this.feedPlatformStatuses.set(key, record);
+    return JSON.parse(JSON.stringify(record));
+  }
+
+  async listFeedPlatformStatuses(
+    workspaceId: string
+  ): Promise<import('../../domain/intelligence/types').FeedPlatformStatusRecord[]> {
+    return Array.from(this.feedPlatformStatuses.values())
+      .filter((s) => s.workspaceId === workspaceId)
+      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+      .map((s) => JSON.parse(JSON.stringify(s)));
+  }
 }
+
 
 
