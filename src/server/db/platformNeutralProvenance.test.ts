@@ -40,19 +40,24 @@ describe('Phase 1 Workstream A — Platform-Neutral Provenance & Migration 020',
     const ciWorkflowPath = path.resolve(process.cwd(), '.github/workflows/ci.yml');
     const ciWorkflow = fs.readFileSync(ciWorkflowPath, 'utf8');
     assert.ok(
-      ciWorkflow.includes('name: Apply PostgreSQL migrations 001-021'),
-      'CI workflow must label the PostgreSQL migration step 001-021'
+      ciWorkflow.includes('name: Apply PostgreSQL migrations'),
+      'CI workflow must contain the Apply PostgreSQL migrations step'
     );
-    assert.equal(
-      ciWorkflow.includes('Apply PostgreSQL migrations 001-020'),
-      false,
-      'CI workflow must not carry stale 001-020 migration step label'
+    assert.ok(
+      ciWorkflow.includes('EXPECTED_MIGRATION_COUNT'),
+      'CI workflow must compute EXPECTED_MIGRATION_COUNT dynamically from migrations directory'
     );
-    assert.equal(
-      ciWorkflow.includes('Apply PostgreSQL migrations 001-019'),
-      false,
-      'CI workflow must not carry stale 001-019 migration step label'
-    );
+    for (const staleLabel of [
+      'Apply PostgreSQL migrations 001-021',
+      'Apply PostgreSQL migrations 001-020',
+      'Apply PostgreSQL migrations 001-019',
+    ]) {
+      assert.equal(
+        ciWorkflow.includes(staleLabel),
+        false,
+        `CI workflow must not carry stale "${staleLabel}" migration step label`
+      );
+    }
   });
 
   it('supports MemoryRepository product_provenance CRUD, Shopify mirroring, pruning, audit loading, and webhook rollback', async () => {

@@ -1,5 +1,6 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -9,6 +10,20 @@ import { spawn, ChildProcess } from 'node:child_process';
 import { chromium, Browser, BrowserContext, Page } from 'playwright';
 
 const require = createRequire(import.meta.url);
+
+function resolveChromiumLaunchOptions(): { headless: true; executablePath?: string } {
+  const defaultPath = chromium.executablePath();
+  if (defaultPath && fs.existsSync(defaultPath)) {
+    return { headless: true };
+  }
+  const candidates = [
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+  ].filter((p): p is string => Boolean(p && fs.existsSync(p)));
+  return candidates.length > 0
+    ? { headless: true, executablePath: candidates[0] }
+    : { headless: true };
+}
 
 function resolveNodeExecutable(): string {
   const execBase = path.basename(process.execPath).toLowerCase();
@@ -283,7 +298,7 @@ describe('Approved Group 5: Real Browser & Mobile E2E Verification (Playwright C
 
     try {
       await waitForServerReady(baseUrl, proc, serverLogs, 45_000);
-      browser = await chromium.launch({ headless: true });
+      browser = await chromium.launch(resolveChromiumLaunchOptions());
     } catch (err) {
       await cleanupResources();
       throw err;

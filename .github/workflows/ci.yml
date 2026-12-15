@@ -124,7 +124,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Apply PostgreSQL migrations 001-021
+      - name: Apply PostgreSQL migrations
         run: bun run db:migrate
 
       - name: Verify migration checksums and readiness
@@ -199,7 +199,12 @@ jobs:
 
           test "$IMAGE_USER" = "node"
 
-          docker run --rm --entrypoint sh "$IMAGE_TAG" -c '
+          EXPECTED_MIGRATION_COUNT="$(find src/server/db/migrations -maxdepth 1 -type f -name '[0-9][0-9][0-9]_*.sql' | wc -l | tr -d ' ')"
+          TOTAL_SQL_COUNT="$(find src/server/db/migrations -maxdepth 1 -type f -name '*.sql' | wc -l | tr -d ' ')"
+          test "$EXPECTED_MIGRATION_COUNT" -ge 1
+          test "$EXPECTED_MIGRATION_COUNT" -eq "$TOTAL_SQL_COUNT"
+
+          docker run --rm --entrypoint sh -e "EXPECTED_MIGRATION_COUNT=${EXPECTED_MIGRATION_COUNT}" "$IMAGE_TAG" -c '
             set -eu
             test "$(id -un)" = "node"
             test -f /app/dist/index.html
@@ -207,7 +212,10 @@ jobs:
             test -x /app/node_modules/.bin/tsx
             test ! -e /app/.env
             test "$(find /app/src -type f -name "*.test.ts" | wc -l)" -eq 0
-            test "$(find /app/src/server/db/migrations -maxdepth 1 -type f -name "*.sql" | wc -l)" -eq 21
+            IMAGE_MIGRATIONS="$(find /app/src/server/db/migrations -maxdepth 1 -type f -name "[0-9][0-9][0-9]_*.sql" | wc -l | tr -d " ")"
+            IMAGE_TOTAL_SQL="$(find /app/src/server/db/migrations -maxdepth 1 -type f -name "*.sql" | wc -l | tr -d " ")"
+            test "$IMAGE_MIGRATIONS" -eq "$EXPECTED_MIGRATION_COUNT"
+            test "$IMAGE_TOTAL_SQL" -eq "$EXPECTED_MIGRATION_COUNT"
             node -v
             ./node_modules/.bin/tsx --version
           ' | tee /tmp/docker-image-contents.txt
@@ -270,11 +278,13 @@ jobs:
           docker logs "$CI_PG_NAME" || true
           exit 1
 
-      - name: Run PostgreSQL migrations 001-021 and verify status inside production image
+      - name: Run PostgreSQL migrations and verify status inside production image
         shell: bash
         run: |
           set -euo pipefail
           CI_DB_URL="postgresql://${CI_PG_USER}:${CI_PG_PASS}@${CI_PG_NAME}:5432/${CI_PG_DB}"
+          EXPECTED_MIGRATION_COUNT="$(find src/server/db/migrations -maxdepth 1 -type f -name '[0-9][0-9][0-9]_*.sql' | wc -l | tr -d ' ')"
+          test "$EXPECTED_MIGRATION_COUNT" -ge 1
 
           docker run --rm \
             --network "$CI_NET_NAME" \
@@ -286,8 +296,8 @@ jobs:
             | sed -E 's#(postgres(ql)?://)[^:@/]+:[^@/]+@#\1***:***@#g' \
             | tee /tmp/docker-db-migrate.log
 
-          grep -Fq "[AIXSHOP Migration Complete] 21 migration(s) applied, 0 already up to date." /tmp/docker-db-migrate.log
-          grep -Fq "Total migrations tracked: 21" /tmp/docker-db-migrate.log
+          grep -Fq "[AIXSHOP Migration Complete] ${EXPECTED_MIGRATION_COUNT} migration(s) applied, 0 already up to date." /tmp/docker-db-migrate.log
+          grep -Fq "Total migrations tracked: ${EXPECTED_MIGRATION_COUNT}" /tmp/docker-db-migrate.log
 
           set +e
           docker run --rm \
@@ -306,14 +316,14 @@ jobs:
           echo "db:status exit code: ${STATUS_EXIT}" | tee -a /tmp/docker-db-status.log
 
           test "$STATUS_EXIT" -eq 0
-          grep -Fq "Total: 21, Applied: 21, Pending: 0, IntegrityVerified: true" /tmp/docker-db-status.log
+          grep -Fq "Total: ${EXPECTED_MIGRATION_COUNT}, Applied: ${EXPECTED_MIGRATION_COUNT}, Pending: 0, IntegrityVerified: true" /tmp/docker-db-status.log
           grep -Fq "[AIXSHOP Migration Status] Schema and checksums are up to date." /tmp/docker-db-status.log
           ! grep -Fq "Checksum mismatch" /tmp/docker-db-status.log
           ! grep -Fq "Missing files for applied migrations" /tmp/docker-db-status.log
 
           {
             echo "### Docker Runtime Migration Verification"
-            echo "- **Migrations Applied:** \`21 / 21\`"
+            echo "- **Migrations Applied:** \`${EXPECTED_MIGRATION_COUNT} / ${EXPECTED_MIGRATION_COUNT}\`"
             echo "- **db:status Exit Code:** \`${STATUS_EXIT}\`"
             echo "- **IntegrityVerified:** \`true\`"
           } >> "$GITHUB_STEP_SUMMARY"

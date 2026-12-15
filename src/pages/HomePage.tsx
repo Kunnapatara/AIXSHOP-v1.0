@@ -53,6 +53,8 @@ export const HomePage: React.FC = () => {
   const [storeKnowledge, setStoreKnowledge] = useState<StoreKnowledgeProfile | null>(null);
   const [intelligenceSummary, setIntelligenceSummary] = useState<UnifiedProductIntelligenceSnapshot | null>(null);
 
+  const hasPaidReportAccess = Boolean(reportEntitlement?.hasFullReportAccess);
+
   useEffect(() => {
     if (!isAuthenticated) {
       setStoreKnowledge(null);
@@ -69,7 +71,7 @@ export const HomePage: React.FC = () => {
         // Ignore non-blocking summary load error on home overview
       });
 
-    if (!isReportLocked) {
+    if (hasPaidReportAccess) {
       apiClient
         .getIntelligenceSummary()
         .then((res) => {
@@ -85,7 +87,7 @@ export const HomePage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [isAuthenticated, isReportLocked]);
+  }, [isAuthenticated, hasPaidReportAccess]);
 
   return (
     <div className="space-y-8">

@@ -40,7 +40,7 @@ COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 # Compiled frontend SPA bundle served by Express in production
 COPY --from=builder --chown=node:node /app/dist ./dist
 
-# Server entrypoint, backend modules, PostgreSQL migrations (001-021), shared domain/data/types, and public assets
+# Server entrypoint, backend modules, PostgreSQL migrations (001+), shared domain/data/types, and public assets
 COPY --chown=node:node package.json tsconfig.json server.ts ./
 COPY --chown=node:node public ./public
 COPY --chown=node:node src/server ./src/server

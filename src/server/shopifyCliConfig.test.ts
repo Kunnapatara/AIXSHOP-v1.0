@@ -5,6 +5,8 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   isCompatibleNodeVersion,
@@ -251,7 +253,11 @@ describe('Shopify CLI Development Integration Configuration', () => {
       });
     });
 
-    const tsxBin = path.join(ROOT_DIR, 'node_modules/.bin/tsx');
+    const require = createRequire(import.meta.url);
+    const tsxLoaderUrl = pathToFileURL(require.resolve('tsx')).href;
+    const nodeExec =
+      path.basename(process.execPath).toLowerCase().startsWith('node') ? process.execPath : 'node';
+
     const env: NodeJS.ProcessEnv = { ...process.env };
     delete env.PORT;
     delete env.SERVER_PORT;
@@ -261,7 +267,7 @@ describe('Shopify CLI Development Integration Configuration', () => {
     env.NODE_ENV = 'development';
     env.PORT = String(freePort);
 
-    const child = spawn(tsxBin, ['server.ts'], {
+    const child = spawn(nodeExec, ['--import', tsxLoaderUrl, 'server.ts'], {
       cwd: ROOT_DIR,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],

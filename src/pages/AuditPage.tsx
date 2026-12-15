@@ -172,14 +172,16 @@ export const AuditPage: React.FC = () => {
     }
   };
 
+  const hasPaidReportAccess = Boolean(isAuthenticated && (!isCloudWorkspace || reportEntitlement?.hasFullReportAccess));
+
   useEffect(() => {
-    if (activeTab === 'history' && !isReportLocked) {
+    if (activeTab === 'history' && hasPaidReportAccess) {
       loadHistory();
     }
-    if (activeTab === 'intelligence' && !isReportLocked) {
+    if (activeTab === 'intelligence' && hasPaidReportAccess) {
       loadIntelligence();
     }
-  }, [activeTab, isAuthenticated, activeWorkspace?.id, isReportLocked, loadIntelligence]);
+  }, [activeTab, isAuthenticated, activeWorkspace?.id, hasPaidReportAccess, loadIntelligence]);
 
   // Load historical audit snapshot
   const openAuditDetail = async (runId: string) => {
@@ -307,10 +309,10 @@ export const AuditPage: React.FC = () => {
         />
       )}
 
-      <div className="flex items-center border-b border-stone-200 gap-1 bg-stone-100/60 p-1 rounded-xl">
+      <div className="flex items-center border-b border-stone-200 gap-1 bg-stone-100/60 p-1 rounded-xl overflow-x-auto max-w-full">
         <button
           onClick={() => setActiveTab('current')}
-          className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all ${
+          className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all shrink-0 whitespace-nowrap ${
             activeTab === 'current'
               ? 'bg-white text-stone-950 shadow-xs'
               : 'text-stone-600 hover:text-stone-900'
@@ -327,7 +329,7 @@ export const AuditPage: React.FC = () => {
 
         <button
           onClick={() => setActiveTab('history')}
-          className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all ${
+          className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all shrink-0 whitespace-nowrap ${
             activeTab === 'history'
               ? 'bg-white text-stone-950 shadow-xs'
               : 'text-stone-600 hover:text-stone-900'
@@ -345,7 +347,7 @@ export const AuditPage: React.FC = () => {
         {selectedAuditId && (
           <button
             onClick={() => setActiveTab('detail')}
-            className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all ${
+            className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all shrink-0 whitespace-nowrap ${
               activeTab === 'detail'
                 ? 'bg-white text-stone-950 shadow-xs'
                 : 'text-stone-600 hover:text-stone-900'
@@ -358,7 +360,7 @@ export const AuditPage: React.FC = () => {
 
         <button
           onClick={() => setActiveTab('compare')}
-          className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all ${
+          className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all shrink-0 whitespace-nowrap ${
             activeTab === 'compare'
               ? 'bg-white text-stone-950 shadow-xs'
               : 'text-stone-600 hover:text-stone-900'
@@ -370,7 +372,7 @@ export const AuditPage: React.FC = () => {
 
         <button
           onClick={() => setActiveTab('intelligence')}
-          className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all ${
+          className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-all shrink-0 whitespace-nowrap ${
             activeTab === 'intelligence'
               ? 'bg-white text-stone-950 shadow-xs'
               : 'text-stone-600 hover:text-stone-900'
