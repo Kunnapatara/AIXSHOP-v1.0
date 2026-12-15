@@ -5,10 +5,29 @@ import { getEncryptionKey } from '../security/encryption';
 import { validateStripePriceConfiguration } from '../billing/providerAdapter';
 import { validateSmtpConfig } from '../services/emailService';
 
+export type StripeTargetEnvironment = 'staging' | 'production' | 'development' | 'test';
+
+export interface StripePreflightStatus {
+  billing_enabled: boolean;
+  stripe_test_key_valid: boolean;
+  stripe_live_key_detected: boolean;
+  stripe_webhook_secret_valid: boolean;
+  stripe_price_configuration_valid: boolean;
+  stripe_environment_compatible: boolean;
+}
+
+export interface StripeEnvironmentValidationResult extends StripePreflightStatus {
+  valid: boolean;
+  environment: StripeTargetEnvironment;
+  missingOrInvalid: string[];
+}
+
 export interface ProductionConfigValidationResult {
   valid: boolean;
   environment: string;
+  targetEnvironment: StripeTargetEnvironment;
   missingOrInvalid: string[];
+  stripePreflight: StripeEnvironmentValidationResult;
   checks: {
     postgresConfigured: boolean;
     appUrlValid: boolean;
@@ -588,13 +607,354 @@ export function parseTrustProxySetting(raw = process.env.TRUST_PROXY, env = proc
   return { valid: false, value: 1, error: `Unsupported TRUST_PROXY setting "${raw}".` };
 }
 
+const STRIPE_LIVE_PREFIX_RE = /^(?:sk|rk)_live_/i;
+const STRIPE_TEST_PREFIX_RE = /^(?:sk|rk)_test_/i;
+const STRIPE_TEST_KEY_FORMAT_RE = /^(?:sk|rk)_test_[A-Za-z0-9_]{8,}$/;
+const STRIPE_LIVE_KEY_FORMAT_RE = /^(?:sk|rk)_live_[A-Za-z0-9_]{8,}$/;
+const STRIPE_WEBHOOK_FORMAT_RE = /^whsec_[A-Za-z0-9_]{8,}$/;
+const STRIPE_KEY_PLACEHOLDER_RE =
+  /(placeholder|your_stripe|your_secret|your_key|replace_me|replace_with|changeme|todo|<|>|^(?:sk|rk)_(?:test|live)_[x0]+$)/i;
+const STRIPE_WEBHOOK_PLACEHOLDER_RE =
+  /(placeholder|your_webhook|your_signing|replace_me|replace_with|changeme|todo|<|>|^whsec_[x0]+$)/i;
+
+export function validateStripeSecretKeyFormat(raw: string | undefined): {
+  valid: boolean;
+  mode: 'test' | 'live' | 'invalid' | 'missing';
+  liveDetected: boolean;
+  reason?: string;
+} {
+  if (typeof raw !== 'string') {
+    return { valid: false, mode: 'missing', liveDetected: false, reason: 'missing' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { valid: false, mode: 'missing', liveDetected: false, reason: 'missing' };
+  }
+  const liveDetected = STRIPE_LIVE_PREFIX_RE.test(trimmed);
+  const testPrefix = STRIPE_TEST_PREFIX_RE.test(trimmed);
+
+  if (raw !== trimmed || /[\s\u0000-\u001F\u007F]/.test(trimmed)) {
+    return {
+      valid: false,
+      mode: liveDetected ? 'live' : testPrefix ? 'test' : 'invalid',
+      liveDetected,
+      reason: 'malformed_whitespace',
+    };
+  }
+  if (trimmed.startsWith('whsec_')) {
+    return { valid: false, mode: 'invalid', liveDetected: false, reason: 'wrong_key_type_webhook_secret' };
+  }
+  if (/^pk_(?:test|live)_/i.test(trimmed)) {
+    return { valid: false, mode: 'invalid', liveDetected: false, reason: 'wrong_key_type_publishable' };
+  }
+  if (STRIPE_KEY_PLACEHOLDER_RE.test(trimmed)) {
+    return {
+      valid: false,
+      mode: liveDetected ? 'live' : testPrefix ? 'test' : 'invalid',
+      liveDetected,
+      reason: 'placeholder_value',
+    };
+  }
+  if (STRIPE_LIVE_KEY_FORMAT_RE.test(trimmed)) {
+    return { valid: true, mode: 'live', liveDetected: true };
+  }
+  if (STRIPE_TEST_KEY_FORMAT_RE.test(trimmed)) {
+    return { valid: true, mode: 'test', liveDetected: false };
+  }
+  return {
+    valid: false,
+    mode: liveDetected ? 'live' : testPrefix ? 'test' : 'invalid',
+    liveDetected,
+    reason: 'invalid_format',
+  };
+}
+
+export function validateStripeWebhookSecretFormat(raw: string | undefined): {
+  valid: boolean;
+  reason?: string;
+} {
+  if (typeof raw !== 'string') {
+    return { valid: false, reason: 'missing' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { valid: false, reason: 'missing' };
+  }
+  if (raw !== trimmed || /[\s\u0000-\u001F\u007F]/.test(trimmed)) {
+    return { valid: false, reason: 'malformed_whitespace' };
+  }
+  if (/^(?:sk|rk|pk)_(?:test|live)_/i.test(trimmed)) {
+    return { valid: false, reason: 'wrong_key_type_api_key' };
+  }
+  if (STRIPE_WEBHOOK_PLACEHOLDER_RE.test(trimmed)) {
+    return { valid: false, reason: 'placeholder_value' };
+  }
+  if (!STRIPE_WEBHOOK_FORMAT_RE.test(trimmed)) {
+    return { valid: false, reason: 'invalid_format' };
+  }
+  return { valid: true };
+}
+
+function normalizeStripeTargetEnvironment(
+  raw: string | undefined
+): 'staging' | 'production' | undefined {
+  const normalized = (raw || '').trim().toLowerCase();
+  if (normalized === 'staging') return 'staging';
+  if (normalized === 'production') return 'production';
+  return undefined;
+}
+
+function formatKeyRejectionReason(reason: string | undefined): string {
+  switch (reason) {
+    case 'malformed_whitespace':
+      return 'contains unexpected whitespace or control characters';
+    case 'wrong_key_type_webhook_secret':
+      return 'received a webhook signing secret (`whsec_`) instead of a Stripe secret key';
+    case 'wrong_key_type_publishable':
+      return 'received a publishable key (`pk_`) instead of a Stripe secret key';
+    case 'placeholder_value':
+      return 'uses a placeholder value which is rejected';
+    case 'invalid_format':
+      return 'malformed Stripe secret key format';
+    default:
+      return 'missing';
+  }
+}
+
+function formatWebhookRejectionReason(reason: string | undefined): string {
+  switch (reason) {
+    case 'malformed_whitespace':
+      return 'contains unexpected whitespace or control characters';
+    case 'wrong_key_type_api_key':
+      return 'received a Stripe API key instead of a webhook signing secret (`whsec_...`)';
+    case 'placeholder_value':
+      return 'uses a placeholder value which is rejected';
+    case 'invalid_format':
+      return 'must match `whsec_...` format';
+    default:
+      return 'missing';
+  }
+}
+
+export function validateStripeConfigurationForEnvironment(
+  options: {
+    environment?: StripeTargetEnvironment;
+    billingEnabled?: boolean;
+    billingProvider?: string;
+    stripeSecretKey?: string;
+    stripeWebhookSecret?: string;
+    priceMap?: Record<string, string>;
+  } = {}
+): StripeEnvironmentValidationResult {
+  const rawNodeEnv = process.env.NODE_ENV || 'development';
+  const envFromDeployVar = normalizeStripeTargetEnvironment(
+    process.env.DEPLOYMENT_ENV || process.env.APP_ENV
+  );
+  const environment: StripeTargetEnvironment =
+    options.environment ||
+    envFromDeployVar ||
+    (rawNodeEnv === 'production'
+      ? 'production'
+      : rawNodeEnv === 'test'
+      ? 'test'
+      : 'development');
+
+  const rawProvider = (
+    options.billingProvider ??
+    process.env.BILLING_PROVIDER ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  const rawBillingEnabledFlag = (process.env.BILLING_ENABLED ?? '')
+    .trim()
+    .toLowerCase();
+  const billingExplicitlyDisabled =
+    options.billingEnabled === false ||
+    rawBillingEnabledFlag === 'false' ||
+    rawProvider === 'disabled' ||
+    rawProvider === 'none' ||
+    rawProvider === 'off';
+  const billing_enabled = !billingExplicitlyDisabled;
+
+  const rawSecretKey = options.stripeSecretKey ?? process.env.STRIPE_SECRET_KEY;
+  const rawWebhookSecret =
+    options.stripeWebhookSecret ?? process.env.STRIPE_WEBHOOK_SECRET;
+
+  const keyCheck = validateStripeSecretKeyFormat(rawSecretKey);
+  const webhookCheck = validateStripeWebhookSecretFormat(rawWebhookSecret);
+  const priceCheck = validateStripePriceConfiguration(options.priceMap);
+
+  const stripe_live_key_detected = keyCheck.liveDetected;
+  const stripe_test_key_valid = keyCheck.valid && keyCheck.mode === 'test' && !stripe_live_key_detected;
+  const stripeLiveKeyValid = keyCheck.valid && keyCheck.mode === 'live';
+  const stripe_webhook_secret_valid = webhookCheck.valid;
+  const stripe_price_configuration_valid = priceCheck.valid;
+
+  const missingOrInvalid: string[] = [];
+
+  if (environment === 'staging') {
+    if (stripe_live_key_detected) {
+      missingOrInvalid.push(
+        'STRIPE_SECRET_KEY uses a live Stripe key (`sk_live_` / `rk_live_`), which is forbidden in staging'
+      );
+    }
+
+    if (!billing_enabled) {
+      // Billing explicitly disabled in staging: do NOT require fake/empty Stripe keys or prices,
+      // but still fail if a live key or malformed non-empty key was left configured.
+      if (!stripe_live_key_detected && rawSecretKey && rawSecretKey.trim() && !keyCheck.valid) {
+        missingOrInvalid.push(
+          `STRIPE_SECRET_KEY (${formatKeyRejectionReason(keyCheck.reason)})`
+        );
+      }
+      if (rawWebhookSecret && rawWebhookSecret.trim() && !webhookCheck.valid) {
+        missingOrInvalid.push(
+          `STRIPE_WEBHOOK_SECRET (${formatWebhookRejectionReason(webhookCheck.reason)})`
+        );
+      }
+      const stripe_environment_compatible = missingOrInvalid.length === 0;
+      return {
+        valid: stripe_environment_compatible,
+        environment,
+        billing_enabled,
+        stripe_test_key_valid,
+        stripe_live_key_detected,
+        stripe_webhook_secret_valid,
+        stripe_price_configuration_valid,
+        stripe_environment_compatible,
+        missingOrInvalid,
+      };
+    }
+
+    if (rawProvider === 'sandbox') {
+      missingOrInvalid.push(
+        'BILLING_PROVIDER (sandbox prohibited when Stripe billing is enabled in staging preflight)'
+      );
+    }
+
+    if (!stripe_test_key_valid && !stripe_live_key_detected) {
+      if (keyCheck.reason === 'missing') {
+        missingOrInvalid.push('STRIPE_SECRET_KEY (sk_test_... required for staging)');
+      } else {
+        missingOrInvalid.push(
+          `STRIPE_SECRET_KEY (${formatKeyRejectionReason(keyCheck.reason)}; sk_test_... required for staging)`
+        );
+      }
+    }
+
+    if (!stripe_webhook_secret_valid) {
+      missingOrInvalid.push(
+        `STRIPE_WEBHOOK_SECRET (${formatWebhookRejectionReason(webhookCheck.reason)})`
+      );
+    }
+
+    if (!stripe_price_configuration_valid) {
+      for (const item of priceCheck.missingOrInvalid) {
+        if (!missingOrInvalid.includes(item)) {
+          missingOrInvalid.push(item);
+        }
+      }
+    }
+
+    const stripe_environment_compatible =
+      missingOrInvalid.length === 0 &&
+      !stripe_live_key_detected &&
+      stripe_test_key_valid &&
+      stripe_webhook_secret_valid &&
+      stripe_price_configuration_valid;
+
+    return {
+      valid: stripe_environment_compatible,
+      environment,
+      billing_enabled,
+      stripe_test_key_valid,
+      stripe_live_key_detected,
+      stripe_webhook_secret_valid,
+      stripe_price_configuration_valid,
+      stripe_environment_compatible,
+      missingOrInvalid,
+    };
+  }
+
+  if (environment === 'production') {
+    if (!billing_enabled) {
+      missingOrInvalid.push('BILLING_ENABLED / BILLING_PROVIDER (disabling billing is prohibited in production)');
+    }
+    if (rawProvider === 'sandbox') {
+      missingOrInvalid.push('BILLING_PROVIDER (sandbox prohibited in production)');
+    }
+    if (keyCheck.mode === 'test') {
+      missingOrInvalid.push(
+        'STRIPE_SECRET_KEY uses a Stripe test key (`sk_test_` / `rk_test_`), which is prohibited in production'
+      );
+    } else if (!stripeLiveKeyValid) {
+      if (keyCheck.reason === 'missing') {
+        missingOrInvalid.push('STRIPE_SECRET_KEY (sk_live_... required in production)');
+      } else {
+        missingOrInvalid.push(
+          `STRIPE_SECRET_KEY (${formatKeyRejectionReason(keyCheck.reason)}; live key required in production)`
+        );
+      }
+    }
+
+    if (!stripe_webhook_secret_valid) {
+      missingOrInvalid.push(
+        `STRIPE_WEBHOOK_SECRET (${formatWebhookRejectionReason(webhookCheck.reason)})`
+      );
+    }
+
+    if (!stripe_price_configuration_valid) {
+      for (const item of priceCheck.missingOrInvalid) {
+        if (!missingOrInvalid.includes(item)) {
+          missingOrInvalid.push(item);
+        }
+      }
+    }
+
+    const stripe_environment_compatible = missingOrInvalid.length === 0 && stripeLiveKeyValid;
+    return {
+      valid: stripe_environment_compatible,
+      environment,
+      billing_enabled,
+      stripe_test_key_valid,
+      stripe_live_key_detected,
+      stripe_webhook_secret_valid,
+      stripe_price_configuration_valid,
+      stripe_environment_compatible,
+      missingOrInvalid,
+    };
+  }
+
+  // development / test: non-blocking by default, but report secret-safe compatibility flags
+  const stripe_environment_compatible = !stripe_live_key_detected;
+  return {
+    valid: true,
+    environment,
+    billing_enabled,
+    stripe_test_key_valid,
+    stripe_live_key_detected,
+    stripe_webhook_secret_valid,
+    stripe_price_configuration_valid,
+    stripe_environment_compatible,
+    missingOrInvalid,
+  };
+}
+
 /**
  * Secret-safe production environment and dependency configuration validation.
  * Never returns credential values in errors or payloads.
  */
-export function validateProductionConfig(): ProductionConfigValidationResult {
+export function validateProductionConfig(
+  options: { targetEnvironment?: 'staging' | 'production' } = {}
+): ProductionConfigValidationResult {
   const env = process.env.NODE_ENV || 'development';
-  const isProd = env === 'production';
+  const explicitTarget =
+    options.targetEnvironment ||
+    normalizeStripeTargetEnvironment(process.env.DEPLOYMENT_ENV || process.env.APP_ENV);
+  const targetEnvironment: StripeTargetEnvironment =
+    explicitTarget || (env === 'production' ? 'production' : env === 'test' ? 'test' : 'development');
+  const isProd = env === 'production' || targetEnvironment === 'staging' || targetEnvironment === 'production';
 
   const missingOrInvalid: string[] = [];
 
@@ -622,24 +982,21 @@ export function validateProductionConfig(): ProductionConfigValidationResult {
     missingOrInvalid.push('SHOPIFY_TOKEN_ENCRYPTION_KEY (64-char hex / 32-byte key required)');
   }
 
-  // 4. Billing (Stripe secrets + all 3 authoritative paid tier Price IDs mandatory in production)
-  const billingProvider = (process.env.BILLING_PROVIDER || '').trim().toLowerCase();
-  const billingDevDisabled = billingProvider !== 'sandbox';
-  const stripeSecret = process.env.STRIPE_SECRET_KEY?.trim() || '';
-  const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim() || '';
-  const hasStripeSecrets = Boolean(stripeSecret && stripeWebhookSecret);
-  const stripePriceCheck = validateStripePriceConfiguration();
-  const stripePriceIdsValid = isProd ? stripePriceCheck.valid : true;
-  const billingConfigValid = isProd ? (billingDevDisabled && hasStripeSecrets && stripePriceIdsValid) : true;
-  if (isProd && !billingDevDisabled) {
-    missingOrInvalid.push('BILLING_PROVIDER (sandbox prohibited in production)');
-  }
-  if (isProd && !hasStripeSecrets) {
-    missingOrInvalid.push('STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET');
-  }
-  if (isProd && !stripePriceCheck.valid) {
-    for (const item of stripePriceCheck.missingOrInvalid) {
-      missingOrInvalid.push(item);
+  // 4. Billing (Environment-aware Stripe secret + webhook + Price IDs)
+  const stripePreflight = validateStripeConfigurationForEnvironment({
+    environment: targetEnvironment,
+  });
+  const stripePriceIdsValid = isProd
+    ? stripePreflight.billing_enabled
+      ? stripePreflight.stripe_price_configuration_valid
+      : true
+    : true;
+  const billingConfigValid = isProd ? stripePreflight.valid : true;
+  if (isProd && !stripePreflight.valid) {
+    for (const item of stripePreflight.missingOrInvalid) {
+      if (!missingOrInvalid.includes(item)) {
+        missingOrInvalid.push(item);
+      }
     }
   }
 
@@ -715,7 +1072,9 @@ export function validateProductionConfig(): ProductionConfigValidationResult {
   return {
     valid: missingOrInvalid.length === 0,
     environment: env,
+    targetEnvironment,
     missingOrInvalid,
+    stripePreflight,
     checks: {
       postgresConfigured,
       appUrlValid,

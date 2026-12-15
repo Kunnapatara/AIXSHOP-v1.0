@@ -157,6 +157,7 @@ describe('Shopify Development Store Theme Extension Readiness (Offline)', () => 
         shopifyHandle: 'merino-tee',
         provenance: 'shopify_graphql_admin_api',
         shopifyUpdatedAt: '2026-04-01T11:30:00.000Z',
+        inventoryLastSync: '2026-04-01T11:30:00.000Z',
         color: 'Charcoal',
         material: 'Merino Wool',
         internalCostMargin: '70%',

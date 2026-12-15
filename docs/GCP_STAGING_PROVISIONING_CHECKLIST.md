@@ -248,6 +248,7 @@ done
   - `deploy/cloudrun/staging-status-job.yaml`
   - `deploy/cloudrun/staging-retention-job.yaml`
 - **Post-Step Verification (`READ-ONLY`):** Run `bun scripts/verify/validate-cloudrun-manifests.ts` and confirm `[AIXSHOP Staging Status] Template: TEMPLATE VALID | Deployment: NO PLACEHOLDERS (VERIFY IN GCP) (0 placeholder(s))`.
+- **Environment & Stripe Preflight Note:** `deploy/cloudrun/staging-service.yaml` sets `APP_ENV: "staging"` alongside `NODE_ENV: "production"` so runtime validation enforces staging-only Stripe rules (`sk_test_...` / `rk_test_...` + `whsec_...` + Price IDs, or `BILLING_ENABLED=false`, while rejecting `sk_live_...` / `rk_live_...`). Verify staging environment posture with `npm run config:check -- --staging` (`stripePreflight`: `billing_enabled`, `stripe_test_key_valid`, `stripe_live_key_detected`, `stripe_webhook_secret_valid`, `stripe_price_configuration_valid`, `stripe_environment_compatible`).
 
 ---
 

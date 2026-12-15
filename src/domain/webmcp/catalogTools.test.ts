@@ -44,6 +44,7 @@ function buildProduct(overrides: Partial<Product> = {}): Product {
       canonicalProductUrl: 'https://shop.alpha-brand.com/products/organic-trail-jacket',
       provenance: 'shopify_graphql_admin_api',
       shopifyUpdatedAt: '2026-04-01T10:00:00.000Z',
+      inventoryLastSync: '2026-04-01T10:00:00.000Z',
       color: 'Forest Green',
       material: 'Recycled Nylon',
       weight: '420 g',
@@ -337,6 +338,7 @@ describe('WebMCP Read-Only Catalog Tools (Domain Unit Tests)', () => {
         shopifyHandle: 'webhook-fresh',
         provenance: 'shopify_webhook',
         shopifyUpdatedAt: new Date(NOW_MS - 60_000).toISOString(),
+        inventoryLastSync: new Date(NOW_MS - 60_000).toISOString(),
       },
       lastAudited: STALE_ISO,
     });
@@ -397,6 +399,7 @@ describe('WebMCP Read-Only Catalog Tools (Domain Unit Tests)', () => {
         shopifyHandle: 'exact-24h',
         provenance: 'shopify_graphql_admin_api',
         shopifyUpdatedAt: exact24hIso,
+        inventoryLastSync: exact24hIso,
       },
       offers: [
         {
@@ -455,6 +458,7 @@ describe('WebMCP Read-Only Catalog Tools (Domain Unit Tests)', () => {
         shopifyHandle: 'fresh-meta-stale-price',
         provenance: 'shopify_graphql_admin_api',
         shopifyUpdatedAt: oneHourAgoIso,
+        inventoryLastSync: thirtyHoursAgoIso,
       },
       offers: [
         {
@@ -491,6 +495,7 @@ describe('WebMCP Read-Only Catalog Tools (Domain Unit Tests)', () => {
         shopifyHandle: 'stale-meta-fresh-offer',
         provenance: 'shopify_graphql_admin_api',
         shopifyUpdatedAt: thirtyHoursAgoIso,
+        inventoryLastSync: oneHourAgoIso,
       },
       offers: [
         {
@@ -595,6 +600,7 @@ describe('WebMCP Read-Only Catalog Tools (Domain Unit Tests)', () => {
         shopifyHandle: 'offer-exact-24h',
         provenance: 'shopify_graphql_admin_api',
         shopifyUpdatedAt: oneHourAgoIso,
+        inventoryLastSync: exact24hIso,
       },
       offers: [
         {
@@ -621,6 +627,7 @@ describe('WebMCP Read-Only Catalog Tools (Domain Unit Tests)', () => {
         shopifyHandle: 'offer-over-24h',
         provenance: 'shopify_graphql_admin_api',
         shopifyUpdatedAt: oneHourAgoIso,
+        inventoryLastSync: over24hIso,
       },
       offers: [
         {
@@ -873,5 +880,535 @@ describe('WebMCP Read-Only Catalog Tools (Domain Unit Tests)', () => {
       () => executeCompareProducts([p1, p2], ['cmp_1', 'pack-20l'], buildCtx()),
       (err: unknown) => err instanceof WebMcpToolError && err.code === 'DUPLICATE_PRODUCT_REFERENCE'
     );
+  });
+
+  describe('Availability Freshness Hardening Across All Public WebMCP Tools (20 Scenarios)', () => {
+    const oneHourAgoIso = new Date(NOW_MS - 60 * 60 * 1000).toISOString();
+    const thirtyHoursAgoIso = new Date(NOW_MS - 30 * 60 * 60 * 1000).toISOString();
+    const exact24hIso = new Date(NOW_MS - 24 * 60 * 60 * 1000).toISOString();
+    const over24hIso = new Date(NOW_MS - 24 * 60 * 60 * 1000 - 1).toISOString();
+
+    function buildAuthoritativeProduct(overrides: Partial<Product> = {}): Product {
+      return buildProduct({
+        id: 'prod_avail_base',
+        title: 'Summit Alpine Pack',
+        brand: 'NorthPeak',
+        category: 'Backpacks',
+        description: 'Rugged weatherproof mountain pack',
+        attributes: {
+          shopifyHandle: 'summit-alpine-pack',
+          canonicalProductUrl: 'https://shop.alpha-brand.com/products/summit-alpine-pack',
+          provenance: 'shopify_graphql_admin_api',
+          shopifyUpdatedAt: oneHourAgoIso,
+          color: 'Slate',
+          material: 'Ripstop Nylon',
+        },
+        variants: [
+          {
+            id: 'var_avail_1',
+            sku: 'NP-SAP-1',
+            title: 'Slate / Standard',
+            barcode: '0123456789012',
+            price: 210,
+            inventoryCount: 15,
+            attributes: {
+              option_color: 'Slate',
+              option_size: 'Standard',
+            },
+          },
+        ],
+        offers: [
+          {
+            id: 'offer_avail_1',
+            channel: 'Direct Storefront',
+            price: 210,
+            currency: 'USD',
+            availability: 'in_stock',
+            condition: 'new',
+            url: 'https://shop.alpha-brand.com/products/summit-alpine-pack',
+            merchantId: 'ws_alpha',
+            lastSync: oneHourAgoIso,
+          },
+        ],
+        ...overrides,
+      });
+    }
+
+    // Category A: Missing Inventory Timestamp (A.1 - A.4)
+    it('A.1 search_products returns NOT_VERIFIED when positive inventoryCount lacks inventoryLastSync/inventoryUpdatedAt', () => {
+      const p = buildAuthoritativeProduct({ id: 'prod_a1' });
+      const res = executeSearchProducts([p], { query: 'Summit Alpine' }, buildCtx());
+      assert.equal(res.products.length, 1);
+      assert.equal(res.products[0].availability, 'NOT_VERIFIED');
+    });
+
+    it('A.2 search_products returns NOT_VERIFIED when zero inventoryCount lacks inventory timestamp (never leaks out_of_stock)', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_a2',
+        variants: [
+          {
+            id: 'var_a2',
+            sku: 'NP-A2',
+            title: 'Zero Stock No Sync',
+            barcode: '0123456789012',
+            price: 210,
+            inventoryCount: 0,
+            attributes: { option_size: 'OS' },
+          },
+        ],
+        offers: [
+          {
+            id: 'offer_a2',
+            channel: 'Direct Storefront',
+            price: 210,
+            currency: 'USD',
+            availability: 'out_of_stock',
+            condition: 'new',
+            url: 'https://shop.alpha-brand.com/products/summit-alpine-pack',
+            merchantId: 'ws_alpha',
+            lastSync: oneHourAgoIso,
+          },
+        ],
+      });
+      const res = executeSearchProducts([p], { query: 'Summit Alpine' }, buildCtx());
+      assert.equal(res.products[0].availability, 'NOT_VERIFIED');
+    });
+
+    it('A.3 get_product_details returns NOT_VERIFIED on product and all variants when inventory timestamps are missing', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_a3',
+        variants: [
+          { id: 'v_a3_1', sku: 'S1', title: 'S', barcode: '', price: 210, inventoryCount: 12, attributes: { option_size: 'S' } },
+          { id: 'v_a3_2', sku: 'S2', title: 'M', barcode: '', price: 210, inventoryCount: 0, attributes: { option_size: 'M' } },
+        ],
+      });
+      const res = executeGetProductDetails([p], 'prod_a3', buildCtx());
+      assert.equal(res.product.availability, 'NOT_VERIFIED');
+      assert.equal(res.product.variants[0].availability, 'NOT_VERIFIED');
+      assert.equal(res.product.variants[1].availability, 'NOT_VERIFIED');
+    });
+
+    it('A.4 fresh offers[0].lastSync and shopifyUpdatedAt do NOT certify missing inventory timestamp in any public tool', () => {
+      const p = buildAuthoritativeProduct({ id: 'prod_a4' });
+      const p2 = buildAuthoritativeProduct({
+        id: 'prod_a4_b',
+        title: 'Compare Partner',
+        attributes: {
+          shopifyHandle: 'compare-partner',
+          provenance: 'shopify_graphql_admin_api',
+          shopifyUpdatedAt: oneHourAgoIso,
+          inventoryLastSync: oneHourAgoIso,
+        },
+      });
+
+      const searchRes = executeSearchProducts([p], { query: 'Summit' }, buildCtx());
+      const detailRes = executeGetProductDetails([p], 'prod_a4', buildCtx());
+      const availRes = executeCheckPriceAvailability([p], 'prod_a4', 'var_avail_1', buildCtx());
+      const cmpRes = executeCompareProducts([p, p2], ['prod_a4', 'prod_a4_b'], buildCtx());
+
+      assert.equal(searchRes.products[0].availability, 'NOT_VERIFIED');
+      assert.equal(detailRes.product.availability, 'NOT_VERIFIED');
+      assert.equal(detailRes.product.variants[0].availability, 'NOT_VERIFIED');
+      assert.equal(cmpRes.products[0].availability, 'NOT_VERIFIED');
+      assert.equal(cmpRes.products[1].availability, 'in_stock');
+      assert.equal(availRes.verification_status, 'NOT_VERIFIED');
+      assert.equal(availRes.availability, 'NOT_VERIFIED');
+      assert.equal(availRes.freshness?.price, 'FRESH');
+      assert.equal(availRes.freshness?.availability, 'UNVERIFIED');
+    });
+
+    // Category B: Stale & Malformed Inventory Timestamps & Exact Boundary (B.5 - B.9)
+    it('B.5 stale inventoryLastSync (30h) with fresh shopifyUpdatedAt (1h) returns NOT_VERIFIED in search, details, and availability check', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_b5',
+        attributes: {
+          shopifyHandle: 'summit-alpine-pack',
+          provenance: 'shopify_graphql_admin_api',
+          shopifyUpdatedAt: oneHourAgoIso,
+          inventoryLastSync: thirtyHoursAgoIso,
+        },
+      });
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'NOT_VERIFIED');
+      assert.equal(executeGetProductDetails([p], 'prod_b5', buildCtx()).product.availability, 'NOT_VERIFIED');
+      assert.equal(executeGetProductDetails([p], 'prod_b5', buildCtx()).product.variants[0].availability, 'NOT_VERIFIED');
+      const avail = executeCheckPriceAvailability([p], 'prod_b5', 'var_avail_1', buildCtx());
+      assert.equal(avail.availability, 'NOT_VERIFIED');
+      assert.equal(avail.freshness?.availability, 'STALE');
+    });
+
+    it('B.6 fresh primaryOffer.lastSync (1h) never masks stale variant inventoryUpdatedAt (30h)', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_b6',
+        variants: [
+          {
+            id: 'var_b6',
+            sku: 'NP-B6',
+            title: 'Slate / Standard',
+            barcode: '0123456789012',
+            price: 210,
+            inventoryCount: 25,
+            attributes: {
+              option_color: 'Slate',
+              inventoryUpdatedAt: thirtyHoursAgoIso,
+            },
+          },
+        ],
+      });
+      const details = executeGetProductDetails([p], 'prod_b6', buildCtx());
+      assert.equal(details.product.availability, 'NOT_VERIFIED');
+      assert.equal(details.product.variants[0].availability, 'NOT_VERIFIED');
+
+      const check = executeCheckPriceAvailability([p], 'prod_b6', 'var_b6', buildCtx());
+      assert.equal(check.verification_status, 'NOT_VERIFIED');
+      assert.equal(check.availability, 'NOT_VERIFIED');
+      assert.equal(check.freshness?.price, 'FRESH');
+      assert.equal(check.freshness?.availability, 'STALE');
+    });
+
+    it('B.7 malformed or empty inventory timestamp produces NOT_VERIFIED across all public tools', () => {
+      for (const badTs of ['not-a-valid-date', '   ', '2026-99-99T00:00:00Z']) {
+        const p = buildAuthoritativeProduct({
+          id: 'prod_b7',
+          variants: [
+            {
+              id: 'var_b7',
+              sku: 'NP-B7',
+              title: 'Default',
+              barcode: '',
+              price: 210,
+              inventoryCount: 9,
+              attributes: { inventoryLastSync: badTs },
+            },
+          ],
+        });
+        assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'NOT_VERIFIED');
+        assert.equal(executeGetProductDetails([p], 'prod_b7', buildCtx()).product.variants[0].availability, 'NOT_VERIFIED');
+        const avail = executeCheckPriceAvailability([p], 'prod_b7', 'var_b7', buildCtx());
+        assert.equal(avail.availability, 'NOT_VERIFIED');
+        assert.equal(avail.freshness?.availability, 'UNVERIFIED');
+      }
+    });
+
+    it('B.8 exact 24h boundary inventoryLastSync remains FRESH / in_stock across search_products, get_product_details, and check_price_availability', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_b8',
+        attributes: {
+          shopifyHandle: 'summit-exact-24h',
+          provenance: 'shopify_graphql_admin_api',
+          shopifyUpdatedAt: oneHourAgoIso,
+          inventoryLastSync: exact24hIso,
+        },
+      });
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'in_stock');
+      const det = executeGetProductDetails([p], 'prod_b8', buildCtx());
+      assert.equal(det.product.availability, 'in_stock');
+      assert.equal(det.product.variants[0].availability, 'in_stock');
+      const avail = executeCheckPriceAvailability([p], 'prod_b8', 'var_avail_1', buildCtx());
+      assert.equal(avail.verification_status, 'VERIFIED');
+      assert.equal(avail.availability, 'in_stock');
+      assert.equal(avail.freshness?.availability, 'FRESH');
+    });
+
+    it('B.9 inventoryLastSync at 24h + 1ms is STALE and returns NOT_VERIFIED across all public tools', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_b9',
+        attributes: {
+          shopifyHandle: 'summit-over-24h',
+          provenance: 'shopify_graphql_admin_api',
+          shopifyUpdatedAt: oneHourAgoIso,
+          inventoryLastSync: over24hIso,
+        },
+      });
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'NOT_VERIFIED');
+      const det = executeGetProductDetails([p], 'prod_b9', buildCtx());
+      assert.equal(det.product.availability, 'NOT_VERIFIED');
+      assert.equal(det.product.variants[0].availability, 'NOT_VERIFIED');
+      const avail = executeCheckPriceAvailability([p], 'prod_b9', 'var_avail_1', buildCtx());
+      assert.equal(avail.verification_status, 'NOT_VERIFIED');
+      assert.equal(avail.availability, 'NOT_VERIFIED');
+      assert.equal(avail.freshness?.availability, 'STALE');
+    });
+
+    // Category C: Public Tool Coverage & Multi-Variant Semantics (C.10 - C.14)
+    it('C.10 mixed variant freshness exposes fresh variant stock while concealing stale variant as NOT_VERIFIED', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_c10',
+        variants: [
+          {
+            id: 'v_fresh',
+            sku: 'F1',
+            title: 'Fresh Variant',
+            barcode: '',
+            price: 210,
+            inventoryCount: 5,
+            attributes: { inventoryLastSync: oneHourAgoIso },
+          },
+          {
+            id: 'v_stale',
+            sku: 'S1',
+            title: 'Stale Variant',
+            barcode: '',
+            price: 210,
+            inventoryCount: 8,
+            attributes: { inventoryLastSync: thirtyHoursAgoIso },
+          },
+        ],
+      });
+      const det = executeGetProductDetails([p], 'prod_c10', buildCtx());
+      assert.equal(det.product.variants[0].availability, 'in_stock');
+      assert.equal(det.product.variants[1].availability, 'NOT_VERIFIED');
+      assert.equal(det.product.availability, 'in_stock');
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'in_stock');
+    });
+
+    it('C.11 product summary refuses to report out_of_stock when one variant is fresh 0 and another lacks inventory timestamp', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_c11',
+        variants: [
+          {
+            id: 'v_zero_fresh',
+            sku: 'Z1',
+            title: 'Fresh Zero',
+            barcode: '',
+            price: 210,
+            inventoryCount: 0,
+            attributes: { inventoryLastSync: oneHourAgoIso },
+          },
+          {
+            id: 'v_unknown_no_ts',
+            sku: 'U1',
+            title: 'No Timestamp',
+            barcode: '',
+            price: 210,
+            inventoryCount: 0,
+            attributes: {},
+          },
+        ],
+      });
+      const det = executeGetProductDetails([p], 'prod_c11', buildCtx());
+      assert.equal(det.product.variants[0].availability, 'out_of_stock');
+      assert.equal(det.product.variants[1].availability, 'NOT_VERIFIED');
+      assert.equal(det.product.availability, 'NOT_VERIFIED');
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'NOT_VERIFIED');
+    });
+
+    it('C.12 all variants freshly zero stock returns out_of_stock in both product summary and variant details', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_c12',
+        variants: [
+          { id: 'v_z1', sku: 'Z1', title: 'S', barcode: '', price: 210, inventoryCount: 0, attributes: { inventoryLastSync: oneHourAgoIso } },
+          { id: 'v_z2', sku: 'Z2', title: 'M', barcode: '', price: 210, inventoryCount: 0, attributes: { inventoryLastSync: oneHourAgoIso } },
+        ],
+      });
+      const det = executeGetProductDetails([p], 'prod_c12', buildCtx());
+      assert.equal(det.product.availability, 'out_of_stock');
+      assert.equal(det.product.variants[0].availability, 'out_of_stock');
+      assert.equal(det.product.variants[1].availability, 'out_of_stock');
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'out_of_stock');
+    });
+
+    it('C.13 stale variant inventoryLastSync overrides fresh product inventoryLastSync (cannot be masked by product timestamp)', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_c13',
+        attributes: {
+          shopifyHandle: 'summit-c13',
+          provenance: 'shopify_graphql_admin_api',
+          shopifyUpdatedAt: oneHourAgoIso,
+          inventoryLastSync: oneHourAgoIso,
+        },
+        variants: [
+          {
+            id: 'v_c13_stale',
+            sku: 'C13',
+            title: 'Stale Override',
+            barcode: '',
+            price: 210,
+            inventoryCount: 10,
+            attributes: { inventoryLastSync: thirtyHoursAgoIso },
+          },
+        ],
+      });
+      const det = executeGetProductDetails([p], 'prod_c13', buildCtx());
+      assert.equal(det.product.availability, 'NOT_VERIFIED');
+      assert.equal(det.product.variants[0].availability, 'NOT_VERIFIED');
+      const avail = executeCheckPriceAvailability([p], 'prod_c13', 'v_c13_stale', buildCtx());
+      assert.equal(avail.availability, 'NOT_VERIFIED');
+      assert.equal(avail.freshness?.availability, 'STALE');
+    });
+
+    it('C.14 fresh inventoryUpdatedAt is accepted as authoritative inventory timestamp across all 4 tools', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_c14',
+        variants: [
+          {
+            id: 'v_c14',
+            sku: 'C14',
+            title: 'UpdatedAt Variant',
+            barcode: '',
+            price: 210,
+            inventoryCount: 7,
+            attributes: {
+              option_color: 'Slate',
+              inventoryUpdatedAt: oneHourAgoIso,
+            },
+          },
+        ],
+      });
+      const pPartner = buildAuthoritativeProduct({
+        id: 'prod_c14_partner',
+        attributes: {
+          shopifyHandle: 'partner-c14',
+          provenance: 'shopify_graphql_admin_api',
+          inventoryUpdatedAt: oneHourAgoIso,
+        },
+      });
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'in_stock');
+      assert.equal(executeGetProductDetails([p], 'prod_c14', buildCtx()).product.variants[0].availability, 'in_stock');
+      const avail = executeCheckPriceAvailability([p], 'prod_c14', 'v_c14', buildCtx());
+      assert.equal(avail.verification_status, 'VERIFIED');
+      assert.equal(avail.availability, 'in_stock');
+      assert.equal(avail.freshness?.availability, 'FRESH');
+      const cmp = executeCompareProducts([p, pPartner], ['prod_c14', 'prod_c14_partner'], buildCtx());
+      assert.equal(cmp.products[0].availability, 'in_stock');
+      assert.equal(cmp.products[1].availability, 'in_stock');
+    });
+
+    // Category D: Authoritative Shopify Provenance (D.15 - D.17)
+    it('D.15 non-Shopify manual/csv sources fail closed to NOT_VERIFIED even with fresh inventoryLastSync', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_d15',
+        sourceClassification: 'manual_import',
+        acquisitionMethod: 'manual_import',
+        attributes: {
+          shopifyHandle: 'manual-pack',
+          provenance: 'manual_entry',
+          shopifyUpdatedAt: oneHourAgoIso,
+          inventoryLastSync: oneHourAgoIso,
+        },
+        variants: [
+          {
+            id: 'v_d15',
+            sku: 'MAN-1',
+            title: 'Manual',
+            barcode: '',
+            price: 210,
+            inventoryCount: 50,
+            attributes: { inventoryLastSync: oneHourAgoIso },
+          },
+        ],
+      });
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'NOT_VERIFIED');
+      const det = executeGetProductDetails([p], 'prod_d15', buildCtx());
+      assert.equal(det.product.availability, 'NOT_VERIFIED');
+      assert.equal(det.product.variants[0].availability, 'NOT_VERIFIED');
+      assert.equal(executeCheckPriceAvailability([p], 'prod_d15', 'v_d15', buildCtx()).availability, 'NOT_VERIFIED');
+    });
+
+    it('D.16 forged provenance attribute with non-Shopify sourceClassification stays NOT_VERIFIED across all tools', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_d16',
+        sourceClassification: 'csv_import',
+        acquisitionMethod: 'csv_upload',
+        attributes: {
+          shopifyHandle: 'forged-pack',
+          provenance: 'shopify_graphql_admin_api',
+          shopifyUpdatedAt: oneHourAgoIso,
+          inventoryLastSync: oneHourAgoIso,
+        },
+      });
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'NOT_VERIFIED');
+      assert.equal(executeGetProductDetails([p], 'prod_d16', buildCtx()).product.availability, 'NOT_VERIFIED');
+      assert.equal(executeCheckPriceAvailability([p], 'prod_d16', 'var_avail_1', buildCtx()).freshness?.authoritative_shopify_source, false);
+    });
+
+    it('D.17 authoritative shopify_webhook source with fresh inventoryLastSync passes availability verification across all tools', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_d17',
+        sourceClassification: 'shopify_oauth',
+        acquisitionMethod: 'shopify_webhook',
+        attributes: {
+          shopifyHandle: 'webhook-pack',
+          provenance: 'shopify_webhook',
+          shopifyUpdatedAt: oneHourAgoIso,
+          inventoryLastSync: oneHourAgoIso,
+        },
+      });
+      assert.equal(executeSearchProducts([p], { query: 'Summit' }, buildCtx()).products[0].availability, 'in_stock');
+      assert.equal(executeGetProductDetails([p], 'prod_d17', buildCtx()).product.availability, 'in_stock');
+      const avail = executeCheckPriceAvailability([p], 'prod_d17', 'var_avail_1', buildCtx());
+      assert.equal(avail.verification_status, 'VERIFIED');
+      assert.equal(avail.availability, 'in_stock');
+      assert.equal(avail.data_source, 'aixshop_shopify_webhook');
+    });
+
+    // Category E: Non-Inventory Data Preservation (E.18 - E.20)
+    it('E.18 search_products preserves all non-inventory metadata when availability is NOT_VERIFIED', () => {
+      const p = buildAuthoritativeProduct({ id: 'prod_e18' });
+      const res = executeSearchProducts([p], { query: 'Summit Alpine' }, buildCtx());
+      const item = res.products[0];
+      assert.equal(item.availability, 'NOT_VERIFIED');
+      assert.equal(item.product_id, 'prod_e18');
+      assert.equal(item.handle, 'summit-alpine-pack');
+      assert.equal(item.name, 'Summit Alpine Pack');
+      assert.equal(item.description, 'Rugged weatherproof mountain pack');
+      assert.equal(item.brand, 'NorthPeak');
+      assert.equal(item.category, 'Backpacks');
+      assert.equal(item.price, 210);
+      assert.equal(item.currency, 'USD');
+      assert.equal(item.product_url, 'https://shop.alpha-brand.com/products/summit-alpine-pack');
+      assert.equal(item.image_url, 'https://cdn.shopify.com/s/files/jacket.jpg');
+    });
+
+    it('E.19 get_product_details preserves variant price, options, and SKU rules while returning NOT_VERIFIED availability', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_e19',
+        attributes: {
+          shopifyHandle: 'summit-e19',
+          provenance: 'shopify_graphql_admin_api',
+          shopifyUpdatedAt: oneHourAgoIso,
+          inventoryLastSync: thirtyHoursAgoIso,
+        },
+      });
+
+      const noSku = executeGetProductDetails([p], 'prod_e19', buildCtx({ allowSkuDisclosure: false }));
+      assert.equal(noSku.product.availability, 'NOT_VERIFIED');
+      assert.equal(noSku.product.variants[0].availability, 'NOT_VERIFIED');
+      assert.equal(noSku.product.price, 210);
+      assert.equal(noSku.product.variants[0].price, 210);
+      assert.deepEqual(noSku.product.variants[0].options, { color: 'Slate', size: 'Standard' });
+      assert.equal('sku' in noSku.product, false);
+
+      const withSku = executeGetProductDetails([p], 'prod_e19', buildCtx({ allowSkuDisclosure: true }));
+      assert.equal(withSku.product.availability, 'NOT_VERIFIED');
+      assert.equal(withSku.product.sku, 'NP-SAP-1');
+      assert.equal(withSku.product.variants[0].sku, 'NP-SAP-1');
+    });
+
+    it('E.20 check_price_availability keeps freshness.price FRESH while flagging stale/unverified availability', () => {
+      const p = buildAuthoritativeProduct({
+        id: 'prod_e20',
+        variants: [
+          {
+            id: 'v_e20',
+            sku: 'E20',
+            title: 'Default',
+            barcode: '',
+            price: 210,
+            inventoryCount: 11,
+            attributes: {
+              priceLastSync: oneHourAgoIso,
+              inventoryLastSync: thirtyHoursAgoIso,
+            },
+          },
+        ],
+      });
+      const res = executeCheckPriceAvailability([p], 'prod_e20', 'v_e20', buildCtx());
+      assert.equal(res.verification_status, 'NOT_VERIFIED');
+      assert.equal(res.availability, 'NOT_VERIFIED');
+      assert.equal(res.freshness?.price, 'FRESH');
+      assert.equal(res.freshness?.availability, 'STALE');
+      assert.equal(res.freshness?.timestamps.price_last_sync, oneHourAgoIso);
+      assert.equal(res.freshness?.timestamps.availability_last_sync, thirtyHoursAgoIso);
+    });
   });
 });

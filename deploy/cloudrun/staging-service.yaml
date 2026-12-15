@@ -76,6 +76,8 @@ spec:
             # ------------------------------------------------------------------
             - name: NODE_ENV
               value: "production"
+            - name: APP_ENV
+              value: "staging"
             - name: TRUST_PROXY
               value: "1"
             - name: APP_URL

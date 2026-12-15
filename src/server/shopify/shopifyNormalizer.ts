@@ -25,6 +25,8 @@ export function mapShopifyProductNodeToDomain(
   const numericId = extractShopifyNumericId(node.id);
   const prodId = `p_shopify_${numericId || Math.random().toString(36).substring(2, 9)}`;
 
+  const syncTimestamp = new Date().toISOString();
+
   // 1. Map variants
   const variantEdges = node.variants?.edges || [];
   const variants: Variant[] = variantEdges.map((edge, idx) => {
@@ -37,6 +39,10 @@ export function mapShopifyProductNodeToDomain(
       shopifyVariantGid: vNode.id,
       sourceVariantId: vNumId,
     };
+
+    if (typeof vNode.inventoryQuantity === 'number') {
+      variantAttrs.inventoryLastSync = syncTimestamp;
+    }
 
     if (vNode.selectedOptions && Array.isArray(vNode.selectedOptions)) {
       for (const opt of vNode.selectedOptions) {
@@ -86,7 +92,7 @@ export function mapShopifyProductNodeToDomain(
       condition: 'new',
       url: productUrl,
       merchantId: 'shopify',
-      lastSync: new Date().toISOString(),
+      lastSync: syncTimestamp,
     });
   }
 
@@ -140,9 +146,12 @@ export function mapWebhookPayloadToDomainProduct(
   const numericId = String(payload.id || '');
   const prodId = `p_shopify_${numericId}`;
 
+  const webhookSyncTimestamp = new Date().toISOString();
+
   const variants: Variant[] = (payload.variants || []).map((v: any, idx: number) => {
     const vNumId = String(v.id || `${numericId}_${idx}`);
     const parsedPrice = parseSourcePrice(v.price);
+    const hasNumericInventory = typeof v.inventory_quantity === 'number';
 
     return {
       id: `v_shopify_${vNumId}`,
@@ -150,10 +159,11 @@ export function mapWebhookPayloadToDomainProduct(
       title: (v.title || '').trim(),
       barcode: (v.barcode || '').trim(),
       price: parsedPrice.price,
-      inventoryCount: typeof v.inventory_quantity === 'number' ? v.inventory_quantity : null,
+      inventoryCount: hasNumericInventory ? v.inventory_quantity : null,
       attributes: {
         sourceVariantId: vNumId,
         shopifyVariantGid: `gid://shopify/ProductVariant/${vNumId}`,
+        ...(hasNumericInventory ? { inventoryLastSync: webhookSyncTimestamp } : {}),
       },
     };
   });
@@ -210,11 +220,11 @@ export function mapWebhookPayloadToDomainProduct(
       condition: 'new',
       url: productUrl,
       merchantId: 'shopify',
-      lastSync: new Date().toISOString(),
+      lastSync: webhookSyncTimestamp,
     }] : [],
     evidenceDocuments: [],
     findingsCount: 0,
-    lastAudited: new Date().toISOString(),
+    lastAudited: webhookSyncTimestamp,
   };
 
   prod.completenessScore = calculateProductCompleteness(prod);

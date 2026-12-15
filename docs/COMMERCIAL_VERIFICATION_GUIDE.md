@@ -24,7 +24,7 @@ This guide documents how to prepare, execute, record evidence for, and clean up 
 - **Integration contract & local loopback tests (CI-safe, no external APIs):** `npm run test:contracts`
 - **Local / CI PostgreSQL tests (requires `DATABASE_URL` or `SQL_HOST`):** `npm run test:postgres`
 - **Full CI-safe suite:** `npm test`
-- **Secret-safe runtime config check:** `npm run config:check`
+- **Secret-safe runtime config check:** `npm run config:check` (or `npm run config:check -- --staging` for staging preflight)
 - **Secret-safe commercial readiness check:** `npm run verify:config`
 - **External stage runners (require explicit opt-in & credentials):**
   - Stage 1 (Shopify Dev Store): `npm run verify:shopify`
@@ -182,7 +182,7 @@ All transactional email rendering and SMTP/transport dispatch live in `src/serve
    - Explicitly allowlist the exact staging hostname in `STAGING_ALLOWED_HOSTS` (comma-separated exact DNS hostnames without schemes, ports, paths, or wildcards; e.g. `STAGING_ALLOWED_HOSTS="staging.aixshop.example.com"`). No substring heuristics (such as matching `"staging"` or `"dev"` in a hostname) are used.
    - Local loopback (`http://127.0.0.1` / `localhost`) is rejected in remote mode and permitted only when `STAGING_ALLOW_LOCAL="true"` for isolated local test servers.
    - Production host rejection applies **regardless of `NODE_ENV`**, runs **before** `STAGING_ALLOWED_HOSTS` / `STAGING_ALLOW_LOCAL`, rejects any staging target or allowlist containing a production host (`PRODUCTION_TARGET_REJECTED`), and fails closed on malformed or contradictory configuration.
-   - A staging instance running `NODE_ENV=production` with `APP_URL=https://staging.aixshop.example.com` is accepted when `STAGING_BASE_URL` matches `STAGING_ALLOWED_HOSTS`, is excluded from the production denylist, and a valid explicit production denylist is configured.
+   - A staging instance running `NODE_ENV=production` with `APP_ENV=staging` and `APP_URL=https://staging.aixshop.example.com` is accepted when `STAGING_BASE_URL` matches `STAGING_ALLOWED_HOSTS`, is excluded from the production denylist, and a valid explicit production denylist is configured. Setting `APP_ENV=staging` causes `validateProductionConfig()` and `npm run config:check -- --staging` to enforce test-mode Stripe keys (`sk_test_...`/`rk_test_...`), valid `whsec_...` webhook secret, valid `STRIPE_PRICE_*` IDs (or explicit `BILLING_ENABLED=false`), and strict rejection of `sk_live_...`/`rk_live_...` keys while emitting only secret-safe booleans (`stripePreflight.*`).
 4. Set `STAGING_CONFIRM_NON_PRODUCTION="true"` and configure Shopify Dev Store, Stripe Test Mode (`sk_test_...`), and Real SMTP env vars on both the staging deployment and verification runner.
 5. Never point `STAGING_BASE_URL` at production, include embedded URL credentials (`user:pass@`), use remote `http://`, or supply a live Stripe key (`STAGING_CONFIRM_NON_PRODUCTION=true` and `STAGING_ALLOWED_HOSTS` never bypass the production denylist).
 

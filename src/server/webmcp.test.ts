@@ -147,6 +147,7 @@ function makeProduct(id: string, title: string, sku: string, price: number): Pro
       shopifyHandle: id,
       provenance: 'shopify_graphql_admin_api',
       shopifyUpdatedAt: '2026-04-01T11:30:00.000Z',
+      inventoryLastSync: '2026-04-01T11:30:00.000Z',
       color: 'Charcoal',
       material: 'Merino Knit',
     },

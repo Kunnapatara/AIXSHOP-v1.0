@@ -339,6 +339,7 @@ jobs:
             --network "$CI_NET_NAME" \
             -p 127.0.0.1:8080:8080 \
             -e NODE_ENV=production \
+            -e APP_ENV=staging \
             -e PORT=8080 \
             -e "DATABASE_URL=${CI_DB_URL}" \
             -e DATABASE_SSL=false \

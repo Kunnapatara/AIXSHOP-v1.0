@@ -150,34 +150,130 @@ function resolveCurrency(offer: Offer | undefined, ctx: PublicCatalogSanitizatio
   return raw;
 }
 
-function resolveVariantAvailability(
+export function isAuthoritativeShopifyProduct(product: Product): boolean {
+  const provenance = String(product.attributes?.provenance || '').trim();
+  return (
+    product.sourceClassification === 'shopify_oauth' &&
+    (provenance === 'shopify_graphql_admin_api' ||
+      provenance === 'shopify_webhook' ||
+      product.acquisitionMethod === 'shopify_admin_graphql' ||
+      product.acquisitionMethod === 'shopify_webhook')
+  );
+}
+
+function parseInventoryTimestampMs(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const parsed = Date.parse(raw.trim());
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Resolves ONLY inventory-specific timestamps (`inventoryLastSync` or `inventoryUpdatedAt`).
+ * Never falls back to `shopifyUpdatedAt`, `lastAudited`, or `primaryOffer.lastSync`.
+ */
+function resolveInventoryTimestampMs(
+  product: Product,
+  variant?: Variant
+): number | null {
+  const vAttrs = variant?.attributes;
+  if (
+    vAttrs &&
+    (vAttrs.inventoryLastSync !== undefined || vAttrs.inventoryUpdatedAt !== undefined)
+  ) {
+    if (vAttrs.inventoryLastSync !== undefined) {
+      return parseInventoryTimestampMs(vAttrs.inventoryLastSync);
+    }
+    return parseInventoryTimestampMs(vAttrs.inventoryUpdatedAt);
+  }
+
+  const pAttrs = product.attributes;
+  if (
+    pAttrs &&
+    (pAttrs.inventoryLastSync !== undefined || pAttrs.inventoryUpdatedAt !== undefined)
+  ) {
+    if (pAttrs.inventoryLastSync !== undefined) {
+      return parseInventoryTimestampMs(pAttrs.inventoryLastSync);
+    }
+    return parseInventoryTimestampMs(pAttrs.inventoryUpdatedAt);
+  }
+
+  return null;
+}
+
+function resolveVerifiedVariantAvailability(
+  product: Product,
   variant: Variant | undefined,
-  primaryOffer: Offer | undefined
+  primaryOffer: Offer | undefined,
+  ctx: PublicCatalogSanitizationContext
 ): PublicAvailabilityStatus {
+  if (!isAuthoritativeShopifyProduct(product)) {
+    return 'NOT_VERIFIED';
+  }
+
+  const inventoryLastSyncMs = resolveInventoryTimestampMs(product, variant);
+  if (inventoryLastSyncMs === null) {
+    return 'NOT_VERIFIED';
+  }
+
+  const nowMs = ctx.nowMs ?? Date.now();
+  const maxAgeMs = ctx.priceFreshnessMaxAgeMs ?? WEBMCP_LIMITS.PRICE_FRESHNESS_MAX_AGE_MS;
+  if (nowMs - inventoryLastSyncMs > maxAgeMs) {
+    return 'NOT_VERIFIED';
+  }
+
   if (variant && typeof variant.inventoryCount === 'number' && Number.isFinite(variant.inventoryCount)) {
     return variant.inventoryCount > 0 ? 'in_stock' : 'out_of_stock';
   }
-  if (primaryOffer?.availability) {
+
+  const variantsCount = product.variants?.length || 0;
+  if (
+    (!variant || variantsCount <= 1) &&
+    primaryOffer?.availability &&
+    (['in_stock', 'out_of_stock', 'preorder'] as const).includes(primaryOffer.availability)
+  ) {
     return primaryOffer.availability;
   }
+
   return 'NOT_VERIFIED';
 }
 
-function resolveProductAvailability(product: Product): PublicAvailabilityStatus {
+function resolveVariantAvailability(
+  product: Product,
+  variant: Variant | undefined,
+  primaryOffer: Offer | undefined,
+  ctx: PublicCatalogSanitizationContext
+): PublicAvailabilityStatus {
+  return resolveVerifiedVariantAvailability(product, variant, primaryOffer, ctx);
+}
+
+function resolveProductAvailability(
+  product: Product,
+  ctx: PublicCatalogSanitizationContext
+): PublicAvailabilityStatus {
+  if (!isAuthoritativeShopifyProduct(product)) {
+    return 'NOT_VERIFIED';
+  }
+
   const variants = product.variants || [];
-  const offers = product.offers || [];
-  const hasNumericInventory = variants.some(
-    (v) => typeof v.inventoryCount === 'number' && Number.isFinite(v.inventoryCount)
-  );
-  if (hasNumericInventory) {
-    return variants.some((v) => typeof v.inventoryCount === 'number' && v.inventoryCount > 0)
-      ? 'in_stock'
-      : 'out_of_stock';
+  const primaryOffer = product.offers?.[0];
+
+  if (variants.length > 0) {
+    const statuses = variants.map((v) =>
+      resolveVerifiedVariantAvailability(product, v, primaryOffer, ctx)
+    );
+    if (statuses.some((s) => s === 'in_stock')) {
+      return 'in_stock';
+    }
+    if (statuses.every((s) => s === 'out_of_stock')) {
+      return 'out_of_stock';
+    }
+    if (statuses.every((s) => s === 'preorder')) {
+      return 'preorder';
+    }
+    return 'NOT_VERIFIED';
   }
-  if (offers[0]?.availability) {
-    return offers[0].availability;
-  }
-  return 'NOT_VERIFIED';
+
+  return resolveVerifiedVariantAvailability(product, undefined, primaryOffer, ctx);
 }
 
 function resolveProductPrimaryPrice(product: Product): number | null {
@@ -229,7 +325,7 @@ export function sanitizePublicProductSummary(
     category: stripHtmlAndControlChars(product.category, 120) || null,
     price: resolveProductPrimaryPrice(product),
     currency: resolveCurrency(primaryOffer, ctx),
-    availability: resolveProductAvailability(product),
+    availability: resolveProductAvailability(product, ctx),
     product_url: resolveCanonicalProductUrl(product, ctx),
     image_url: images[0] || null,
   };
@@ -266,7 +362,7 @@ export function sanitizePublicProductDetail(
         title: stripHtmlAndControlChars(v.title, 160) || 'Default Title',
         price: typeof v.price === 'number' && Number.isFinite(v.price) && v.price >= 0 ? v.price : null,
         currency,
-        availability: resolveVariantAvailability(v, primaryOffer),
+        availability: resolveVariantAvailability(product, v, primaryOffer, ctx),
         options: extractPublicVariantOptions(v),
       };
       if (ctx.allowSkuDisclosure) {
@@ -537,12 +633,7 @@ export function executeCheckPriceAvailability(
   const primaryOffer = product.offers?.[0];
 
   const provenance = String(product.attributes?.provenance || '').trim();
-  const isAuthoritativeShopifySource =
-    product.sourceClassification === 'shopify_oauth' &&
-    (provenance === 'shopify_graphql_admin_api' ||
-      provenance === 'shopify_webhook' ||
-      product.acquisitionMethod === 'shopify_admin_graphql' ||
-      product.acquisitionMethod === 'shopify_webhook');
+  const isAuthoritativeShopifySource = isAuthoritativeShopifyProduct(product);
 
   const dataSource: CheckPriceAvailabilityResponse['data_source'] =
     provenance === 'shopify_webhook' || product.acquisitionMethod === 'shopify_webhook'
@@ -554,7 +645,7 @@ export function executeCheckPriceAvailability(
   const nowMs = ctx.nowMs ?? Date.now();
   const maxAgeMs = ctx.priceFreshnessMaxAgeMs ?? WEBMCP_LIMITS.PRICE_FRESHNESS_MAX_AGE_MS;
 
-  // Separate timestamps by provenance domain; never use shopifyUpdatedAt (metadata) to certify price or availability.
+  // Separate timestamps by provenance domain; never use shopifyUpdatedAt (metadata) or offer.lastSync to certify inventory availability.
   const productUpdatedAtMs = isAuthoritativeShopifySource
     ? parseTimestampMs(product.attributes?.shopifyUpdatedAt)
     : null;
@@ -569,14 +660,8 @@ export function executeCheckPriceAvailability(
       : parseTimestampMs(primaryOffer?.lastSync)
     : null;
 
-  const hasExplicitVariantInventoryTs =
-    selectedVariant?.attributes?.inventoryLastSync !== undefined ||
-    selectedVariant?.attributes?.inventoryUpdatedAt !== undefined;
   const availabilityLastSyncMs = isAuthoritativeShopifySource
-    ? hasExplicitVariantInventoryTs
-      ? parseTimestampMs(selectedVariant?.attributes?.inventoryLastSync) ??
-        parseTimestampMs(selectedVariant?.attributes?.inventoryUpdatedAt)
-      : parseTimestampMs(primaryOffer?.lastSync)
+    ? resolveInventoryTimestampMs(product, selectedVariant)
     : null;
 
   const price =
@@ -600,20 +685,19 @@ export function executeCheckPriceAvailability(
     Number.isFinite(selectedVariant.inventoryCount);
 
   const hasOfferAvailabilityFlag = Boolean(
-    primaryOffer?.availability &&
+    (!selectedVariant || (product.variants?.length || 0) <= 1) &&
+      primaryOffer?.availability &&
       (['in_stock', 'out_of_stock', 'preorder'] as const).includes(primaryOffer.availability)
   );
 
   const hasAvailabilityValue = hasVariantInventoryCount || hasOfferAvailabilityFlag;
 
-  const resolvedAvailability: PublicAvailabilityStatus =
-    isAuthoritativeShopifySource && availabilityLastSyncMs !== null && hasAvailabilityValue
-      ? hasVariantInventoryCount
-        ? selectedVariant!.inventoryCount! > 0
-          ? 'in_stock'
-          : 'out_of_stock'
-        : primaryOffer!.availability
-      : 'NOT_VERIFIED';
+  const resolvedAvailability: PublicAvailabilityStatus = resolveVerifiedVariantAvailability(
+    product,
+    selectedVariant,
+    primaryOffer,
+    ctx
+  );
 
   const productMetadataFreshness = classifyTimestampFreshness(
     productUpdatedAtMs,

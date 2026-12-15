@@ -60,6 +60,7 @@ function makeProduct(
       shopifyHandle: id,
       provenance: 'shopify_graphql_admin_api',
       shopifyUpdatedAt: updatedAt,
+      inventoryLastSync: updatedAt,
       color: options.color || 'Navy',
       weight: options.weight || '380 g',
     },

@@ -1,8 +1,10 @@
 import 'dotenv/config';
 import {
   resolveAuthRateLimitFailurePolicy,
+  StripePreflightStatus,
   validateProductionConfig,
   validateShopifyUrlConfig,
+  validateStripeConfigurationForEnvironment,
 } from './productionConfig';
 import { validateStripePriceConfiguration } from '../billing/providerAdapter';
 import { SmtpReadinessReport, validateSmtpConfig, verifySmtpConnection } from '../services/emailService';
@@ -11,6 +13,7 @@ export interface SecretSafeConfigCheckReport {
   valid: boolean;
   strictMode: boolean;
   environment: string;
+  targetEnvironment: string;
   checks: {
     postgresConfigured: boolean;
     appUrlValid: boolean;
@@ -24,6 +27,7 @@ export interface SecretSafeConfigCheckReport {
     devOverridesDisabled: boolean;
     rateLimitPolicyValid: boolean;
   };
+  stripePreflight: StripePreflightStatus;
   missingOrInvalid: string[];
   smtpReadiness: {
     smtp_configuration_valid: boolean;
@@ -47,8 +51,12 @@ export interface SecretSafeConfigCheckReport {
  * Computes a secret-safe configuration report.
  * Strictly returns booleans and validation status names—never emits credential values.
  */
-export function runSecretSafeConfigCheck(options: { strict?: boolean } = {}): SecretSafeConfigCheckReport {
-  const prodValidation = validateProductionConfig();
+export function runSecretSafeConfigCheck(
+  options: { strict?: boolean; targetEnvironment?: 'staging' | 'production' } = {}
+): SecretSafeConfigCheckReport {
+  const prodValidation = validateProductionConfig({
+    targetEnvironment: options.targetEnvironment,
+  });
   const isProd = prodValidation.environment === 'production';
   const strictMode = Boolean(options.strict || isProd);
 
@@ -59,23 +67,24 @@ export function runSecretSafeConfigCheck(options: { strict?: boolean } = {}): Se
   const shopifyUrlsValid = isProd && hasShopifyCredentials ? shopifyUrlCheck.valid : shopifyUrlCheck.valid || !isProd;
 
   const stripePriceCheck = validateStripePriceConfiguration();
-  const smtpCheck = validateSmtpConfig({ isProd });
+  const stripeModeValidation =
+    options.targetEnvironment === 'staging'
+      ? prodValidation.stripePreflight
+      : strictMode && !isProd
+      ? validateStripeConfigurationForEnvironment({ environment: 'production' })
+      : prodValidation.stripePreflight;
+  const smtpCheck = validateSmtpConfig({ isProd: isProd || options.targetEnvironment === 'staging' });
 
   const missingOrInvalid = [...prodValidation.missingOrInvalid];
-  if (strictMode && !isProd) {
+  if (strictMode && !isProd && options.targetEnvironment !== 'staging') {
     if (!prodValidation.checks.postgresConfigured && !missingOrInvalid.some((m) => m.includes('DATABASE_URL'))) {
       missingOrInvalid.push('DATABASE_URL (or SQL_HOST / PGHOST)');
     }
     if (!prodValidation.checks.encryptionKeyValid && !missingOrInvalid.some((m) => m.includes('SHOPIFY_TOKEN_ENCRYPTION_KEY'))) {
       missingOrInvalid.push('SHOPIFY_TOKEN_ENCRYPTION_KEY (64-char hex / 32-byte key required)');
     }
-    if (!process.env.STRIPE_SECRET_KEY?.trim() || !process.env.STRIPE_WEBHOOK_SECRET?.trim()) {
-      if (!missingOrInvalid.some((m) => m.includes('STRIPE_SECRET_KEY'))) {
-        missingOrInvalid.push('STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET');
-      }
-    }
-    if (!stripePriceCheck.valid) {
-      for (const item of stripePriceCheck.missingOrInvalid) {
+    if (!stripeModeValidation.valid) {
+      for (const item of stripeModeValidation.missingOrInvalid) {
         if (!missingOrInvalid.includes(item)) {
           missingOrInvalid.push(item);
         }
@@ -96,16 +105,32 @@ export function runSecretSafeConfigCheck(options: { strict?: boolean } = {}): Se
   const rateLimitPolicy = resolveAuthRateLimitFailurePolicy();
   const reviewerSecret = process.env.AIXSHOP_PLATFORM_REVIEWER_SECRET?.trim() || '';
 
+  const stripePreflight: StripePreflightStatus = {
+    billing_enabled: stripeModeValidation.billing_enabled,
+    stripe_test_key_valid: stripeModeValidation.stripe_test_key_valid,
+    stripe_live_key_detected: stripeModeValidation.stripe_live_key_detected,
+    stripe_webhook_secret_valid: stripeModeValidation.stripe_webhook_secret_valid,
+    stripe_price_configuration_valid: stripeModeValidation.stripe_price_configuration_valid,
+    stripe_environment_compatible: stripeModeValidation.stripe_environment_compatible,
+  };
+
   return {
     valid: strictMode ? missingOrInvalid.length === 0 : prodValidation.valid,
     strictMode,
     environment: prodValidation.environment,
+    targetEnvironment: prodValidation.targetEnvironment,
     checks: {
       ...prodValidation.checks,
-      stripePriceIdsValid: strictMode ? stripePriceCheck.valid : prodValidation.checks.stripePriceIdsValid,
+      billingConfigValid: strictMode ? stripeModeValidation.valid : prodValidation.checks.billingConfigValid,
+      stripePriceIdsValid: strictMode
+        ? stripePreflight.billing_enabled
+          ? stripePriceCheck.valid
+          : true
+        : prodValidation.checks.stripePriceIdsValid,
       smtpConfigValid: strictMode ? smtpCheck.valid : prodValidation.checks.smtpConfigValid,
       shopifyUrlsValid,
     },
+    stripePreflight,
     missingOrInvalid,
     smtpReadiness: {
       smtp_configuration_valid: smtpCheck.valid,
@@ -116,7 +141,9 @@ export function runSecretSafeConfigCheck(options: { strict?: boolean } = {}): Se
     },
     optionalIntegrations: {
       stripeConfigured: Boolean(
-        process.env.STRIPE_SECRET_KEY?.trim() && process.env.STRIPE_WEBHOOK_SECRET?.trim()
+        stripeModeValidation.billing_enabled &&
+          (stripeModeValidation.stripe_test_key_valid || stripeModeValidation.stripe_live_key_detected) &&
+          stripeModeValidation.stripe_webhook_secret_valid
       ),
       stripePriceIdsConfigured: stripePriceCheck.valid,
       shopifyAppConfigured: Boolean(
@@ -151,6 +178,7 @@ export interface StagingPreflightReport {
   ready: boolean;
   mode: 'staging';
   configReport: SecretSafeConfigCheckReport;
+  stripePreflight: StripePreflightStatus;
   stagingGuards: {
     stripeTestModeOnly: boolean;
     stagingHttpsAppUrl: boolean;
@@ -173,20 +201,25 @@ function normalizeHostname(rawUrlOrHost: string): string | null {
 }
 
 /**
- * Secret-safe staging preflight check: reports missing/invalid staging env var names
- * and rejects live Stripe keys (`sk_live_`) or production host collisions. Never logs secret values.
+ * Secret-safe staging preflight check: reports missing/invalid staging env var names,
+ * validates Stripe test key / webhook secret / Price IDs (or billing-disabled posture),
+ * and rejects live Stripe keys (`sk_live_`/`rk_live_`) or production host collisions.
+ * Never logs or emits credential values.
  */
 export function runStagingPreflightCheck(): StagingPreflightReport {
-  const configReport = runSecretSafeConfigCheck({ strict: true });
+  const configReport = runSecretSafeConfigCheck({ strict: true, targetEnvironment: 'staging' });
+  const stripePreflight = configReport.stripePreflight;
 
   const appUrlRaw = process.env.APP_URL?.trim() || '';
   const appHost = normalizeHostname(appUrlRaw);
   const stagingHttpsAppUrl = Boolean(appUrlRaw.startsWith('https://') && appHost);
 
-  const stripeKeyRaw = process.env.STRIPE_SECRET_KEY?.trim() || '';
-  const stripeTestModeOnly = Boolean(
-    stripeKeyRaw && !stripeKeyRaw.startsWith('sk_live_') && !stripeKeyRaw.startsWith('rk_live_')
-  );
+  const stripeTestModeOnly = stripePreflight.billing_enabled
+    ? stripePreflight.stripe_test_key_valid &&
+      !stripePreflight.stripe_live_key_detected &&
+      stripePreflight.stripe_environment_compatible
+    : !stripePreflight.stripe_live_key_detected &&
+      stripePreflight.stripe_environment_compatible;
 
   const prodDenylistHosts = new Set<string>();
   const rawProdHosts = process.env.PRODUCTION_HOSTS?.trim() || '';
@@ -205,13 +238,6 @@ export function runStagingPreflightCheck(): StagingPreflightReport {
   const appUrlExcludedFromProductionDenylist = !appHost || !prodDenylistHosts.has(appHost);
 
   const blockingIssues = [...configReport.missingOrInvalid];
-  if (!stripeKeyRaw) {
-    if (!blockingIssues.some((m) => m.includes('STRIPE_SECRET_KEY'))) {
-      blockingIssues.push('STRIPE_SECRET_KEY (sk_test_... required for staging)');
-    }
-  } else if (!stripeTestModeOnly) {
-    blockingIssues.push('STRIPE_SECRET_KEY uses a live Stripe key (`sk_live_` / `rk_live_`), which is forbidden in staging');
-  }
 
   if (!productionDenylistConfigured) {
     blockingIssues.push('PRODUCTION_HOSTS or PRODUCTION_APP_URL (explicit production denylist required for staging safety)');
@@ -235,6 +261,7 @@ export function runStagingPreflightCheck(): StagingPreflightReport {
   return {
     ready:
       configReport.valid &&
+      stripePreflight.stripe_environment_compatible &&
       stripeTestModeOnly &&
       stagingHttpsAppUrl &&
       productionDenylistConfigured &&
@@ -242,6 +269,7 @@ export function runStagingPreflightCheck(): StagingPreflightReport {
       blockingIssues.length === 0,
     mode: 'staging',
     configReport,
+    stripePreflight,
     stagingGuards: {
       stripeTestModeOnly,
       stagingHttpsAppUrl,
