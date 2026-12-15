@@ -1880,6 +1880,17 @@ export class MemoryRepository implements DatabaseRepository {
     return null;
   }
 
+  async listShopifyConnectionsByShop(shopDomain: string): Promise<import('../shopify/types').ShopifyConnectionRecord[]> {
+    const normShop = shopDomain.trim().toLowerCase();
+    const matches: import('../shopify/types').ShopifyConnectionRecord[] = [];
+    for (const conn of this.shopifyConnections.values()) {
+      if (conn.shopDomain.toLowerCase() === normShop) {
+        matches.push(JSON.parse(JSON.stringify(conn)));
+      }
+    }
+    return matches;
+  }
+
   async saveShopifyConnection(conn: import('../shopify/types').ShopifyConnectionRecord): Promise<import('../shopify/types').ShopifyConnectionRecord> {
     const copy = JSON.parse(JSON.stringify(conn));
     copy.updatedAt = new Date().toISOString();

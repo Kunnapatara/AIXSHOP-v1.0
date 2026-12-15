@@ -1,0 +1,16 @@
+{
+  "blocks": {
+    "webmcp_tools": {
+      "name": "AIXSHOP WebMCP Storefront Tools",
+      "settings": {
+        "enabled": {
+          "label": "Enable read-only WebMCP storefront tools"
+        },
+        "aixshop_api_url": {
+          "label": "AIXSHOP Public API Base URL",
+          "info": "HTTPS base URL of your AIXSHOP service (found in AIXSHOP Settings -> Integrations -> WebMCP)."
+        }
+      }
+    }
+  }
+}

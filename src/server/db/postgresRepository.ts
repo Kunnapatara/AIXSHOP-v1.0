@@ -3744,6 +3744,27 @@ export class PostgresRepository implements DatabaseRepository {
     return this.mapShopifyConnectionRow(res.rows[0]);
   }
 
+  async listShopifyConnectionsByShop(shopDomain: string): Promise<import('../shopify/types').ShopifyConnectionRecord[]> {
+    const normShop = shopDomain.trim().toLowerCase();
+    const res = await this.query(
+      `SELECT
+        id, workspace_id AS "workspaceId", shop_domain AS "shopDomain",
+        access_token_encrypted AS "accessTokenEncrypted", refresh_token_encrypted AS "refreshTokenEncrypted",
+        token_expires_at AS "tokenExpiresAt", refresh_token_expires_at AS "refreshTokenExpiresAt",
+        last_refreshed_at AS "lastRefreshedAt", webhook_subscriptions_json AS "webhookSubscriptions",
+        webhook_last_verified_at AS "webhookLastVerifiedAt",
+        webhook_verification_status AS "webhookVerificationStatus",
+        webhook_verification_details AS "webhookVerificationDetails",
+        granted_scopes AS "grantedScopes", key_version AS "keyVersion", status, installed_at AS "installedAt",
+        last_verified_at AS "lastVerifiedAt", created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM shopify_connections
+       WHERE LOWER(shop_domain) = $1`,
+      [normShop]
+    );
+
+    return res.rows.map((row) => this.mapShopifyConnectionRow(row));
+  }
+
   async saveShopifyConnection(conn: import('../shopify/types').ShopifyConnectionRecord): Promise<import('../shopify/types').ShopifyConnectionRecord> {
     await this.query(
       `INSERT INTO shopify_connections (

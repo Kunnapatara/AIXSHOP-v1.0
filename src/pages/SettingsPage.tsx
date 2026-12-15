@@ -48,6 +48,7 @@ import {
   DemoOverwriteProtectionEvaluation,
 } from '../domain/catalog/demoMigrationProtection';
 import { StorefrontStructuredDataPanel } from '../components/settings/StorefrontStructuredDataPanel';
+import { StorefrontWebMcpPanel } from '../components/settings/StorefrontWebMcpPanel';
 
 export interface DemoCatalogMigrationSectionProps {
   isAuthenticated: boolean;
@@ -1778,6 +1779,13 @@ export const SettingsPage: React.FC<{ initialTab?: SettingsTabId }> = ({ initial
           </div>
 
           <StorefrontStructuredDataPanel
+            isAuthenticated={isAuthenticated}
+            workspaceRole={activeWorkspace?.role}
+            shopifyStatus={shopifyStatus}
+            addToast={addToast}
+          />
+
+          <StorefrontWebMcpPanel
             isAuthenticated={isAuthenticated}
             workspaceRole={activeWorkspace?.role}
             shopifyStatus={shopifyStatus}

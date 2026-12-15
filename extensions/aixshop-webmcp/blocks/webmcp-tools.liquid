@@ -1,0 +1,35 @@
+{%- if block.settings.enabled -%}
+  {%- assign _aixshop_api_base = block.settings.aixshop_api_url | strip -%}
+  {%- if _aixshop_api_base != blank and shop.permanent_domain != blank -%}
+    <div
+      id="aixshop-webmcp-config"
+      hidden
+      data-shop-domain="{{ shop.permanent_domain | escape }}"
+      data-api-base="{{ _aixshop_api_base | escape }}"
+      data-currency="{{ cart.currency.iso_code | default: shop.currency | escape }}"
+      data-locale="{{ request.locale.iso_code | escape }}"
+    ></div>
+    <script id="aixshop-webmcp-script" src="{{ 'aixshop-webmcp.js' | asset_url }}" defer></script>
+  {%- endif -%}
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "t:blocks.webmcp_tools.name",
+  "target": "body",
+  "settings": [
+    {
+      "type": "checkbox",
+      "id": "enabled",
+      "label": "t:blocks.webmcp_tools.settings.enabled.label",
+      "default": true
+    },
+    {
+      "type": "text",
+      "id": "aixshop_api_url",
+      "label": "t:blocks.webmcp_tools.settings.aixshop_api_url.label",
+      "info": "t:blocks.webmcp_tools.settings.aixshop_api_url.info"
+    }
+  ]
+}
+{% endschema %}

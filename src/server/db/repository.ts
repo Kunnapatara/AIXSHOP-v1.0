@@ -519,6 +519,7 @@ export interface DatabaseRepository {
   // Workstream C: Shopify Integration
   getShopifyConnection(workspaceId: string): Promise<import('../shopify/types').ShopifyConnectionRecord | null>;
   getShopifyConnectionByShop(shopDomain: string): Promise<import('../shopify/types').ShopifyConnectionRecord | null>;
+  listShopifyConnectionsByShop(shopDomain: string): Promise<import('../shopify/types').ShopifyConnectionRecord[]>;
   saveShopifyConnection(conn: import('../shopify/types').ShopifyConnectionRecord): Promise<import('../shopify/types').ShopifyConnectionRecord>;
   deleteShopifyConnection(workspaceId: string): Promise<void>;
   saveShopifyOAuthState(state: { id: string; workspaceId: string; shopDomain: string; expiresAt: string }): Promise<void>;

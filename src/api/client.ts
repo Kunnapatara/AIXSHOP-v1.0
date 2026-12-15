@@ -853,6 +853,20 @@ class ApiClient {
       body: JSON.stringify({ csvContent, filename }),
     });
   }
+
+  async getWebMcpStatus(): Promise<{ success: boolean } & import('../domain/webmcp/types').WebMcpStatusResponse> {
+    return this.request('/api/webmcp/status');
+  }
+
+  async updateWebMcpSettings(input: {
+    enabled?: boolean;
+    allowSkuDisclosure?: boolean;
+  }): Promise<{ success: boolean } & import('../domain/webmcp/types').WebMcpStatusResponse> {
+    return this.request('/api/webmcp/settings', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  }
 }
 
 export interface ShopifyStatusResponse {
