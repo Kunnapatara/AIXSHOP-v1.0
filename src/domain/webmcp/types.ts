@@ -76,6 +76,20 @@ export interface GetProductDetailsResponse {
   product: PublicProductDetail;
 }
 
+export type DataFreshnessStatus = 'FRESH' | 'STALE' | 'UNVERIFIED';
+
+export interface CheckPriceAvailabilityFreshness {
+  authoritative_shopify_source: boolean;
+  product_metadata: DataFreshnessStatus;
+  price: DataFreshnessStatus;
+  availability: DataFreshnessStatus;
+  timestamps: {
+    product_updated_at: string | null;
+    price_last_sync: string | null;
+    availability_last_sync: string | null;
+  };
+}
+
 export interface CheckPriceAvailabilityResponse {
   tool: 'check_price_availability';
   product_id: string;
@@ -89,6 +103,7 @@ export interface CheckPriceAvailabilityResponse {
   last_updated_at: string | null;
   data_source: 'aixshop_shopify_admin_sync' | 'aixshop_shopify_webhook' | 'unverified';
   reliability_note: string;
+  freshness?: CheckPriceAvailabilityFreshness;
 }
 
 export interface PublicComparedProduct {

@@ -233,7 +233,7 @@ This table strictly separates **Code & Local Automated Checks**, **GitHub Action
 | **GitHub Actions CI (`Run #85`, commit `d3ca607e...`)** | Typecheck, unit/integration suite, PostgreSQL 16 integration, Playwright UI tests, Docker container smoke build | `.github/workflows/ci.yml` (`4/4` jobs passed) | **PASS (CI — no live Shopify store)** |
 | **Shopify OAuth & Env Readiness** | Real staging HTTPS URL + approved Partner App (`SHOPIFY_API_KEY`, `SHOPIFY_API_SECRET`, `SHOPIFY_TOKEN_ENCRYPTION_KEY`) | `npm run config:check` / `npm run verify:config` | **NOT READY (BLOCKED)** — requires real staging HTTPS URL and Partner App credentials |
 | **Live Shopify Dev Store & Theme Editor Validation** | Partner App linking (`shopify app config link`), `shopify app deploy`, live OAuth install, manual App Embed activation/save, live `<script id="aixshop-product-schema">` verification, and removal confirmation on a real Dev Store | Shopify CLI + Dev Store Admin & Theme Editor | **NOT RUN (BLOCKED)** — requires Shopify CLI, real staging URL, evaluated Partner App credentials, and Development Store |
-| **Live PostgreSQL Production DB** | Cloud SQL instance (Migrations `001..021`) | `DATABASE_URL` provisioned + `npm run db:status` | **BLOCKED — AWAITING ENVIRONMENT CREDENTIALS** |
+| **Live PostgreSQL Production DB** | Cloud SQL instance (Migrations `001..022`) | `DATABASE_URL` provisioned + `npm run db:status` | **BLOCKED — AWAITING ENVIRONMENT CREDENTIALS** |
 
 ---
 
@@ -241,7 +241,7 @@ This table strictly separates **Code & Local Automated Checks**, **GitHub Action
 
 ### Pre-Deployment Preflight Gate
 1. Run `npm run config:check -- --strict` in the target Staging/Production environment to verify without logging secret values that `DATABASE_URL`, `APP_URL`, `SHOPIFY_TOKEN_ENCRYPTION_KEY`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `SHOPIFY_*` URLs, `TRUST_PROXY`, and `AUTH_RATE_LIMIT_FAILURE_MODE` are valid.
-2. Execute forward-only PostgreSQL migrations (`001..021`) before shifting traffic:
+2. Execute forward-only PostgreSQL migrations (`001..022`) before shifting traffic:
    ```bash
    npm run db:migrate
    npm run db:status
@@ -256,10 +256,10 @@ This table strictly separates **Code & Local Automated Checks**, **GitHub Action
 
 ### Health & Readiness Probes
 - **Liveness**: `GET /api/health/live` -> `200 OK` (Node event loop responsive).
-- **Readiness**: `GET /api/health/ready` -> `200 OK` only when PostgreSQL connectivity passes, migrations `001..021` schema checks pass, and `validateProductionConfig().valid` is `true` in production (`503` otherwise).
+- **Readiness**: `GET /api/health/ready` -> `200 OK` only when PostgreSQL connectivity passes, migrations `001..022` schema checks pass, and `validateProductionConfig().valid` is `true` in production (`503` otherwise).
 
 ### Safe Rollback Procedure
-1. Migrations `001..021` are strictly **forward-only** (additive columns/tables and constraint hardening). Never drop tables, delete `schema_migrations` entries, or reset databases on rollback.
+1. Migrations `001..022` are strictly **forward-only** (additive columns/tables and constraint hardening). Never drop tables, delete `schema_migrations` entries, or reset databases on rollback.
 2. To roll back an application release cleanly:
    - Shift load balancer / Cloud Run revision traffic back to the prior known-good container digest while preserving the forward-migrated database schema.
    - Do **not** replay modified SQL migration files; `npm run db:status` verifies SHA-256 checksums and fails closed on drift.

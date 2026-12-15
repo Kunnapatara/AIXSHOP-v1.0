@@ -147,6 +147,112 @@ export async function runSecretSafeConfigCheckWithSmtpProbe(
   };
 }
 
+export interface StagingPreflightReport {
+  ready: boolean;
+  mode: 'staging';
+  configReport: SecretSafeConfigCheckReport;
+  stagingGuards: {
+    stripeTestModeOnly: boolean;
+    stagingHttpsAppUrl: boolean;
+    productionDenylistConfigured: boolean;
+    appUrlExcludedFromProductionDenylist: boolean;
+  };
+  missingEnvVars: string[];
+  blockingIssues: string[];
+}
+
+function normalizeHostname(rawUrlOrHost: string): string | null {
+  const trimmed = rawUrlOrHost.trim().toLowerCase();
+  if (!trimmed) return null;
+  try {
+    const parsed = trimmed.includes('://') ? new URL(trimmed) : new URL(`https://${trimmed}`);
+    return parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Secret-safe staging preflight check: reports missing/invalid staging env var names
+ * and rejects live Stripe keys (`sk_live_`) or production host collisions. Never logs secret values.
+ */
+export function runStagingPreflightCheck(): StagingPreflightReport {
+  const configReport = runSecretSafeConfigCheck({ strict: true });
+
+  const appUrlRaw = process.env.APP_URL?.trim() || '';
+  const appHost = normalizeHostname(appUrlRaw);
+  const stagingHttpsAppUrl = Boolean(appUrlRaw.startsWith('https://') && appHost);
+
+  const stripeKeyRaw = process.env.STRIPE_SECRET_KEY?.trim() || '';
+  const stripeTestModeOnly = Boolean(
+    stripeKeyRaw && !stripeKeyRaw.startsWith('sk_live_') && !stripeKeyRaw.startsWith('rk_live_')
+  );
+
+  const prodDenylistHosts = new Set<string>();
+  const rawProdHosts = process.env.PRODUCTION_HOSTS?.trim() || '';
+  for (const part of rawProdHosts.split(',')) {
+    const host = normalizeHostname(part);
+    if (host) prodDenylistHosts.add(host);
+  }
+  const prodAppHost = process.env.PRODUCTION_APP_URL?.trim()
+    ? normalizeHostname(process.env.PRODUCTION_APP_URL.trim())
+    : null;
+  if (prodAppHost) {
+    prodDenylistHosts.add(prodAppHost);
+  }
+
+  const productionDenylistConfigured = prodDenylistHosts.size > 0;
+  const appUrlExcludedFromProductionDenylist = !appHost || !prodDenylistHosts.has(appHost);
+
+  const blockingIssues = [...configReport.missingOrInvalid];
+  if (!stripeKeyRaw) {
+    if (!blockingIssues.some((m) => m.includes('STRIPE_SECRET_KEY'))) {
+      blockingIssues.push('STRIPE_SECRET_KEY (sk_test_... required for staging)');
+    }
+  } else if (!stripeTestModeOnly) {
+    blockingIssues.push('STRIPE_SECRET_KEY uses a live Stripe key (`sk_live_` / `rk_live_`), which is forbidden in staging');
+  }
+
+  if (!productionDenylistConfigured) {
+    blockingIssues.push('PRODUCTION_HOSTS or PRODUCTION_APP_URL (explicit production denylist required for staging safety)');
+  } else if (!appUrlExcludedFromProductionDenylist) {
+    blockingIssues.push('APP_URL matches PRODUCTION_HOSTS / PRODUCTION_APP_URL (staging must never target production hostnames)');
+  }
+
+  if (!stagingHttpsAppUrl && !blockingIssues.some((m) => m.includes('APP_URL'))) {
+    blockingIssues.push('APP_URL (https:// staging URL required)');
+  }
+
+  const missingEnvVars = Array.from(
+    new Set(
+      blockingIssues.map((issue) => {
+        const match = issue.match(/^([A-Z][A-Z0-9_]+(?:\s*\/\s*[A-Z0-9_]+)*)/);
+        return match ? match[1] : issue;
+      })
+    )
+  );
+
+  return {
+    ready:
+      configReport.valid &&
+      stripeTestModeOnly &&
+      stagingHttpsAppUrl &&
+      productionDenylistConfigured &&
+      appUrlExcludedFromProductionDenylist &&
+      blockingIssues.length === 0,
+    mode: 'staging',
+    configReport,
+    stagingGuards: {
+      stripeTestModeOnly,
+      stagingHttpsAppUrl,
+      productionDenylistConfigured,
+      appUrlExcludedFromProductionDenylist,
+    },
+    missingEnvVars,
+    blockingIssues,
+  };
+}
+
 const isDirectExecution =
   typeof process !== 'undefined' &&
   Array.isArray(process.argv) &&
@@ -154,8 +260,15 @@ const isDirectExecution =
 
 if (isDirectExecution) {
   const strict = process.argv.includes('--strict');
+  const staging = process.argv.includes('--staging');
   const probeSmtp = process.argv.includes('--verify-smtp');
-  if (probeSmtp) {
+  if (staging) {
+    const report = runStagingPreflightCheck();
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.ready) {
+      process.exitCode = 1;
+    }
+  } else if (probeSmtp) {
     runSecretSafeConfigCheckWithSmtpProbe({ strict })
       .then((report) => {
         console.log(JSON.stringify(report, null, 2));

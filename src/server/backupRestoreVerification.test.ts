@@ -256,7 +256,7 @@ printf 'PGDMP_SYNTHETIC_ARCHIVE_FOR_HASH_TEST\\n' > "$FILE_ARG"
       );
     });
 
-    test('restore-verify-postgres.sh fails non-zero when pg_restore fails or when migration 021 assertion rejects missing migrations', () => {
+    test('restore-verify-postgres.sh fails non-zero when pg_restore fails or when migration 022 assertion rejects missing migrations', () => {
       const binDir = path.join(tmpDir, 'bin');
       fs.mkdirSync(binDir);
 
@@ -283,7 +283,7 @@ printf 'PGDMP_SYNTHETIC_ARCHIVE_FOR_HASH_TEST\\n' > "$FILE_ARG"
       });
       assert.notEqual(failRestore.status, 0);
 
-      // Case B: pg_restore succeeds, psql shim enforces the piped DO $$ migration 021 guard on simulated incomplete schema_migrations
+      // Case B: pg_restore succeeds, psql shim enforces the piped DO $$ migration 022 guard on simulated incomplete schema_migrations
       createExecutable(path.join(binDir, 'pg_restore'), '#!/usr/bin/env bash\nexit 0\n');
       const capturedSqlPath = path.join(tmpDir, 'captured_sql.sql');
       createExecutable(
@@ -292,9 +292,9 @@ printf 'PGDMP_SYNTHETIC_ARCHIVE_FOR_HASH_TEST\\n' > "$FILE_ARG"
 set -euo pipefail
 SQL_INPUT="$(cat)"
 printf '%s' "$SQL_INPUT" > "${capturedSqlPath}"
-if [ "\${SIMULATE_MISSING_021:-false}" = "true" ]; then
+if [ "\${SIMULATE_MISSING_022:-false}" = "true" ]; then
   if printf '%s' "$SQL_INPUT" | grep -q 'RAISE EXCEPTION'; then
-    echo "ERROR: Restore verification failed: expected >= 21 migrations including 021_email_verification_and_compliance_events.sql" >&2
+    echo "ERROR: Restore verification failed: expected >= 22 migrations including 022_ai_commerce_intelligence_and_domain_verification.sql" >&2
     exit 3
   fi
 fi
@@ -307,12 +307,12 @@ exit 0
           PATH: `${binDir}:/usr/bin:/bin`,
           CONFIRM_SCRATCH_RESTORE: 'true',
           SCRATCH_DATABASE_URL: 'postgresql://u:p@localhost:5432/aixshop_scratch_test',
-          SIMULATE_MISSING_021: 'true',
+          SIMULATE_MISSING_022: 'true',
         },
         encoding: 'utf8',
       });
       assert.equal(missingMig.status, 3);
-      assert.match(missingMig.stderr, /021_email_verification_and_compliance_events\.sql/);
+      assert.match(missingMig.stderr, /022_ai_commerce_intelligence_and_domain_verification\.sql/);
 
       // Case C: Scratch drill succeeds when all checks pass and verifies SQL contains DO $$ assertion
       const okRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
@@ -320,15 +320,15 @@ exit 0
           PATH: `${binDir}:/usr/bin:/bin`,
           CONFIRM_SCRATCH_RESTORE: 'true',
           SCRATCH_DATABASE_URL: 'postgresql://u:p@localhost:5432/aixshop_scratch_test',
-          SIMULATE_MISSING_021: 'false',
+          SIMULATE_MISSING_022: 'false',
         },
         encoding: 'utf8',
       });
       assert.equal(okRes.status, 0, okRes.stderr);
       assert.match(okRes.stdout, /Scratch restore verification PASSED/);
       const sentSql = fs.readFileSync(capturedSqlPath, 'utf8');
-      assert.match(sentSql, /v_migration_count < 21 OR NOT v_has_latest/);
-      assert.match(sentSql, /021_email_verification_and_compliance_events\.sql/);
+      assert.match(sentSql, /v_migration_count < 22 OR NOT v_has_latest/);
+      assert.match(sentSql, /022_ai_commerce_intelligence_and_domain_verification\.sql/);
     });
 
     test('backup-postgres.sh passes sanitized URI without password to pg_dump, creates 0600 PGPASSFILE without PGPASSWORD, and deletes PGPASSFILE after success', () => {
@@ -818,17 +818,18 @@ printf 'OK\\n' > "$FILE_ARG"
   });
 
   describe('2. Offline migration compatibility & integrity verification (migrate.ts)', () => {
-    test('default migrations directory contains sequential 001..021 SQL files', () => {
+    test('default migrations directory contains sequential 001..022 SQL files', () => {
       const migrationsDir = getDefaultMigrationsDir();
       const files = fs
         .readdirSync(migrationsDir)
         .filter((f) => f.endsWith('.sql'))
         .sort();
 
-      assert.ok(files.length >= 21, `Expected >= 21 migrations, found ${files.length}`);
+      assert.ok(files.length >= 22, `Expected >= 22 migrations, found ${files.length}`);
       assert.ok(files[0].startsWith('001_'));
       assert.ok(files.includes('021_email_verification_and_compliance_events.sql'));
-      for (let i = 0; i < 21; i++) {
+      assert.ok(files.includes('022_ai_commerce_intelligence_and_domain_verification.sql'));
+      for (let i = 0; i < 22; i++) {
         const prefix = String(i + 1).padStart(3, '0') + '_';
         assert.ok(
           files[i].startsWith(prefix),

@@ -397,6 +397,9 @@ describe('Isolated Browser WebMCP Integration Suite (Mock Harness + Unsupported 
               }, 20);
             });
           },
+          unregisterTool(name: string) {
+            toolRegistry.delete(name);
+          },
           waitForToolsUntil(promise: Promise<unknown>) {
             waitUntilCalls += 1;
             lastWaitPromise = promise;
@@ -518,14 +521,34 @@ describe('Isolated Browser WebMCP Integration Suite (Mock Harness + Unsupported 
     assert.equal(execResults.cancelledSearch.status, 'ABORTED');
     assert.equal(execResults.cancelledSearch.code, 'REQUEST_ABORTED');
 
-    // 4. Lifecycle Cleanup (`pagehide`) unregisters tools via AbortSignal
-    const afterPagehide = await page.evaluate(() => {
+    // 4. Disallowed tool invocation rejects + Lifecycle Cleanup (`pagehide`) unregisters tools via AbortSignal & unregisterTool
+    const afterPagehide = await page.evaluate(async () => {
+      const harness = (window as any).__webmcpHarness;
+      let disallowedErr = '';
+      try {
+        await harness.invokeTool('update_inventory', { product_id: 'summit-parka' });
+      } catch (err: any) {
+        disallowedErr = err?.message || String(err);
+      }
+
       window.dispatchEvent(new Event('pagehide'));
+
+      let postCleanupErr = '';
+      try {
+        await harness.invokeTool('search_products', { query: 'Parka' });
+      } catch (err: any) {
+        postCleanupErr = err?.message || String(err);
+      }
+
       return {
-        toolsRemaining: (window as any).__webmcpHarness.listTools().length,
+        disallowedErr,
+        postCleanupErr,
+        toolsRemaining: harness.listTools().length,
         state: (window as any).module.exports.getRegistrationState().state,
       };
     });
+    assert.match(afterPagehide.disallowedErr, /is not registered/i);
+    assert.match(afterPagehide.postCleanupErr, /is not registered/i);
     assert.equal(afterPagehide.toolsRemaining, 0);
     assert.equal(afterPagehide.state, 'idle');
 

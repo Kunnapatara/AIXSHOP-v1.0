@@ -561,15 +561,15 @@ DECLARE
 BEGIN
   SELECT COUNT(*) INTO v_migration_count FROM schema_migrations;
   SELECT EXISTS (
-    SELECT 1 FROM schema_migrations WHERE id = '021_email_verification_and_compliance_events.sql'
+    SELECT 1 FROM schema_migrations WHERE id = '022_ai_commerce_intelligence_and_domain_verification.sql'
   ) INTO v_has_latest;
 
-  IF v_migration_count < 21 OR NOT v_has_latest THEN
-    RAISE EXCEPTION 'Restore verification failed: expected >= 21 migrations including 021_email_verification_and_compliance_events.sql (found count=%, has_021=%).', v_migration_count, v_has_latest;
+  IF v_migration_count < 22 OR NOT v_has_latest THEN
+    RAISE EXCEPTION 'Restore verification failed: expected >= 22 migrations including 022_ai_commerce_intelligence_and_domain_verification.sql (found count=%, has_022=%).', v_migration_count, v_has_latest;
   END IF;
 END $$;
 SELECT COUNT(*) AS migration_count FROM schema_migrations;
-SELECT id FROM schema_migrations WHERE id = '021_email_verification_and_compliance_events.sql';
+SELECT id FROM schema_migrations WHERE id = '022_ai_commerce_intelligence_and_domain_verification.sql';
 SELECT
   (SELECT COUNT(*) FROM workspaces) AS workspaces_count,
   (SELECT COUNT(*) FROM stores) AS stores_count,
@@ -577,7 +577,11 @@ SELECT
   (SELECT COUNT(*) FROM billing_email_deliveries) AS billing_email_deliveries_count,
   (SELECT COUNT(*) FROM email_verification_tokens) AS email_verification_tokens_count,
   (SELECT COUNT(*) FROM shopify_compliance_events) AS shopify_compliance_events_count,
-  (SELECT COUNT(*) FROM shopify_connections) AS shopify_connections_count;
+  (SELECT COUNT(*) FROM shopify_connections) AS shopify_connections_count,
+  (SELECT COUNT(*) FROM domain_verification_challenges) AS domain_verification_challenges_count,
+  (SELECT COUNT(*) FROM store_knowledge_profiles) AS store_knowledge_profiles_count,
+  (SELECT COUNT(*) FROM product_intelligence_snapshots) AS product_intelligence_snapshots_count,
+  (SELECT COUNT(*) FROM feed_platform_statuses) AS feed_platform_statuses_count;
 SQL
 
 echo "[AIXSHOP Restore Verify] Scratch restore verification PASSED."

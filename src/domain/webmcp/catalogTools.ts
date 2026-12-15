@@ -1,7 +1,9 @@
 import { Offer, Product, Variant } from '../../types';
 import {
+  CheckPriceAvailabilityFreshness,
   CheckPriceAvailabilityResponse,
   CompareProductsResponse,
+  DataFreshnessStatus,
   GetProductDetailsResponse,
   PublicAvailabilityStatus,
   PublicComparedProduct,
@@ -494,6 +496,18 @@ function parseTimestampMs(raw: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function classifyTimestampFreshness(
+  timestampMs: number | null,
+  hasEvidence: boolean,
+  nowMs: number,
+  maxAgeMs: number
+): DataFreshnessStatus {
+  if (!hasEvidence || timestampMs === null) {
+    return 'UNVERIFIED';
+  }
+  return nowMs - timestampMs <= maxAgeMs ? 'FRESH' : 'STALE';
+}
+
 export function executeCheckPriceAvailability(
   catalogProducts: Product[],
   rawProductRef: unknown,
@@ -537,61 +551,140 @@ export function executeCheckPriceAvailability(
       ? 'aixshop_shopify_admin_sync'
       : 'unverified';
 
-  const shopifySyncTimestamps = isAuthoritativeShopifySource
-    ? [
-        parseTimestampMs(product.attributes?.shopifyUpdatedAt),
-        parseTimestampMs(primaryOffer?.lastSync),
-      ].filter((t): t is number => t !== null)
-    : [];
-  const latestTimestampMs =
-    shopifySyncTimestamps.length > 0 ? Math.max(...shopifySyncTimestamps) : null;
-  const lastUpdatedAt = latestTimestampMs !== null ? new Date(latestTimestampMs).toISOString() : null;
+  const nowMs = ctx.nowMs ?? Date.now();
+  const maxAgeMs = ctx.priceFreshnessMaxAgeMs ?? WEBMCP_LIMITS.PRICE_FRESHNESS_MAX_AGE_MS;
+
+  // Separate timestamps by provenance domain; never use shopifyUpdatedAt (metadata) to certify price or availability.
+  const productUpdatedAtMs = isAuthoritativeShopifySource
+    ? parseTimestampMs(product.attributes?.shopifyUpdatedAt)
+    : null;
+
+  const hasExplicitVariantPriceTs =
+    selectedVariant?.attributes?.priceLastSync !== undefined ||
+    selectedVariant?.attributes?.priceUpdatedAt !== undefined;
+  const priceLastSyncMs = isAuthoritativeShopifySource
+    ? hasExplicitVariantPriceTs
+      ? parseTimestampMs(selectedVariant?.attributes?.priceLastSync) ??
+        parseTimestampMs(selectedVariant?.attributes?.priceUpdatedAt)
+      : parseTimestampMs(primaryOffer?.lastSync)
+    : null;
+
+  const hasExplicitVariantInventoryTs =
+    selectedVariant?.attributes?.inventoryLastSync !== undefined ||
+    selectedVariant?.attributes?.inventoryUpdatedAt !== undefined;
+  const availabilityLastSyncMs = isAuthoritativeShopifySource
+    ? hasExplicitVariantInventoryTs
+      ? parseTimestampMs(selectedVariant?.attributes?.inventoryLastSync) ??
+        parseTimestampMs(selectedVariant?.attributes?.inventoryUpdatedAt)
+      : parseTimestampMs(primaryOffer?.lastSync)
+    : null;
 
   const price =
-    selectedVariant && typeof selectedVariant.price === 'number' && Number.isFinite(selectedVariant.price) && selectedVariant.price >= 0
+    selectedVariant &&
+    typeof selectedVariant.price === 'number' &&
+    Number.isFinite(selectedVariant.price) &&
+    selectedVariant.price >= 0
       ? selectedVariant.price
-      : typeof primaryOffer?.price === 'number' && Number.isFinite(primaryOffer.price) && primaryOffer.price >= 0
+      : typeof primaryOffer?.price === 'number' &&
+        Number.isFinite(primaryOffer.price) &&
+        primaryOffer.price >= 0
       ? primaryOffer.price
       : null;
 
   const currency = resolveCurrency(primaryOffer, ctx);
+  const hasPriceEvidence = price !== null && currency !== null;
 
-  const hasVariantInventoryEvidence =
+  const hasVariantInventoryCount =
     selectedVariant !== undefined &&
     typeof selectedVariant.inventoryCount === 'number' &&
     Number.isFinite(selectedVariant.inventoryCount);
 
-  const hasOfferAvailabilityEvidence = Boolean(
-    primaryOffer?.availability && primaryOffer.lastSync && parseTimestampMs(primaryOffer.lastSync) !== null
+  const hasOfferAvailabilityFlag = Boolean(
+    primaryOffer?.availability &&
+      (['in_stock', 'out_of_stock', 'preorder'] as const).includes(primaryOffer.availability)
   );
 
-  const availability: PublicAvailabilityStatus = hasVariantInventoryEvidence
-    ? selectedVariant!.inventoryCount! > 0
-      ? 'in_stock'
-      : 'out_of_stock'
-    : hasOfferAvailabilityEvidence
-    ? primaryOffer!.availability
-    : 'NOT_VERIFIED';
+  const hasAvailabilityValue = hasVariantInventoryCount || hasOfferAvailabilityFlag;
 
-  const nowMs = ctx.nowMs ?? Date.now();
-  const maxAgeMs = ctx.priceFreshnessMaxAgeMs ?? WEBMCP_LIMITS.PRICE_FRESHNESS_MAX_AGE_MS;
+  const resolvedAvailability: PublicAvailabilityStatus =
+    isAuthoritativeShopifySource && availabilityLastSyncMs !== null && hasAvailabilityValue
+      ? hasVariantInventoryCount
+        ? selectedVariant!.inventoryCount! > 0
+          ? 'in_stock'
+          : 'out_of_stock'
+        : primaryOffer!.availability
+      : 'NOT_VERIFIED';
+
+  const productMetadataFreshness = classifyTimestampFreshness(
+    productUpdatedAtMs,
+    isAuthoritativeShopifySource,
+    nowMs,
+    maxAgeMs
+  );
+  const priceFreshness = classifyTimestampFreshness(
+    priceLastSyncMs,
+    isAuthoritativeShopifySource && hasPriceEvidence,
+    nowMs,
+    maxAgeMs
+  );
+  const availabilityFreshness = classifyTimestampFreshness(
+    availabilityLastSyncMs,
+    isAuthoritativeShopifySource && hasAvailabilityValue,
+    nowMs,
+    maxAgeMs
+  );
+
+  const freshness: CheckPriceAvailabilityFreshness = {
+    authoritative_shopify_source: isAuthoritativeShopifySource,
+    product_metadata: productMetadataFreshness,
+    price: priceFreshness,
+    availability: availabilityFreshness,
+    timestamps: {
+      product_updated_at: productUpdatedAtMs !== null ? new Date(productUpdatedAtMs).toISOString() : null,
+      price_last_sync: priceLastSyncMs !== null ? new Date(priceLastSyncMs).toISOString() : null,
+      availability_last_sync:
+        availabilityLastSyncMs !== null ? new Date(availabilityLastSyncMs).toISOString() : null,
+    },
+  };
+
+  // For last_updated_at on price/availability, report the limiting (oldest present) price/availability timestamp,
+  // never letting a newer product metadata timestamp overwrite stale or missing price/availability timestamps.
+  const priceAvailTimestamps = [priceLastSyncMs, availabilityLastSyncMs].filter(
+    (t): t is number => t !== null
+  );
+  const effectivePriceAvailMs =
+    priceAvailTimestamps.length > 0 ? Math.min(...priceAvailTimestamps) : null;
+  const lastUpdatedAt =
+    effectivePriceAvailMs !== null ? new Date(effectivePriceAvailMs).toISOString() : null;
 
   const unverifiedReasons: string[] = [];
   if (!isAuthoritativeShopifySource) {
     unverifiedReasons.push('Catalog record is not backed by an authoritative Shopify Admin API or Webhook sync.');
-  }
-  if (price === null || currency === null) {
-    unverifiedReasons.push('Verified public price or currency is unavailable in catalog records.');
-  }
-  if (availability === 'NOT_VERIFIED') {
-    unverifiedReasons.push('Current variant/offer availability could not be verified from inventory or synced offer records.');
-  }
-  if (latestTimestampMs === null) {
-    unverifiedReasons.push('Missing last-updated timestamp for price and availability evidence.');
-  } else if (nowMs - latestTimestampMs > maxAgeMs) {
-    unverifiedReasons.push(
-      `Last synced timestamp (${lastUpdatedAt}) exceeds the freshness verification window.`
-    );
+  } else {
+    if (!hasPriceEvidence) {
+      unverifiedReasons.push('Verified public price or currency is unavailable in catalog records.');
+    }
+    if (priceLastSyncMs === null && availabilityLastSyncMs === null) {
+      unverifiedReasons.push('Missing last-updated timestamp for price and availability evidence.');
+    } else {
+      if (priceLastSyncMs === null) {
+        unverifiedReasons.push('Missing or invalid offer price last-sync timestamp.');
+      } else if (priceFreshness === 'STALE') {
+        unverifiedReasons.push(
+          `Offer price synced timestamp (${freshness.timestamps.price_last_sync}) exceeds the freshness verification window.`
+        );
+      }
+
+      if (!hasAvailabilityValue || availabilityLastSyncMs === null) {
+        unverifiedReasons.push(
+          'Current variant/offer availability could not be verified from inventory or synced offer records.'
+        );
+      } else if (availabilityFreshness === 'STALE') {
+        unverifiedReasons.push(
+          `Availability synced timestamp (${freshness.timestamps.availability_last_sync}) exceeds the freshness verification window.`
+        );
+      }
+    }
   }
 
   if (unverifiedReasons.length > 0) {
@@ -608,6 +701,7 @@ export function executeCheckPriceAvailability(
       last_updated_at: lastUpdatedAt,
       data_source: 'unverified',
       reliability_note: unverifiedReasons.join(' '),
+      freshness,
     };
   }
 
@@ -620,10 +714,11 @@ export function executeCheckPriceAvailability(
     verification_status: 'VERIFIED',
     price,
     currency,
-    availability,
+    availability: resolvedAvailability,
     last_updated_at: lastUpdatedAt,
     data_source: dataSource,
     reliability_note: `Verified against ${dataSource} updated at ${lastUpdatedAt}.`,
+    freshness,
   };
 }
 

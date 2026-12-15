@@ -444,6 +444,344 @@ describe('WebMCP Read-Only Catalog Tools (Domain Unit Tests)', () => {
     );
   });
 
+  it('check_price_availability separated freshness regression: never lets fresh product metadata mask stale/unverified price or unverified availability', () => {
+    const oneHourAgoIso = new Date(NOW_MS - 60 * 60 * 1000).toISOString();
+    const thirtyHoursAgoIso = new Date(NOW_MS - 30 * 60 * 60 * 1000).toISOString();
+
+    // 1 & 8. Product Updated 1h ago (FRESH) / Offer Last Sync 30h ago (STALE) -> Price MUST NOT be Fresh
+    const freshMetaStalePrice = buildProduct({
+      id: 'prod_fresh_meta_stale_price',
+      attributes: {
+        shopifyHandle: 'fresh-meta-stale-price',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: oneHourAgoIso,
+      },
+      offers: [
+        {
+          id: 'offer_30h',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/fresh-meta-stale-price',
+          merchantId: 'ws_alpha',
+          lastSync: thirtyHoursAgoIso,
+        },
+      ],
+    });
+    const res1 = executeCheckPriceAvailability([freshMetaStalePrice], 'prod_fresh_meta_stale_price', undefined, buildCtx());
+    assert.equal(res1.verification_status, 'NOT_VERIFIED');
+    assert.equal(res1.price, null);
+    assert.equal(res1.currency, null);
+    assert.equal(res1.availability, 'NOT_VERIFIED');
+    assert.equal(res1.data_source, 'unverified');
+    assert.equal(res1.last_updated_at, thirtyHoursAgoIso);
+    assert.equal(res1.freshness?.authoritative_shopify_source, true);
+    assert.equal(res1.freshness?.product_metadata, 'FRESH');
+    assert.equal(res1.freshness?.price, 'STALE');
+    assert.equal(res1.freshness?.availability, 'STALE');
+    assert.equal(res1.freshness?.timestamps.product_updated_at, oneHourAgoIso);
+    assert.equal(res1.freshness?.timestamps.price_last_sync, thirtyHoursAgoIso);
+
+    // 2. Product Updated 30h ago (STALE) / Offer Last Sync 1h ago (FRESH) on authoritative Shopify record -> Price/Availability pass, metadata marked STALE
+    const staleMetaFreshOffer = buildProduct({
+      id: 'prod_stale_meta_fresh_offer',
+      attributes: {
+        shopifyHandle: 'stale-meta-fresh-offer',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: thirtyHoursAgoIso,
+      },
+      offers: [
+        {
+          id: 'offer_1h',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/stale-meta-fresh-offer',
+          merchantId: 'ws_alpha',
+          lastSync: oneHourAgoIso,
+        },
+      ],
+    });
+    const res2 = executeCheckPriceAvailability([staleMetaFreshOffer], 'prod_stale_meta_fresh_offer', undefined, buildCtx());
+    assert.equal(res2.verification_status, 'VERIFIED');
+    assert.equal(res2.price, 189);
+    assert.equal(res2.availability, 'in_stock');
+    assert.equal(res2.last_updated_at, oneHourAgoIso);
+    assert.equal(res2.freshness?.product_metadata, 'STALE');
+    assert.equal(res2.freshness?.price, 'FRESH');
+    assert.equal(res2.freshness?.availability, 'FRESH');
+
+    // 3. Fresh metadata (1h) but missing offer lastSync timestamp -> UNVERIFIED, NOT FRESH
+    const freshMetaMissingOfferSync = buildProduct({
+      id: 'prod_fresh_meta_missing_offer_sync',
+      attributes: {
+        shopifyHandle: 'fresh-meta-missing-offer-sync',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: oneHourAgoIso,
+      },
+      offers: [
+        {
+          id: 'offer_missing_sync',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/fresh-meta-missing-offer-sync',
+          merchantId: 'ws_alpha',
+          lastSync: '',
+        },
+      ],
+    });
+    const res3 = executeCheckPriceAvailability(
+      [freshMetaMissingOfferSync],
+      'prod_fresh_meta_missing_offer_sync',
+      undefined,
+      buildCtx()
+    );
+    assert.equal(res3.verification_status, 'NOT_VERIFIED');
+    assert.equal(res3.price, null);
+    assert.equal(res3.availability, 'NOT_VERIFIED');
+    assert.equal(res3.last_updated_at, null);
+    assert.equal(res3.freshness?.product_metadata, 'FRESH');
+    assert.equal(res3.freshness?.price, 'UNVERIFIED');
+    assert.equal(res3.freshness?.availability, 'UNVERIFIED');
+
+    // 4. Fresh metadata (1h) + malformed offer lastSync -> price/availability UNVERIFIED (even with numeric inventoryCount)
+    const freshMetaMalformedOfferSync = buildProduct({
+      id: 'prod_fresh_meta_malformed_offer_sync',
+      attributes: {
+        shopifyHandle: 'fresh-meta-malformed-offer-sync',
+        provenance: 'shopify_webhook',
+        shopifyUpdatedAt: oneHourAgoIso,
+      },
+      offers: [
+        {
+          id: 'offer_bad_sync',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/fresh-meta-malformed-offer-sync',
+          merchantId: 'ws_alpha',
+          lastSync: 'not-a-timestamp',
+        },
+      ],
+    });
+    const res4 = executeCheckPriceAvailability(
+      [freshMetaMalformedOfferSync],
+      'prod_fresh_meta_malformed_offer_sync',
+      undefined,
+      buildCtx()
+    );
+    assert.equal(res4.verification_status, 'NOT_VERIFIED');
+    assert.equal(res4.last_updated_at, null);
+    assert.equal(res4.freshness?.product_metadata, 'FRESH');
+    assert.equal(res4.freshness?.price, 'UNVERIFIED');
+    assert.equal(res4.freshness?.availability, 'UNVERIFIED');
+
+    // 5 & 6. Exact 24h boundary & 24h + 1ms specifically on Offer Last Sync while metadata is 1h fresh
+    const exact24hIso = new Date(NOW_MS - 24 * 60 * 60 * 1000).toISOString();
+    const over24hIso = new Date(NOW_MS - 24 * 60 * 60 * 1000 - 1).toISOString();
+
+    const offerExact24hFreshMeta = buildProduct({
+      id: 'prod_offer_exact_24h',
+      attributes: {
+        shopifyHandle: 'offer-exact-24h',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: oneHourAgoIso,
+      },
+      offers: [
+        {
+          id: 'o_24h',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/offer-exact-24h',
+          merchantId: 'ws_alpha',
+          lastSync: exact24hIso,
+        },
+      ],
+    });
+    const res5 = executeCheckPriceAvailability([offerExact24hFreshMeta], 'prod_offer_exact_24h', undefined, buildCtx());
+    assert.equal(res5.verification_status, 'VERIFIED');
+    assert.equal(res5.freshness?.price, 'FRESH');
+    assert.equal(res5.freshness?.availability, 'FRESH');
+
+    const offerOver24hFreshMeta = buildProduct({
+      id: 'prod_offer_over_24h',
+      attributes: {
+        shopifyHandle: 'offer-over-24h',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: oneHourAgoIso,
+      },
+      offers: [
+        {
+          id: 'o_over_24h',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/offer-over-24h',
+          merchantId: 'ws_alpha',
+          lastSync: over24hIso,
+        },
+      ],
+    });
+    const res6 = executeCheckPriceAvailability([offerOver24hFreshMeta], 'prod_offer_over_24h', undefined, buildCtx());
+    assert.equal(res6.verification_status, 'NOT_VERIFIED');
+    assert.equal(res6.freshness?.product_metadata, 'FRESH');
+    assert.equal(res6.freshness?.price, 'STALE');
+    assert.equal(res6.freshness?.availability, 'STALE');
+
+    // 7. Non-Shopify imported product with forged fresh timestamps -> never promoted to authoritative Shopify data
+    const forgedNonShopify = buildProduct({
+      id: 'prod_forged_non_shopify',
+      sourceClassification: 'csv_import',
+      acquisitionMethod: 'csv_upload',
+      attributes: {
+        shopifyHandle: 'forged-csv',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: oneHourAgoIso,
+      },
+      offers: [
+        {
+          id: 'o_forged',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/forged-csv',
+          merchantId: 'ws_alpha',
+          lastSync: oneHourAgoIso,
+        },
+      ],
+    });
+    const res7 = executeCheckPriceAvailability([forgedNonShopify], 'prod_forged_non_shopify', undefined, buildCtx());
+    assert.equal(res7.verification_status, 'NOT_VERIFIED');
+    assert.equal(res7.data_source, 'unverified');
+    assert.equal(res7.freshness?.authoritative_shopify_source, false);
+    assert.equal(res7.freshness?.product_metadata, 'UNVERIFIED');
+    assert.equal(res7.freshness?.price, 'UNVERIFIED');
+    assert.equal(res7.freshness?.availability, 'UNVERIFIED');
+
+    // 9a. Numeric variant inventoryCount without any offer/inventory sync timestamp -> availability must be UNVERIFIED
+    const variantCountNoSync = buildProduct({
+      id: 'prod_inv_count_no_sync',
+      attributes: {
+        shopifyHandle: 'inv-no-sync',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: oneHourAgoIso,
+      },
+      offers: [],
+    });
+    const res9a = executeCheckPriceAvailability([variantCountNoSync], 'prod_inv_count_no_sync', 'var_1m', buildCtx());
+    assert.equal(res9a.verification_status, 'NOT_VERIFIED');
+    assert.equal(res9a.availability, 'NOT_VERIFIED');
+    assert.equal(res9a.freshness?.product_metadata, 'FRESH');
+    assert.equal(res9a.freshness?.availability, 'UNVERIFIED');
+
+    // 9b. Fresh price sync (1h) + explicit unverified/missing availability evidence (no inventoryCount & offer NOT_VERIFIED)
+    const freshPriceUnverifiedAvail = buildProduct({
+      id: 'prod_fresh_price_unverified_avail',
+      attributes: {
+        shopifyHandle: 'fresh-price-unverified-avail',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: oneHourAgoIso,
+      },
+      variants: [
+        {
+          id: 'var_no_inv',
+          sku: 'NP-NO-INV',
+          title: 'Default',
+          barcode: '0123456789012',
+          price: 189,
+          inventoryCount: null,
+          attributes: {},
+        },
+      ],
+      offers: [
+        {
+          id: 'o_fresh_price',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: undefined as any,
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/fresh-price-unverified-avail',
+          merchantId: 'ws_alpha',
+          lastSync: oneHourAgoIso,
+        },
+      ],
+    });
+    const res9b = executeCheckPriceAvailability(
+      [freshPriceUnverifiedAvail],
+      'prod_fresh_price_unverified_avail',
+      'var_no_inv',
+      buildCtx()
+    );
+    assert.equal(res9b.verification_status, 'NOT_VERIFIED');
+    assert.equal(res9b.availability, 'NOT_VERIFIED');
+    assert.equal(res9b.freshness?.price, 'FRESH');
+    assert.equal(res9b.freshness?.availability, 'UNVERIFIED');
+
+    // 9c. Fresh price sync (1h) + explicit variant inventoryLastSync that is 30h STALE
+    const freshPriceStaleInventory = buildProduct({
+      id: 'prod_fresh_price_stale_inv',
+      attributes: {
+        shopifyHandle: 'fresh-price-stale-inv',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: oneHourAgoIso,
+      },
+      variants: [
+        {
+          id: 'var_stale_inv',
+          sku: 'NP-STALE-INV',
+          title: 'Default',
+          barcode: '0123456789012',
+          price: 189,
+          inventoryCount: 5,
+          attributes: {
+            inventoryLastSync: thirtyHoursAgoIso,
+          },
+        },
+      ],
+      offers: [
+        {
+          id: 'o_fresh_price_2',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/fresh-price-stale-inv',
+          merchantId: 'ws_alpha',
+          lastSync: oneHourAgoIso,
+        },
+      ],
+    });
+    const res9c = executeCheckPriceAvailability(
+      [freshPriceStaleInventory],
+      'prod_fresh_price_stale_inv',
+      'var_stale_inv',
+      buildCtx()
+    );
+    assert.equal(res9c.verification_status, 'NOT_VERIFIED');
+    assert.equal(res9c.availability, 'NOT_VERIFIED');
+    assert.equal(res9c.last_updated_at, thirtyHoursAgoIso);
+    assert.equal(res9c.freshness?.price, 'FRESH');
+    assert.equal(res9c.freshness?.availability, 'STALE');
+  });
+
   it('compare_products enforces count bounds and flags differing currencies, differing units, and missing specs without fabrication', () => {
     const p1 = buildProduct({
       id: 'cmp_1',

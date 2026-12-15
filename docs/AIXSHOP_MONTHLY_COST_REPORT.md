@@ -81,3 +81,14 @@
 3. **Billing Budget Enforcement:**
    - Configure a `$35 USD/month` GCP Billing Budget with alerts at `50%`, `80%`, and `100%` before enabling Staging workloads so any unexpected egress, storage growth, or unpaused compute is caught well below the `$50 USD/month` ceiling.
 
+---
+
+## 5. Fixed vs. Variable vs. Scaling Cost Classification
+
+| Cost Category | Line Items | Staging S1 (`Stopped-by-Default`) | Production Impact | Verification Status |
+| :--- | :--- | :---: | :---: | :--- |
+| **Fixed Baseline Costs** *(24/7 regardless of traffic)* | Cloud SQL provisioned SSD (`10 GiB`), Custom Domain (`.com` amortized), Staging idle Cloud SQL disk/backups (`~14d`), Production Cloud SQL Compute when Dedicated/Always-On | `~$1.70 – $3.20 / mo` | `+ $11 – $110 / mo` depending on tier (`db-f1-micro` vs Dedicated/HA) + `$1–$2/mo` domain | `NOT VERIFIED` *(exact live billing SKU invoice requires provisioned GCP project)* |
+| **Usage-Variable Costs** *(Scale per hour / GB / secret version)* | Stopped-by-Default Cloud SQL compute hours (`~40 hrs/mo` active testing), Artifact Registry storage above `0.5 GiB` free tier, Secret Manager versions above `6` free versions, Resend SMTP (`$0` under `3,000/mo`) | `~$0.65 – $1.42 / mo` | `~$0.96 – $4.60 / mo` (normal beta) | `NOT VERIFIED` *(depends on active DB hours, image size, and email count)* |
+| **Traffic / Customer Scaling Costs** *(Triggered as tenants & SKUs grow)* | Cloud Run vCPU-sec / GiB-sec above monthly free tier, Public Internet Egress above free quota, Cloud SQL SSD disk expansion (`>10 GiB`), PITR WAL logs (`7d`), Resend Pro (`$20/mo` if `>3,000 emails/mo`), Dedicated/HA DB upgrade | `$0.00 / mo` *(within GCP free tier at low traffic)* | Scales smoothly per paid merchant; `1 Growth plan ($149/mo)` covers Dedicated Zonal or HA Prod baseline | `NOT VERIFIED` *(load test metrics not yet measured in Staging)* |
+
+

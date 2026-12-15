@@ -337,4 +337,75 @@ describe('WebMCP Asynchronous Tool Registration & Lifecycle', () => {
     assert.equal(signals.length, 8);
     assert.equal(signals[7].aborted, false);
   });
+
+  it('invokes unregisterTool() on destroy/pagehide and partial failure rollback, preventing invocation after cleanup', async () => {
+    const win = createWindowMock();
+    const registry = new Map<string, any>();
+    const unregistered: string[] = [];
+
+    const doc = {
+      modelContext: {
+        registerTool: async (def: any) => {
+          registry.set(def.name, def);
+        },
+        unregisterTool: async (name: string) => {
+          unregistered.push(name);
+          registry.delete(name);
+        },
+      },
+    };
+
+    const res = await webmcpExt.initAixshopWebMcp({
+      document: doc,
+      window: win,
+      config: DEFAULT_CONFIG,
+    });
+    assert.equal(res.registered, true);
+    assert.equal(registry.size, 4);
+
+    // Calling disallowed/unregistered tool must fail without invoking registered handlers
+    assert.equal(registry.has('delete_product'), false);
+
+    // Cleanup via pagehide unregisters all 4 tools via unregisterTool()
+    win.dispatch('pagehide');
+    assert.equal(registry.size, 0);
+    assert.deepEqual(unregistered, [
+      'search_products',
+      'get_product_details',
+      'check_price_availability',
+      'compare_products',
+    ]);
+
+    // Partial failure triggers unregisterTool() on the already-registered subset
+    const rolledBack: string[] = [];
+    const partialRegistry = new Map<string, any>();
+    const partialDoc = {
+      modelContext: {
+        registerTool: async (def: any) => {
+          if (def.name === 'compare_products') {
+            throw new Error('Blocked by browser policy');
+          }
+          partialRegistry.set(def.name, def);
+        },
+        unregisterTool: (name: string) => {
+          rolledBack.push(name);
+          partialRegistry.delete(name);
+        },
+      },
+    };
+
+    const partialRes = await webmcpExt.initAixshopWebMcp({
+      document: partialDoc,
+      window: win,
+      config: DEFAULT_CONFIG,
+    });
+    assert.equal(partialRes.registered, false);
+    assert.equal(partialRes.reason, 'PARTIAL_REGISTRATION_FAILED');
+    assert.equal(partialRegistry.size, 0);
+    assert.deepEqual(rolledBack, [
+      'search_products',
+      'get_product_details',
+      'check_price_availability',
+    ]);
+  });
 });

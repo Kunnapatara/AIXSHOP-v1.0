@@ -111,6 +111,7 @@ export function mapShopifyProductNodeToDomain(
       shopifyGid: node.id,
       shopifyHandle: node.handle || '',
       shopifyStatus: node.status || 'ACTIVE',
+      ...(node.updatedAt ? { shopifyUpdatedAt: node.updatedAt } : {}),
       ...(node.isGiftCard === true ? { shopifyIsGiftCard: 'true' } : {}),
       provenance: 'shopify_graphql_admin_api',
       canonicalProductUrl: productUrl,

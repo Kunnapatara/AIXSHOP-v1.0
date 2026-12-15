@@ -162,3 +162,12 @@ While `npm run shopify:dev` is running, Shopify CLI serves a live development pr
 3. Open a Dev Store product page (`https://<your-dev-store>.myshopify.com/products/<handle>`) and inspect page `<head>` for `<script type="application/ld+json" id="aixshop-product-schema">`.
 4. Run **Verify Activation** inside AIXSHOP to confirm the live storefront JSON-LD matches Admin GraphQL product data.
 5. Toggle the App Embed OFF and click **Save** to confirm clean removal.
+
+---
+
+## 9. Testing WebMCP Storefront Tools (`aixshop-webmcp`)
+
+For the complete step-by-step Development Store install, Theme App Embed activation (`webmcp-tools.liquid`), product page inspection, Chrome WebMCP discovery/invocation, and cleanup checklist, follow:
+
+- **`docs/SHOPIFY_DEV_STORE_TEST_RUNBOOK.md`**
+

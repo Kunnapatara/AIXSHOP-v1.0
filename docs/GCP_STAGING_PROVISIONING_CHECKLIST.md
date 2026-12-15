@@ -352,7 +352,7 @@ gcloud run jobs executions list \
   --limit=5
 ```
 
-- **Expected Result:** Exit code `0`; all 21 SQL migrations applied cleanly via PostgreSQL migration advisory lock.
+- **Expected Result:** Exit code `0`; all 22 SQL migrations applied cleanly via PostgreSQL migration advisory lock.
 
 ---
 
@@ -379,7 +379,7 @@ gcloud run jobs executions list \
   --limit=5
 ```
 
-- **Expected Result:** Exit code `0`; logs report `Total: 21, Applied: 21, Pending: 0, IntegrityVerified: true`. Proceed to Step 10 service deployment once verified.
+- **Expected Result:** Exit code `0`; logs report `Total: 22, Applied: 22, Pending: 0, IntegrityVerified: true`. Proceed to Step 10 service deployment once verified.
 
 ---
 
@@ -551,7 +551,7 @@ unset SCRATCH_DB_PASSWORD
 
 ./scripts/ops/restore-verify-postgres.sh "$DUMP_FILE"
 
-# 5. Verify migrations (001-021) and checksums against the isolated scratch DB via npm run db:status
+# 5. Verify migrations (001-022) and checksums against the isolated scratch DB via npm run db:status
 #    (`package.json` maps "db:status" -> "tsx src/server/db/migrate.ts --status")
 export DATABASE_URL="$SCRATCH_DATABASE_URL"
 export DATABASE_SSL="false"
@@ -572,10 +572,10 @@ gcloud sql backups list \
 - **Expected Result & Tooling Verification Scope:**
   - `scripts/ops/backup-postgres.sh` accepts `[output_dir]` (default `/tmp/aixshop_pg_backups`), reads `DATABASE_URL` from the environment, runs `pg_dump --format=custom --no-owner --no-privileges`, and writes `<DUMP_FILE>.sha256` when `sha256sum` or `shasum` is available.
   - The mandatory external checksum precheck confirms `<DUMP_FILE>.sha256` exists, is non-empty, and passes `sha256sum -c` (or `shasum -a 256 -c`) before calling the restore script.
-  - `scripts/ops/restore-verify-postgres.sh` exits `0` after restoring into the isolated scratch database and asserting `schema_migrations` count `>= 21` and presence of `021_email_verification_and_compliance_events.sql` alongside core table row counts.
-  - `npm run db:status` (`tsx src/server/db/migrate.ts --status`) checks all 21 migration files (`001_initial_schema.sql` through `021_email_verification_and_compliance_events.sql`) against `schema_migrations` and prints `[AIXSHOP Migration Status] Total: 21, Applied: 21, Pending: 0, IntegrityVerified: true` followed by `[AIXSHOP Migration Status] Schema and checksums are up to date.` (exit `0`).
+  - `scripts/ops/restore-verify-postgres.sh` exits `0` after restoring into the isolated scratch database and asserting `schema_migrations` count `>= 22` and presence of `022_ai_commerce_intelligence_and_domain_verification.sql` alongside core table row counts (including `domain_verification_challenges`, `store_knowledge_profiles`, `product_intelligence_snapshots`, and `feed_platform_statuses`).
+  - `npm run db:status` (`tsx src/server/db/migrate.ts --status`) checks all 22 migration files (`001_initial_schema.sql` through `022_ai_commerce_intelligence_and_domain_verification.sql`) against `schema_migrations` and prints `[AIXSHOP Migration Status] Total: 22, Applied: 22, Pending: 0, IntegrityVerified: true` followed by `[AIXSHOP Migration Status] Schema and checksums are up to date.` (exit `0`).
   - **Known Tooling Limitations:**
-    1. `npm run db:status` prints aggregate counts (`Total: 21, Applied: 21, Pending: 0`) rather than listing all 21 individual migration filenames (`001`–`021`) in stdout, and `IntegrityVerified: true` still holds if any legacy row has a `NULL` stored checksum (which is emitted separately as `[AIXSHOP Migration Audit] Legacy NULL-checksum migrations: ...` — verify zero such audit warnings appear).
+    1. `npm run db:status` prints aggregate counts (`Total: 22, Applied: 22, Pending: 0`) rather than listing all 22 individual migration filenames (`001`–`022`) in stdout, and `IntegrityVerified: true` still holds if any legacy row has a `NULL` stored checksum (which is emitted separately as `[AIXSHOP Migration Audit] Legacy NULL-checksum migrations: ...` — verify zero such audit warnings appear).
     2. Because GCP Staging is **not** provisioned or deployed, this procedure has **not** yet been run against a live Staging Cloud SQL instance. Clean up temporary local dump files and the scratch database after executing the drill.
 
 ---

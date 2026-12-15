@@ -11,6 +11,7 @@
   var activeInitPromise = null;
   var activeInitKey = null;
   var activeModelContext = null;
+  var activeToolNames = [];
   var activeState = 'idle';
   var activeResult = null;
   var currentGeneration = 0;
@@ -356,6 +357,7 @@
             last_updated_at: { type: ['string', 'null'] },
             data_source: { type: 'string' },
             reliability_note: { type: 'string' },
+            freshness: { type: 'object' },
           },
         },
         annotations: {
@@ -511,13 +513,32 @@
     };
   }
 
+  function unregisterRegisteredTools(modelContext, toolNames) {
+    if (!modelContext || typeof modelContext.unregisterTool !== 'function' || !Array.isArray(toolNames)) {
+      return;
+    }
+    for (var i = 0; i < toolNames.length; i++) {
+      try {
+        var unregRes = modelContext.unregisterTool(toolNames[i]);
+        if (unregRes && typeof unregRes.catch === 'function') {
+          unregRes.catch(function () {});
+        }
+      } catch (_unregErr) {
+        // Ignore teardown errors when browser modelContext already unregistered or tore down
+      }
+    }
+  }
+
   function destroyAixshopWebMcp() {
     currentGeneration += 1;
     var controllerToAbort = activeController;
+    var modelContextToClean = activeModelContext;
+    var namesToClean = activeToolNames.slice();
     activeController = null;
     activeInitPromise = null;
     activeInitKey = null;
     activeModelContext = null;
+    activeToolNames = [];
     activeState = 'idle';
     activeResult = null;
     if (controllerToAbort) {
@@ -527,6 +548,7 @@
         // Ignore teardown errors
       }
     }
+    unregisterRegisteredTools(modelContextToClean, namesToClean);
   }
 
   function getRegistrationState() {
@@ -625,6 +647,10 @@
       };
     }
 
+    activeToolNames = tools.map(function (t) {
+      return t.name;
+    });
+
     var runPromise = (async function () {
       var perToolPromises = tools.map(function (toolDef) {
         try {
@@ -690,6 +716,7 @@
             controller.abort();
           } catch (_abortErr) {}
         }
+        unregisterRegisteredTools(doc.modelContext, registeredNames);
         return {
           registered: false,
           reason: 'ABORTED',
@@ -706,11 +733,13 @@
             controller.abort();
           } catch (_rollbackErr) {}
         }
+        unregisterRegisteredTools(doc.modelContext, registeredNames);
         activeState = 'failed';
         activeInitPromise = null;
         activeResult = null;
         if (activeController === controller) {
           activeController = null;
+          activeToolNames = [];
         }
         return {
           registered: false,

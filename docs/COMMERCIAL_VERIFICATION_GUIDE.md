@@ -172,7 +172,7 @@ All transactional email rendering and SMTP/transport dispatch live in `src/serve
 ## Stage 4 — Staging End-to-End Customer Journey
 
 ### Prerequisites & Safety Guardrails
-1. Deploy AIXSHOP to an **isolated staging environment** (`STAGING_BASE_URL`, `https://` required for remote targets) connected to a **staging PostgreSQL database** (migrations `001`–`019` applied).
+1. Deploy AIXSHOP to an **isolated staging environment** (`STAGING_BASE_URL`, `https://` required for remote targets) connected to a **staging PostgreSQL database** (migrations `001`–`022` applied).
 2. **Understand `NODE_ENV`, `APP_URL`, `PRODUCTION_HOSTS`, and `PRODUCTION_APP_URL`:**
    - `NODE_ENV` selects runtime configuration (a staging deployment commonly runs `NODE_ENV=production` to match production runtime policies).
    - `APP_URL` identifies the URL of **the currently deployed instance** (which may be a staging deployment running `NODE_ENV=production`), so `APP_URL` is **never** automatically treated as production denylist identity.
@@ -206,3 +206,20 @@ Interactive browser completion in staging verifies the remaining hosted-UI redir
 npm run verify:staging-e2e
 ```
 After completion, reset or purge staging test workspaces (`Staging Verify *`), disconnect the test store installation, cancel Stripe Test Mode subscriptions/customers, and re-run `npm run verify:commercial:report -- --write` to capture final evidence.
+
+---
+
+## Customer Journey Test Checklist (Pre-Live & Live External Gate)
+
+| Step | Scenario | Offline / Contract Check (`PASS — SIMULATED`) | Live External Gate (`BLOCKED` Until Live ENV Provided) |
+| --- | --- | --- | --- |
+| 1 | Register merchant account + email verification token | `billingEmail.test.ts`, `customerJourney30Step.e2e.test.ts` | Confirm SMTP delivery & inbox link in `verify:smtp` / `verify:staging-e2e` |
+| 2 | Free Audit default state + Report Export pre-payment lock (`403 REPORT_PAYMENT_REQUIRED`) | `entitlements.test.ts`, `commercialClosure.test.ts` | Confirm checkout prompt on locked reports in Staging UI |
+| 3 | Client-side tier spoofing rejection (`PUT /api/store` ignores client `tier`) | `entitlements.test.ts`, `commercialClosure.test.ts` | Verify workspace remains Free Audit until Stripe confirmation |
+| 4 | Stripe Checkout Session creation (Starter `$49` / Growth `$149` / Enterprise `$499`) | `billing.test.ts`, `commercialClosure.test.ts` | `npm run verify:stripe` (`sk_test_...`) + test card `4242...` checkout |
+| 5 | Signature verification (`400` invalid sig) & idempotent webhook deduplication | `billing.test.ts`, `commercialClosure.test.ts` | `stripe listen` / live webhook delivery check (`S2-WEBHOOK-LIVE-DELIVERY`) |
+| 6 | Upgrade & Downgrade SKU quota enforcement (Growth -> Starter recalculates active cap) | `commercialClosure.test.ts`, `entitlements.test.ts` | Test clock / Customer Portal upgrade & downgrade flow in Staging UI |
+| 7 | Payment failure (`invoice.payment_failed` -> `past_due` re-lock + notification) | `billing.test.ts`, `billingEmail.test.ts`, `commercialClosure.test.ts` | Declined card `4000 0000 0000 0002` + `payment_failed` inbox receipt |
+| 8 | Cancellation (`cancel_at_period_end` / `deleted`) & Refunds (Full revokes to Free Audit; Partial preserves active) | `billing.test.ts`, `commercialClosure.test.ts` | Stripe Test Dashboard cancel & refund webhooks + cancellation inbox email |
+| 9 | SMTP failure resilience (non-blocking billing + retry ledger without fake success) | `billingEmail.test.ts`, `commercialClosure.test.ts` | Trigger live SMTP check (`npm run verify:smtp`) & inspect `billing_email_deliveries` |
+
