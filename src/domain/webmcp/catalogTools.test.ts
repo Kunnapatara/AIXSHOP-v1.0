@@ -266,6 +266,184 @@ describe('WebMCP Read-Only Catalog Tools (Domain Unit Tests)', () => {
     );
   });
 
+  it('check_price_availability regression: never treats product.lastAudited as Shopify price sync freshness and enforces 24h boundary', () => {
+    // Case A & D: Stale Shopify sync (>24h), even with fresh catalog audit (lastAudited = NOW_ISO) -> NOT_VERIFIED
+    const staleShopifyFreshAudit = buildProduct({
+      id: 'prod_stale_sync_fresh_audit',
+      attributes: {
+        shopifyHandle: 'stale-sync-fresh-audit',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: STALE_ISO,
+      },
+      offers: [
+        {
+          id: 'offer_stale_sync',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/stale-sync-fresh-audit',
+          merchantId: 'ws_alpha',
+          lastSync: STALE_ISO,
+        },
+      ],
+      lastAudited: NOW_ISO,
+    });
+    const caseAD = executeCheckPriceAvailability(
+      [staleShopifyFreshAudit],
+      'prod_stale_sync_fresh_audit',
+      undefined,
+      buildCtx()
+    );
+    assert.equal(caseAD.verification_status, 'NOT_VERIFIED');
+    assert.equal(caseAD.price, null);
+    assert.equal(caseAD.availability, 'NOT_VERIFIED');
+    assert.equal(caseAD.last_updated_at, STALE_ISO);
+    assert.match(caseAD.reliability_note, /freshness verification window/i);
+
+    // Case: Only product.lastAudited present, missing Shopify sync timestamps -> NOT_VERIFIED
+    const auditOnlyProduct = buildProduct({
+      id: 'prod_audit_only',
+      attributes: {
+        shopifyHandle: 'audit-only',
+        provenance: 'shopify_graphql_admin_api',
+      },
+      offers: [
+        {
+          id: 'offer_no_sync',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/audit-only',
+          merchantId: 'ws_alpha',
+          lastSync: '',
+        },
+      ],
+      lastAudited: NOW_ISO,
+    });
+    const missingSyncRes = executeCheckPriceAvailability([auditOnlyProduct], 'prod_audit_only', undefined, buildCtx());
+    assert.equal(missingSyncRes.verification_status, 'NOT_VERIFIED');
+    assert.equal(missingSyncRes.last_updated_at, null);
+    assert.match(missingSyncRes.reliability_note, /Missing last-updated timestamp/i);
+
+    // Case B: Fresh Shopify Webhook sync with valid provenance -> VERIFIED
+    const webhookFreshProduct = buildProduct({
+      id: 'prod_webhook_fresh',
+      acquisitionMethod: 'shopify_webhook',
+      attributes: {
+        shopifyHandle: 'webhook-fresh',
+        provenance: 'shopify_webhook',
+        shopifyUpdatedAt: new Date(NOW_MS - 60_000).toISOString(),
+      },
+      lastAudited: STALE_ISO,
+    });
+    const caseB = executeCheckPriceAvailability([webhookFreshProduct], 'prod_webhook_fresh', undefined, buildCtx());
+    assert.equal(caseB.verification_status, 'VERIFIED');
+    assert.equal(caseB.data_source, 'aixshop_shopify_webhook');
+    assert.equal(caseB.price, 189);
+
+    // Case C: Price present + fresh timestamp, but missing authoritative Shopify provenance -> NOT_VERIFIED
+    const noProvenanceProduct = buildProduct({
+      id: 'prod_no_prov',
+      sourceClassification: 'csv_import',
+      acquisitionMethod: 'csv_upload',
+      attributes: {
+        shopifyHandle: 'csv-item',
+        shopifyUpdatedAt: NOW_ISO,
+      },
+    });
+    const caseC = executeCheckPriceAvailability([noProvenanceProduct], 'prod_no_prov', undefined, buildCtx());
+    assert.equal(caseC.verification_status, 'NOT_VERIFIED');
+    assert.equal(caseC.price, null);
+    assert.equal(caseC.last_updated_at, null);
+    assert.match(caseC.reliability_note, /authoritative Shopify/i);
+
+    // Case E: Invalid timestamp strings -> NOT_VERIFIED
+    const invalidTsProduct = buildProduct({
+      id: 'prod_invalid_ts',
+      attributes: {
+        shopifyHandle: 'invalid-ts',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: 'not-a-valid-date',
+      },
+      offers: [
+        {
+          id: 'offer_invalid_ts',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/invalid-ts',
+          merchantId: 'ws_alpha',
+          lastSync: 'invalid-timestamp',
+        },
+      ],
+    });
+    const caseE = executeCheckPriceAvailability([invalidTsProduct], 'prod_invalid_ts', undefined, buildCtx());
+    assert.equal(caseE.verification_status, 'NOT_VERIFIED');
+    assert.equal(caseE.last_updated_at, null);
+
+    // Boundary check: exactly 24h -> VERIFIED; 24h + 1ms -> NOT_VERIFIED
+    const exact24hIso = new Date(NOW_MS - 24 * 60 * 60 * 1000).toISOString();
+    const over24hIso = new Date(NOW_MS - 24 * 60 * 60 * 1000 - 1).toISOString();
+
+    const exactBoundaryProduct = buildProduct({
+      id: 'prod_exact_24h',
+      attributes: {
+        shopifyHandle: 'exact-24h',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: exact24hIso,
+      },
+      offers: [
+        {
+          id: 'o_exact',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/exact-24h',
+          merchantId: 'ws_alpha',
+          lastSync: exact24hIso,
+        },
+      ],
+    });
+    assert.equal(
+      executeCheckPriceAvailability([exactBoundaryProduct], 'prod_exact_24h', undefined, buildCtx()).verification_status,
+      'VERIFIED'
+    );
+
+    const overBoundaryProduct = buildProduct({
+      id: 'prod_over_24h',
+      attributes: {
+        shopifyHandle: 'over-24h',
+        provenance: 'shopify_graphql_admin_api',
+        shopifyUpdatedAt: over24hIso,
+      },
+      offers: [
+        {
+          id: 'o_over',
+          channel: 'Direct Storefront',
+          price: 189,
+          currency: 'USD',
+          availability: 'in_stock',
+          condition: 'new',
+          url: 'https://alpha-shop.myshopify.com/products/over-24h',
+          merchantId: 'ws_alpha',
+          lastSync: over24hIso,
+        },
+      ],
+    });
+    assert.equal(
+      executeCheckPriceAvailability([overBoundaryProduct], 'prod_over_24h', undefined, buildCtx()).verification_status,
+      'NOT_VERIFIED'
+    );
+  });
+
   it('compare_products enforces count bounds and flags differing currencies, differing units, and missing specs without fabrication', () => {
     const p1 = buildProduct({
       id: 'cmp_1',

@@ -537,12 +537,14 @@ export function executeCheckPriceAvailability(
       ? 'aixshop_shopify_admin_sync'
       : 'unverified';
 
-  const timestampCandidates = [
-    parseTimestampMs(product.attributes?.shopifyUpdatedAt),
-    parseTimestampMs(primaryOffer?.lastSync),
-    parseTimestampMs(product.lastAudited),
-  ].filter((t): t is number => t !== null);
-  const latestTimestampMs = timestampCandidates.length > 0 ? Math.max(...timestampCandidates) : null;
+  const shopifySyncTimestamps = isAuthoritativeShopifySource
+    ? [
+        parseTimestampMs(product.attributes?.shopifyUpdatedAt),
+        parseTimestampMs(primaryOffer?.lastSync),
+      ].filter((t): t is number => t !== null)
+    : [];
+  const latestTimestampMs =
+    shopifySyncTimestamps.length > 0 ? Math.max(...shopifySyncTimestamps) : null;
   const lastUpdatedAt = latestTimestampMs !== null ? new Date(latestTimestampMs).toISOString() : null;
 
   const price =

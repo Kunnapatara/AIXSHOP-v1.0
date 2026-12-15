@@ -8,7 +8,13 @@
   var PRODUCT_REF_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
   var activeController = null;
-  var lifecycleBound = false;
+  var activeInitPromise = null;
+  var activeInitKey = null;
+  var activeModelContext = null;
+  var activeState = 'idle';
+  var activeResult = null;
+  var currentGeneration = 0;
+  var boundWindows = typeof WeakSet === 'function' ? new WeakSet() : [];
 
   function isWebMcpSupported(doc) {
     return Boolean(
@@ -466,6 +472,33 @@
     ];
   }
 
+  function isWindowBound(win) {
+    if (!win) return true;
+    if (typeof WeakSet === 'function' && boundWindows instanceof WeakSet) {
+      return boundWindows.has(win);
+    }
+    return Array.isArray(boundWindows) && boundWindows.indexOf(win) !== -1;
+  }
+
+  function markWindowBound(win) {
+    if (!win) return;
+    if (typeof WeakSet === 'function' && boundWindows instanceof WeakSet) {
+      boundWindows.add(win);
+    } else if (Array.isArray(boundWindows) && boundWindows.indexOf(win) === -1) {
+      boundWindows.push(win);
+    }
+  }
+
+  function formatRegistrationError(err) {
+    if (err && typeof err === 'object' && typeof err.message === 'string' && err.message) {
+      return err.message;
+    }
+    if (typeof err === 'string' && err) {
+      return err;
+    }
+    return 'Tool registration failed';
+  }
+
   function readDomConfig(doc) {
     if (!doc || typeof doc.getElementById !== 'function') return null;
     var el = doc.getElementById('aixshop-webmcp-config');
@@ -479,71 +512,233 @@
   }
 
   function destroyAixshopWebMcp() {
-    if (activeController) {
+    currentGeneration += 1;
+    var controllerToAbort = activeController;
+    activeController = null;
+    activeInitPromise = null;
+    activeInitKey = null;
+    activeModelContext = null;
+    activeState = 'idle';
+    activeResult = null;
+    if (controllerToAbort) {
       try {
-        activeController.abort();
+        controllerToAbort.abort();
       } catch (_err) {
         // Ignore teardown errors
       }
-      activeController = null;
     }
   }
 
-  function initAixshopWebMcp(options) {
+  function getRegistrationState() {
+    return {
+      state: activeState,
+      generation: currentGeneration,
+      tools: activeResult && Array.isArray(activeResult.tools) ? activeResult.tools.slice() : [],
+    };
+  }
+
+  async function initAixshopWebMcp(options) {
     var doc = (options && options.document) || (typeof document !== 'undefined' ? document : null);
     var win = (options && options.window) || root;
     var fetchFn = (options && options.fetch) || (win && typeof win.fetch === 'function' ? win.fetch.bind(win) : null);
 
     if (!isWebMcpSupported(doc)) {
-      return { registered: false, reason: 'WEBMCP_UNSUPPORTED', tools: [] };
+      return {
+        registered: false,
+        reason: 'WEBMCP_UNSUPPORTED',
+        tools: [],
+        failedTools: [],
+        errors: [],
+      };
     }
 
     var config = (options && options.config) || readDomConfig(doc);
     var shopDomain = normalizeShopDomain(config && config.shopDomain);
     var apiBase = validateHttpsApiBase(config && config.apiBase);
     if (!shopDomain || !apiBase) {
-      return { registered: false, reason: 'MISSING_OR_INVALID_CONFIG', tools: [] };
+      return {
+        registered: false,
+        reason: 'MISSING_OR_INVALID_CONFIG',
+        tools: [],
+        failedTools: [],
+        errors: [],
+      };
+    }
+
+    var initKey = shopDomain + '|' + apiBase;
+    var isControllerAlive = Boolean(activeController && !activeController.signal.aborted);
+
+    if (
+      activeInitKey === initKey &&
+      activeModelContext === doc.modelContext &&
+      isControllerAlive
+    ) {
+      if (activeState === 'pending' && activeInitPromise) {
+        return activeInitPromise;
+      }
+      if (activeState === 'registered' && activeResult) {
+        return {
+          registered: true,
+          reason: 'REGISTERED',
+          tools: activeResult.tools.slice(),
+          failedTools: [],
+          errors: [],
+          deduplicated: true,
+          abortController: activeController,
+        };
+      }
     }
 
     destroyAixshopWebMcp();
 
-    activeController = typeof AbortController === 'function' ? new AbortController() : null;
-    var registrationSignal = activeController ? activeController.signal : undefined;
+    var myGeneration = currentGeneration;
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    activeController = controller;
+    activeInitKey = initKey;
+    activeModelContext = doc.modelContext;
+    activeState = 'pending';
+    activeResult = null;
 
+    if (!isWindowBound(win) && win && typeof win.addEventListener === 'function') {
+      markWindowBound(win);
+      win.addEventListener('pagehide', destroyAixshopWebMcp);
+      win.addEventListener('beforeunload', destroyAixshopWebMcp);
+    }
+
+    var registrationSignal = controller ? controller.signal : undefined;
     var tools = createWebMcpToolDefinitions(
       { shopDomain: shopDomain, apiBase: apiBase },
       { fetchFn: fetchFn, registrationSignal: registrationSignal }
     );
 
-    var registeredNames = [];
-    for (var i = 0; i < tools.length; i++) {
-      var toolDef = tools[i];
-      try {
-        var result = doc.modelContext.registerTool(
-          toolDef,
-          registrationSignal ? { signal: registrationSignal } : undefined
-        );
-        if (result && typeof result.catch === 'function') {
-          result.catch(function () {});
-        }
-        registeredNames.push(toolDef.name);
-      } catch (_err) {
-        // Graceful degradation if browser rejects individual tool registration
+    if (tools.length === 0) {
+      if (myGeneration === currentGeneration) {
+        activeState = 'failed';
+        activeInitPromise = null;
       }
+      return {
+        registered: false,
+        reason: 'REGISTRATION_FAILED',
+        tools: [],
+        failedTools: [],
+        errors: [{ tool: null, message: 'No valid WebMCP tools could be prepared.' }],
+      };
     }
 
-    if (!lifecycleBound && win && typeof win.addEventListener === 'function') {
-      lifecycleBound = true;
-      win.addEventListener('pagehide', destroyAixshopWebMcp);
-      win.addEventListener('beforeunload', destroyAixshopWebMcp);
-    }
+    var runPromise = (async function () {
+      var perToolPromises = tools.map(function (toolDef) {
+        try {
+          var regResult = doc.modelContext.registerTool(
+            toolDef,
+            registrationSignal ? { signal: registrationSignal } : undefined
+          );
+          return Promise.resolve(regResult).then(
+            function () {
+              return { status: 'fulfilled', tool: toolDef.name };
+            },
+            function (err) {
+              return {
+                status: 'rejected',
+                tool: toolDef.name,
+                error: formatRegistrationError(err),
+              };
+            }
+          );
+        } catch (syncErr) {
+          return Promise.resolve({
+            status: 'rejected',
+            tool: toolDef.name,
+            error: formatRegistrationError(syncErr),
+          });
+        }
+      });
 
-    return {
-      registered: registeredNames.length > 0,
-      reason: registeredNames.length > 0 ? 'REGISTERED' : 'REGISTRATION_FAILED',
-      tools: registeredNames,
-      abortController: activeController,
-    };
+      var batchPromise = Promise.all(perToolPromises);
+
+      if (typeof doc.modelContext.waitForToolsUntil === 'function') {
+        try {
+          var waitResult = doc.modelContext.waitForToolsUntil(batchPromise);
+          if (waitResult && typeof waitResult.catch === 'function') {
+            waitResult.catch(function () {});
+          }
+        } catch (_waitErr) {
+          // Do not fail registration if host waitForToolsUntil throws synchronously
+        }
+      }
+
+      var outcomes = await batchPromise;
+      var registeredNames = [];
+      var failedTools = [];
+      var errors = [];
+
+      for (var i = 0; i < outcomes.length; i++) {
+        var outcome = outcomes[i];
+        if (outcome.status === 'fulfilled') {
+          registeredNames.push(outcome.tool);
+        } else {
+          failedTools.push(outcome.tool);
+          errors.push({ tool: outcome.tool, message: outcome.error });
+        }
+      }
+
+      var isSuperseded = myGeneration !== currentGeneration;
+      var isAborted = Boolean(controller && controller.signal.aborted);
+
+      if (isSuperseded || isAborted) {
+        if (controller && !controller.signal.aborted) {
+          try {
+            controller.abort();
+          } catch (_abortErr) {}
+        }
+        return {
+          registered: false,
+          reason: 'ABORTED',
+          tools: [],
+          failedTools: failedTools,
+          errors: errors,
+          superseded: isSuperseded,
+        };
+      }
+
+      if (failedTools.length > 0 || registeredNames.length !== tools.length) {
+        if (controller && !controller.signal.aborted) {
+          try {
+            controller.abort();
+          } catch (_rollbackErr) {}
+        }
+        activeState = 'failed';
+        activeInitPromise = null;
+        activeResult = null;
+        if (activeController === controller) {
+          activeController = null;
+        }
+        return {
+          registered: false,
+          reason: registeredNames.length > 0 ? 'PARTIAL_REGISTRATION_FAILED' : 'REGISTRATION_FAILED',
+          partialFailure: registeredNames.length > 0,
+          tools: [],
+          failedTools: failedTools,
+          errors: errors,
+          abortController: controller,
+        };
+      }
+
+      var successResult = {
+        registered: true,
+        reason: 'REGISTERED',
+        tools: registeredNames,
+        failedTools: [],
+        errors: [],
+        abortController: controller,
+      };
+      activeState = 'registered';
+      activeInitPromise = null;
+      activeResult = successResult;
+      return successResult;
+    })();
+
+    activeInitPromise = runPromise;
+    return runPromise;
   }
 
   var api = {
@@ -553,6 +748,7 @@
     createWebMcpToolDefinitions: createWebMcpToolDefinitions,
     initAixshopWebMcp: initAixshopWebMcp,
     destroyAixshopWebMcp: destroyAixshopWebMcp,
+    getRegistrationState: getRegistrationState,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -562,10 +758,10 @@
   if (typeof document !== 'undefined') {
     if (document.readyState === 'loading' && typeof document.addEventListener === 'function') {
       document.addEventListener('DOMContentLoaded', function () {
-        initAixshopWebMcp();
+        initAixshopWebMcp().catch(function () {});
       });
     } else {
-      initAixshopWebMcp();
+      initAixshopWebMcp().catch(function () {});
     }
   }
 })(typeof window !== 'undefined' ? window : globalThis);

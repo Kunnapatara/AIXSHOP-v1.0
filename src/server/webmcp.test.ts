@@ -503,7 +503,7 @@ describe('WebMCP Phase 1 API Routes, Tenant Security, Rate Limits & Shopify Exte
     }
   });
 
-  it('ships separate aixshop-webmcp Shopify theme extension with official imperative API and leaves structured data untouched', () => {
+  it('ships separate aixshop-webmcp Shopify theme extension with official imperative API and leaves structured data untouched', async () => {
     const rootDir = process.cwd();
     const webmcpJs = fs.readFileSync(path.join(rootDir, 'extensions/aixshop-webmcp/assets/aixshop-webmcp.js'), 'utf8');
     const webmcpLiquid = fs.readFileSync(path.join(rootDir, 'extensions/aixshop-webmcp/blocks/webmcp-tools.liquid'), 'utf8');
@@ -525,7 +525,7 @@ describe('WebMCP Phase 1 API Routes, Tenant Security, Rate Limits & Shopify Exte
     // Verify runtime behavior: graceful degradation + imperative registration + teardown abort signal
     const localRequire = createRequire(import.meta.url);
     const runtimeApi = localRequire(path.join(rootDir, 'extensions/aixshop-webmcp/assets/aixshop-webmcp.js'));
-    const unsupportedResult = runtimeApi.initAixshopWebMcp({
+    const unsupportedResult = await runtimeApi.initAixshopWebMcp({
       document: {},
       window: {},
     });
@@ -535,7 +535,7 @@ describe('WebMCP Phase 1 API Routes, Tenant Security, Rate Limits & Shopify Exte
     const registeredTools: any[] = [];
     let capturedSignal: AbortSignal | undefined;
     const listeners: Record<string, Function> = {};
-    const supportedResult = runtimeApi.initAixshopWebMcp({
+    const supportedResult = await runtimeApi.initAixshopWebMcp({
       document: {
         modelContext: {
           registerTool: (def: any, opts: { signal?: AbortSignal }) => {
