@@ -75,6 +75,37 @@ export function getDefaultMigrationsDir(): string {
 }
 
 /**
+ * Single authoritative list of required database migrations in strict application order.
+ * Shared across schema readiness checks and test fixtures to prevent drift.
+ */
+export const AUTHORITATIVE_REQUIRED_MIGRATIONS: readonly string[] = [
+  '001_initial_schema.sql',
+  '002_tenant_referential_integrity.sql',
+  '003_store_sku_limit.sql',
+  '004_backfill_store_sku_count.sql',
+  '005_billing_subscriptions.sql',
+  '006_audit_history_snapshots.sql',
+  '007_shopify_integration.sql',
+  '008_audit_composite_integrity_and_shopify_hardening.sql',
+  '009_durable_sync_runs_and_ai_discovery.sql',
+  '010_remediation_integrity_and_leases.sql',
+  '011_corrective_integrity_and_visibility_provenance.sql',
+  '012_production_blockers_integrity.sql',
+  '013_billing_webhook_recovery.sql',
+  '014_auth_recovery_and_operation_leases.sql',
+  '015_gtin_evidence_trust.sql',
+  '016_source_classification_and_domain_cleanup.sql',
+  '017_reviewer_identity_and_registry_trust.sql',
+  '018_guest_transfer_authorizations.sql',
+  '019_writeback_and_billing_emails.sql',
+  '020_platform_neutral_provenance.sql',
+  '021_email_verification_and_compliance_events.sql',
+  '022_ai_commerce_intelligence_and_domain_verification.sql',
+  '023_commerce_protection_foundation.sql',
+  '024_protection_composite_fk_delete_semantics.sql',
+];
+
+/**
  * Runs pending PostgreSQL migrations in alphabetical order.
  * Verifies SHA-256 checksums of all previously applied migrations, detects missing or altered files,
  * records checksums for newly applied migrations, and logs auditable warnings for pre-checksum legacy rows.

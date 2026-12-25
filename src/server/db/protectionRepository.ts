@@ -38,10 +38,46 @@ export interface ProtectionSchemaReadinessResult {
   migrationApplied: boolean;
   checksumVerified: boolean;
   missingTables: string[];
+  appliedMigrations?: string[];
+  pendingMigrations?: string[];
+  invalidForeignKeys?: string[];
   error?: string;
 }
 
 export const PROTECTION_MIGRATION_FILE = '023_commerce_protection_foundation.sql';
+export const PROTECTION_FK_FIX_MIGRATION_FILE = '024_protection_composite_fk_delete_semantics.sql';
+
+export const PROTECTION_REQUIRED_MIGRATIONS: readonly string[] = [
+  PROTECTION_MIGRATION_FILE,
+  PROTECTION_FK_FIX_MIGRATION_FILE,
+];
+
+export const PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS: readonly {
+  table: string;
+  constraintName: string;
+  nullableColumn: string;
+}[] = [
+  {
+    table: 'catalog_change_events',
+    constraintName: 'fk_protection_change_events_prev_snap_ws',
+    nullableColumn: 'previous_snapshot_id',
+  },
+  {
+    table: 'catalog_change_events',
+    constraintName: 'fk_protection_change_events_curr_snap_ws',
+    nullableColumn: 'current_snapshot_id',
+  },
+  {
+    table: 'merchant_alerts',
+    constraintName: 'fk_protection_alerts_issue_ws',
+    nullableColumn: 'issue_id',
+  },
+  {
+    table: 'recovery_workflow_events',
+    constraintName: 'fk_protection_recovery_verif_ws',
+    nullableColumn: 'verification_run_id',
+  },
+];
 
 export const PROTECTION_REQUIRED_TABLES: readonly string[] = [
   'catalog_product_snapshots',

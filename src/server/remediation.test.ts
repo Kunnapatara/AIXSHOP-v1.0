@@ -8,6 +8,16 @@ import { createApp } from './app';
 import { MemoryRepository } from './db/memoryRepository';
 import { PostgresRepository } from './db/postgresRepository';
 import {
+  AUTHORITATIVE_REQUIRED_MIGRATIONS,
+  computeMigrationChecksum,
+  getDefaultMigrationsDir,
+} from './db/migrate';
+import {
+  PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS,
+  PROTECTION_REQUIRED_MIGRATIONS,
+  PROTECTION_REQUIRED_TABLES,
+} from './db/protectionRepository';
+import {
   evaluateFeedReadiness,
   exportToCsv,
   mapProductToGmcRow,
@@ -885,30 +895,26 @@ describe('AIXSHOP v1.0 — Remediation Verification Suite (C1-C3, E1-E2, M010-S,
         'email_verification_tokens', 'shopify_compliance_events',
         'store_knowledge_profiles', 'domain_verification_challenges',
         'product_intelligence_snapshots', 'feed_platform_statuses',
+        ...PROTECTION_REQUIRED_TABLES,
       ];
       const validCols = [
         { table_name: 'variants', column_name: 'price', data_type: 'numeric', numeric_precision: 14, numeric_scale: 2, is_nullable: 'NO', character_maximum_length: null },
         { table_name: 'sessions', column_name: 'session_token_hash', data_type: 'character varying', numeric_precision: null, numeric_scale: null, is_nullable: 'NO', character_maximum_length: 128 },
         { table_name: 'products', column_name: 'workspace_id', data_type: 'character varying', numeric_precision: null, numeric_scale: null, is_nullable: 'NO', character_maximum_length: 64 },
       ];
-      const validMigs = [
-        '001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql',
-        '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql',
-        '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql',
-        '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql',
-        '011_corrective_integrity_and_visibility_provenance.sql',
-        '012_production_blockers_integrity.sql',
-        '013_billing_webhook_recovery.sql',
-        '014_auth_recovery_and_operation_leases.sql',
-        '015_gtin_evidence_trust.sql',
-        '016_source_classification_and_domain_cleanup.sql',
-        '017_reviewer_identity_and_registry_trust.sql',
-        '018_guest_transfer_authorizations.sql',
-        '019_writeback_and_billing_emails.sql',
-        '020_platform_neutral_provenance.sql',
-        '021_email_verification_and_compliance_events.sql',
-        '022_ai_commerce_intelligence_and_domain_verification.sql',
-      ];
+      const validMigs = [...AUTHORITATIVE_REQUIRED_MIGRATIONS];
+      const protectionChecksums = new Map(
+        PROTECTION_REQUIRED_MIGRATIONS.map((id) => [
+          id,
+          computeMigrationChecksum(fs.readFileSync(path.join(getDefaultMigrationsDir(), id), 'utf8')),
+        ])
+      );
+      const protectionFkRows = PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS.map((f) => ({
+        table_name: f.table,
+        constraint_name: f.constraintName,
+        confdeltype: 'n',
+        delete_set_cols: f.nullableColumn,
+      }));
       const baseConstraints = [
         { source_schema: 'tenant_prod', source_table: 'stores', target_schema: '', target_table: '', constraint_name: 'uq_stores_ws_id', constraint_type: 'u', source_columns: 'workspace_id,id', target_columns: '', is_partial_index: false },
         { source_schema: 'tenant_prod', source_table: 'audit_runs', target_schema: '', target_table: '', constraint_name: 'uq_audit_runs_ws_id', constraint_type: 'u', source_columns: 'workspace_id,id', target_columns: '', is_partial_index: false },
@@ -937,7 +943,13 @@ describe('AIXSHOP v1.0 — Remediation Verification Suite (C1-C3, E1-E2, M010-S,
               if (sql.includes('FROM information_schema.table_constraints')) {
                 return { rows: [{ source_schema: 'tenant_prod', source_table: 'products', source_column: 'workspace_id', target_schema: 'tenant_prod', target_table: 'workspaces', target_column: 'id', on_delete: 'CASCADE' }] };
               }
+              if (sql.includes('FROM schema_migrations') && sql.includes('ANY($1::text[])')) {
+                return {
+                  rows: PROTECTION_REQUIRED_MIGRATIONS.map(id => ({ id, checksum: protectionChecksums.get(id) ?? null })),
+                };
+              }
               if (sql.includes('FROM schema_migrations')) return { rows: validMigs.map(id => ({ id })) };
+              if (sql.includes('FROM pg_constraint') && sql.includes('confdelsetcols')) return { rows: protectionFkRows };
               if (sql.includes('FROM pg_constraint')) return { rows: constraints };
               return { rows: [] };
             },

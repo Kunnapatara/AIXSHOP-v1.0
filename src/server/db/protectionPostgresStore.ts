@@ -44,7 +44,10 @@ import {
   generateProtectionId,
   normalizeAndValidateFinancialImpact,
   normalizeIsoTimestamp,
+  PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS,
+  PROTECTION_FK_FIX_MIGRATION_FILE,
   PROTECTION_MIGRATION_FILE,
+  PROTECTION_REQUIRED_MIGRATIONS,
   PROTECTION_REQUIRED_TABLES,
   ProtectionRepository,
   ProtectionSchemaReadinessResult,
@@ -306,31 +309,111 @@ export class ProtectionPostgresStore implements ProtectionRepository {
       const existingTables = new Set(tableRes.rows.map((r) => String(r.table_name).toLowerCase()));
       const missingTables = PROTECTION_REQUIRED_TABLES.filter((t) => !existingTables.has(t));
 
-      let migrationApplied = false;
+      const appliedMigrations: string[] = [];
+      const pendingMigrations: string[] = [];
       let checksumVerified = false;
+
       if (existingTables.has('schema_migrations')) {
         const migRes = await this.queryFn<{ id: string; checksum: string | null }>(
-          `SELECT id, checksum FROM schema_migrations WHERE id = $1`,
-          [PROTECTION_MIGRATION_FILE]
+          `SELECT id, checksum FROM schema_migrations WHERE id = ANY($1::text[])`,
+          [[...PROTECTION_REQUIRED_MIGRATIONS]]
         );
-        if (migRes.rows.length > 0) {
-          migrationApplied = true;
-          const recorded = migRes.rows[0].checksum;
-          const migPath = path.join(getDefaultMigrationsDir(), PROTECTION_MIGRATION_FILE);
-          if (recorded && fs.existsSync(migPath)) {
-            const diskChecksum = computeMigrationChecksum(fs.readFileSync(migPath, 'utf8'));
-            checksumVerified = recorded === diskChecksum;
+        const migMap = new Map(migRes.rows.map((r) => [String(r.id), r.checksum ?? null]));
+        const migrationsDir = getDefaultMigrationsDir();
+
+        let allChecksumsMatch = true;
+        for (const requiredId of PROTECTION_REQUIRED_MIGRATIONS) {
+          if (!migMap.has(requiredId)) {
+            pendingMigrations.push(requiredId);
+            allChecksumsMatch = false;
+            continue;
+          }
+          appliedMigrations.push(requiredId);
+          const recorded = migMap.get(requiredId);
+          const migPath = path.join(migrationsDir, requiredId);
+          if (!recorded || !fs.existsSync(migPath)) {
+            allChecksumsMatch = false;
+            continue;
+          }
+          const diskChecksum = computeMigrationChecksum(fs.readFileSync(migPath, 'utf8'));
+          if (recorded !== diskChecksum) {
+            allChecksumsMatch = false;
+          }
+        }
+        checksumVerified = pendingMigrations.length === 0 && allChecksumsMatch;
+      } else {
+        pendingMigrations.push(...PROTECTION_REQUIRED_MIGRATIONS);
+      }
+
+      const migrationApplied = pendingMigrations.length === 0;
+      const invalidForeignKeys: string[] = [];
+
+      // Verify PostgreSQL 15+/16 column-specific ON DELETE SET NULL (<nullable_col>) so workspace_id is never nulled
+      if (missingTables.length === 0 && migrationApplied) {
+        const fkRes = await this.queryFn<{
+          table_name: string;
+          constraint_name: string;
+          confdeltype: string;
+          delete_set_cols: string | null;
+        }>(
+          `SELECT
+             src_t.relname AS table_name,
+             c.conname AS constraint_name,
+             c.confdeltype::text AS confdeltype,
+             (
+               SELECT string_agg(att.attname, ',' ORDER BY u.attpos)
+               FROM unnest(c.confdelsetcols) WITH ORDINALITY AS u(attnum, attpos)
+               JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = u.attnum
+             ) AS delete_set_cols
+           FROM pg_constraint c
+           JOIN pg_class src_t ON c.conrelid = src_t.oid
+           JOIN pg_namespace src_ns ON src_t.relnamespace = src_ns.oid
+           WHERE src_ns.nspname = current_schema()
+             AND c.contype = 'f'
+             AND c.conname = ANY($1::text[])`,
+          [PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS.map((f) => f.constraintName)]
+        );
+
+        const fkMap = new Map(fkRes.rows.map((r) => [String(r.constraint_name), r]));
+        for (const expected of PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS) {
+          const actual = fkMap.get(expected.constraintName);
+          if (!actual) {
+            invalidForeignKeys.push(`${expected.table}.${expected.constraintName} (missing)`);
+            continue;
+          }
+          if (actual.confdeltype !== 'n') {
+            invalidForeignKeys.push(
+              `${expected.table}.${expected.constraintName} (expected ON DELETE SET NULL, got "${actual.confdeltype}")`
+            );
+            continue;
+          }
+          const deleteCols = actual.delete_set_cols
+            ? actual.delete_set_cols.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+            : [];
+          if (deleteCols.length !== 1 || deleteCols[0] !== expected.nullableColumn) {
+            invalidForeignKeys.push(
+              `${expected.table}.${expected.constraintName} (expected ON DELETE SET NULL (${expected.nullableColumn}), got [${deleteCols.join(', ') || 'ALL COLUMNS'}])`
+            );
           }
         }
       }
 
-      const isReady = missingTables.length === 0 && migrationApplied && checksumVerified;
+      const isReady =
+        missingTables.length === 0 &&
+        migrationApplied &&
+        checksumVerified &&
+        invalidForeignKeys.length === 0;
+      const latestMigrationId = PROTECTION_FK_FIX_MIGRATION_FILE;
+
       return {
         isReady,
-        migrationId: PROTECTION_MIGRATION_FILE,
+        migrationId: isReady ? latestMigrationId : (pendingMigrations[0] ?? PROTECTION_MIGRATION_FILE),
         migrationApplied,
         checksumVerified,
         missingTables,
+        appliedMigrations,
+        pendingMigrations,
+        ...(invalidForeignKeys.length > 0 ? { invalidForeignKeys } : {}),
         ...(isReady
           ? {}
           : {
@@ -338,8 +421,10 @@ export class ProtectionPostgresStore implements ProtectionRepository {
                 missingTables.length > 0
                   ? `Missing protection tables: ${missingTables.join(', ')}. Run "npm run db:migrate".`
                   : !migrationApplied
-                  ? `Migration ${PROTECTION_MIGRATION_FILE} has not been applied. Run "npm run db:migrate".`
-                  : `Checksum mismatch for ${PROTECTION_MIGRATION_FILE}.`,
+                  ? `Pending protection migration(s): ${pendingMigrations.join(', ')}. Run "npm run db:migrate".`
+                  : !checksumVerified
+                  ? `Checksum mismatch or missing migration checksum for protection migrations (${PROTECTION_REQUIRED_MIGRATIONS.join(', ')}).`
+                  : `Invalid protection composite FK delete semantics: ${invalidForeignKeys.join('; ')}. Run "npm run db:migrate".`,
             }),
       };
     } catch (err) {
@@ -349,6 +434,7 @@ export class ProtectionPostgresStore implements ProtectionRepository {
         migrationApplied: false,
         checksumVerified: false,
         missingTables: [...PROTECTION_REQUIRED_TABLES],
+        pendingMigrations: [...PROTECTION_REQUIRED_MIGRATIONS],
         error: sanitizeDiagnosticMessage(err),
       };
     }
@@ -407,15 +493,26 @@ export class ProtectionPostgresStore implements ProtectionRepository {
       return { snapshot: mapSnapshotRow(insertRes.rows[0]), deduplicated: false };
     }
 
-    const fallback = await this.queryFn(
-      `SELECT * FROM catalog_product_snapshots
-       WHERE workspace_id = $1 AND store_id = $2 AND product_id = $3
-         AND COALESCE(variant_id, '__product__') = COALESCE($4, '__product__')
-         AND content_hash = $5
-       ORDER BY captured_at DESC
-       LIMIT 1`,
-      [workspaceId, storeId, input.productId, variantId, input.contentHash]
-    );
+    const fallback =
+      sourceVersion !== null
+        ? await this.queryFn(
+            `SELECT * FROM catalog_product_snapshots
+             WHERE workspace_id = $1 AND store_id = $2 AND product_id = $3
+               AND COALESCE(variant_id, '__product__') = COALESCE($4, '__product__')
+               AND content_hash = $5 AND source_version = $6
+             ORDER BY captured_at DESC
+             LIMIT 1`,
+            [workspaceId, storeId, input.productId, variantId, input.contentHash, sourceVersion]
+          )
+        : await this.queryFn(
+            `SELECT * FROM catalog_product_snapshots
+             WHERE workspace_id = $1 AND store_id = $2 AND product_id = $3
+               AND COALESCE(variant_id, '__product__') = COALESCE($4, '__product__')
+               AND content_hash = $5
+             ORDER BY captured_at DESC
+             LIMIT 1`,
+            [workspaceId, storeId, input.productId, variantId, input.contentHash]
+          );
     if (fallback.rows.length === 0) {
       throw new ProtectionStoreError('DUPLICATE_EVENT', 'Snapshot insert conflicted without an existing visible row.');
     }

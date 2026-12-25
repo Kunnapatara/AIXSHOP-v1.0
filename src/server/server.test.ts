@@ -8,7 +8,18 @@ import { createApp } from './app';
 import { MemoryRepository } from './db/memoryRepository';
 import { PostgresRepository } from './db/postgresRepository';
 import { getDatabaseRepository, setDatabaseRepository, getPostgresPoolConfig } from './db/index';
-import { runMigrations, checkMigrationStatus } from './db/migrate';
+import {
+  AUTHORITATIVE_REQUIRED_MIGRATIONS,
+  computeMigrationChecksum,
+  getDefaultMigrationsDir,
+  runMigrations,
+  checkMigrationStatus,
+} from './db/migrate';
+import {
+  PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS,
+  PROTECTION_REQUIRED_MIGRATIONS,
+  PROTECTION_REQUIRED_TABLES,
+} from './db/protectionRepository';
 import { Pool } from 'pg';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1347,30 +1358,7 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
           }
           if (sql.includes('SELECT id FROM schema_migrations')) {
             return {
-              rows: [
-                { id: '001_initial_schema.sql' },
-                { id: '002_tenant_referential_integrity.sql' },
-                { id: '003_store_sku_limit.sql' },
-                { id: '004_backfill_store_sku_count.sql' },
-                { id: '005_billing_subscriptions.sql' },
-                { id: '006_audit_history_snapshots.sql' },
-                { id: '007_shopify_integration.sql' },
-                { id: '008_audit_composite_integrity_and_shopify_hardening.sql' },
-                { id: '009_durable_sync_runs_and_ai_discovery.sql' },
-                { id: '010_remediation_integrity_and_leases.sql' },
-                { id: '011_corrective_integrity_and_visibility_provenance.sql' },
-                { id: '012_production_blockers_integrity.sql' },
-                { id: '013_billing_webhook_recovery.sql' },
-                { id: '014_auth_recovery_and_operation_leases.sql' },
-                { id: '015_gtin_evidence_trust.sql' },
-                { id: '016_source_classification_and_domain_cleanup.sql' },
-                { id: '017_reviewer_identity_and_registry_trust.sql' },
-                { id: '018_guest_transfer_authorizations.sql' },
-                { id: '019_writeback_and_billing_emails.sql' },
-                { id: '020_platform_neutral_provenance.sql' },
-                { id: '021_email_verification_and_compliance_events.sql' },
-                { id: '022_ai_commerce_intelligence_and_domain_verification.sql' },
-              ],
+              rows: AUTHORITATIVE_REQUIRED_MIGRATIONS.map(id => ({ id })),
             };
           }
           return { rows: [] };
@@ -1380,7 +1368,7 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
       const status = await checkMigrationStatus(pool);
       assert.equal(status.isUpToDate, true);
       assert.equal(status.pendingCount, 0);
-      assert.equal(status.appliedCount, 22);
+      assert.equal(status.appliedCount, AUTHORITATIVE_REQUIRED_MIGRATIONS.length);
 
       const queries = getExecutedQueries();
       assert.ok(!queries.some((q) => q.includes('BEGIN') || q.includes('INSERT') || q.includes('CREATE')), 'Must be strictly read-only');
@@ -1418,30 +1406,13 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
 
   // 8. PostgreSQL Schema Readiness Accuracy & Constraints (Task 2)
   describe('PostgreSQL Schema Readiness Accuracy & Constraints', () => {
-    const ALL_REQUIRED_MIGRATIONS = [
-      '001_initial_schema.sql',
-      '002_tenant_referential_integrity.sql',
-      '003_store_sku_limit.sql',
-      '004_backfill_store_sku_count.sql',
-      '005_billing_subscriptions.sql',
-      '006_audit_history_snapshots.sql',
-      '007_shopify_integration.sql',
-      '008_audit_composite_integrity_and_shopify_hardening.sql',
-      '009_durable_sync_runs_and_ai_discovery.sql',
-      '010_remediation_integrity_and_leases.sql',
-      '011_corrective_integrity_and_visibility_provenance.sql',
-      '012_production_blockers_integrity.sql',
-      '013_billing_webhook_recovery.sql',
-      '014_auth_recovery_and_operation_leases.sql',
-      '015_gtin_evidence_trust.sql',
-      '016_source_classification_and_domain_cleanup.sql',
-      '017_reviewer_identity_and_registry_trust.sql',
-      '018_guest_transfer_authorizations.sql',
-      '019_writeback_and_billing_emails.sql',
-      '020_platform_neutral_provenance.sql',
-      '021_email_verification_and_compliance_events.sql',
-      '022_ai_commerce_intelligence_and_domain_verification.sql',
-    ];
+    const ALL_REQUIRED_MIGRATIONS = [...AUTHORITATIVE_REQUIRED_MIGRATIONS];
+    const validProtectionChecksums = new Map(
+      PROTECTION_REQUIRED_MIGRATIONS.map((id) => [
+        id,
+        computeMigrationChecksum(fs.readFileSync(path.join(getDefaultMigrationsDir(), id), 'utf8')),
+      ])
+    );
 
     function createMockPostgresPool(options: {
       columnRows: any[];
@@ -1449,6 +1420,9 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
       catalogConstraints?: any[];
       appliedMigrations?: string[];
       missingTable?: boolean;
+      missingTableName?: string;
+      protectionChecksums?: Record<string, string | null>;
+      protectionFkRows?: any[];
       queryReject?: Error;
       currentSchema?: string;
     }) {
@@ -1468,7 +1442,14 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
         'email_verification_tokens', 'shopify_compliance_events',
         'store_knowledge_profiles', 'domain_verification_challenges',
         'product_intelligence_snapshots', 'feed_platform_statuses',
+        ...PROTECTION_REQUIRED_TABLES,
       ];
+      const defaultProtectionFkRows = PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS.map((f) => ({
+        table_name: f.table,
+        constraint_name: f.constraintName,
+        confdeltype: 'n',
+        delete_set_cols: f.nullableColumn,
+      }));
 
       const defaultFkRows = [
         {
@@ -1649,8 +1630,9 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
             return { rows: [{ schema_name: options.currentSchema || 'public' }] };
           }
           if (sql.includes('information_schema.tables')) {
+            const tableToOmit = options.missingTableName || (options.missingTable ? 'variants' : null);
             return {
-              rows: (options.missingTable ? allRequiredTables.filter(t => t !== 'variants') : allRequiredTables).map(t => ({ table_name: t })),
+              rows: (tableToOmit ? allRequiredTables.filter(t => t !== tableToOmit) : allRequiredTables).map(t => ({ table_name: t })),
             };
           }
           if (sql.includes('information_schema.columns')) {
@@ -1658,6 +1640,9 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
           }
           if (sql.includes('information_schema.table_constraints')) {
             return { rows: options.fkRows !== undefined ? options.fkRows : defaultFkRows };
+          }
+          if (sql.includes('pg_constraint') && sql.includes('confdelsetcols')) {
+            return { rows: options.protectionFkRows !== undefined ? options.protectionFkRows : defaultProtectionFkRows };
           }
           if (sql.includes('pg_constraint')) {
             if (options.catalogConstraints !== undefined) {
@@ -1672,6 +1657,18 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
               return { rows: [...options.catalogConstraints, ...extraConstraints] };
             }
             return { rows: defaultConstraints };
+          }
+          if (sql.includes('SELECT id, checksum FROM schema_migrations') && sql.includes('ANY($1::text[])')) {
+            const applied = new Set(options.appliedMigrations || ALL_REQUIRED_MIGRATIONS);
+            return {
+              rows: PROTECTION_REQUIRED_MIGRATIONS.filter(id => applied.has(id)).map(id => ({
+                id,
+                checksum:
+                  options.protectionChecksums && id in options.protectionChecksums
+                    ? options.protectionChecksums[id]
+                    : (validProtectionChecksums.get(id) ?? null),
+              })),
+            };
           }
           if (sql.includes('SELECT id FROM schema_migrations')) {
             return { rows: (options.appliedMigrations || ALL_REQUIRED_MIGRATIONS).map(id => ({ id })) };
@@ -1878,7 +1875,7 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(1));
       assert.match(res.error!, /Required migration "002_tenant_referential_integrity\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true, 'Must release client back to pool on pending migration');
     });
@@ -1886,11 +1883,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15b. checkSchemaReadiness fails when 004_backfill_store_sku_count.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 3),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(3));
       assert.match(res.error!, /Required migration "004_backfill_store_sku_count\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true, 'Must release client back to pool on pending migration');
     });
@@ -1898,11 +1895,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15c. checkSchemaReadiness fails when 005_billing_subscriptions.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 4),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(4));
       assert.match(res.error!, /Required migration "005_billing_subscriptions\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true, 'Must release client back to pool on pending migration');
     });
@@ -1910,11 +1907,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15d. checkSchemaReadiness fails when 006_audit_history_snapshots.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 5),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(5));
       assert.match(res.error!, /Required migration "006_audit_history_snapshots\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -1922,11 +1919,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15e. checkSchemaReadiness fails when 007_shopify_integration.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 6),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(6));
       assert.match(res.error!, /Required migration "007_shopify_integration\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -1934,11 +1931,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15f. checkSchemaReadiness fails when 008_audit_composite_integrity_and_shopify_hardening.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 7),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(7));
       assert.match(res.error!, /Required migration "008_audit_composite_integrity_and_shopify_hardening\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -1946,11 +1943,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15g. checkSchemaReadiness fails when 009_durable_sync_runs_and_ai_discovery.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 8),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(8));
       assert.match(res.error!, /Required migration "009_durable_sync_runs_and_ai_discovery\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -1958,11 +1955,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15h. checkSchemaReadiness fails when 010_remediation_integrity_and_leases.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 9),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(9));
       assert.match(res.error!, /Required migration "010_remediation_integrity_and_leases\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -1970,11 +1967,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15i. checkSchemaReadiness fails when 011_corrective_integrity_and_visibility_provenance.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 10),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(10));
       assert.match(res.error!, /Required migration "011_corrective_integrity_and_visibility_provenance\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -1982,11 +1979,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15j. checkSchemaReadiness fails when 012_production_blockers_integrity.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 11),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(11));
       assert.match(res.error!, /Required migration "012_production_blockers_integrity\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -1994,11 +1991,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15k. checkSchemaReadiness fails when 013_billing_webhook_recovery.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 12),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(12));
       assert.match(res.error!, /Required migration "013_billing_webhook_recovery\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -2006,11 +2003,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15l. checkSchemaReadiness fails when 014_auth_recovery_and_operation_leases.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 13),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(13));
       assert.match(res.error!, /Required migration "014_auth_recovery_and_operation_leases\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -2018,11 +2015,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15m. checkSchemaReadiness fails when 015_gtin_evidence_trust.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 14),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(14));
       assert.match(res.error!, /Required migration "015_gtin_evidence_trust\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -2030,11 +2027,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15n. checkSchemaReadiness fails when 016_source_classification_and_domain_cleanup.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 15),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(15));
       assert.match(res.error!, /Required migration "016_source_classification_and_domain_cleanup\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -2042,11 +2039,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15o. checkSchemaReadiness fails when 017_reviewer_identity_and_registry_trust.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 16),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(16));
       assert.match(res.error!, /Required migration "017_reviewer_identity_and_registry_trust\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -2054,11 +2051,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15p. checkSchemaReadiness fails when 018_guest_transfer_authorizations.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: ['001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql', '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql', '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql', '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql', '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql', '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql', '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql', '017_reviewer_identity_and_registry_trust.sql'],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 17),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['018_guest_transfer_authorizations.sql', '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(17));
       assert.match(res.error!, /Required migration "018_guest_transfer_authorizations\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -2066,20 +2063,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15q. checkSchemaReadiness fails when 019_writeback_and_billing_emails.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: [
-          '001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql',
-          '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql',
-          '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql',
-          '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql',
-          '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql',
-          '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql',
-          '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql',
-          '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql',
-        ],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 18),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(18));
       assert.match(res.error!, /Required migration "019_writeback_and_billing_emails\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -2087,21 +2075,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15r. checkSchemaReadiness fails when 020_platform_neutral_provenance.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: [
-          '001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql',
-          '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql',
-          '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql',
-          '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql',
-          '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql',
-          '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql',
-          '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql',
-          '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql',
-          '019_writeback_and_billing_emails.sql',
-        ],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 19),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['020_platform_neutral_provenance.sql', '021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(19));
       assert.match(res.error!, /Required migration "020_platform_neutral_provenance\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -2109,21 +2087,11 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15s. checkSchemaReadiness fails when 021_email_verification_and_compliance_events.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: [
-          '001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql',
-          '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql',
-          '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql',
-          '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql',
-          '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql',
-          '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql',
-          '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql',
-          '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql',
-          '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql',
-        ],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 20),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['021_email_verification_and_compliance_events.sql', '022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(20));
       assert.match(res.error!, /Required migration "021_email_verification_and_compliance_events\.sql" has not been applied/);
       assert.equal(getReleaseCalled(), true);
     });
@@ -2131,23 +2099,67 @@ describe('AIXSHOP v1.0 — Production Backend Foundation & Multi-Tenant Tests', 
     test('[Mock Unit Test] 15t. checkSchemaReadiness fails when 022_ai_commerce_intelligence_and_domain_verification.sql is pending', async () => {
       const { repo, getReleaseCalled } = createMockPostgresPool({
         columnRows: validColumns,
-        appliedMigrations: [
-          '001_initial_schema.sql', '002_tenant_referential_integrity.sql', '003_store_sku_limit.sql',
-          '004_backfill_store_sku_count.sql', '005_billing_subscriptions.sql', '006_audit_history_snapshots.sql',
-          '007_shopify_integration.sql', '008_audit_composite_integrity_and_shopify_hardening.sql',
-          '009_durable_sync_runs_and_ai_discovery.sql', '010_remediation_integrity_and_leases.sql',
-          '011_corrective_integrity_and_visibility_provenance.sql', '012_production_blockers_integrity.sql',
-          '013_billing_webhook_recovery.sql', '014_auth_recovery_and_operation_leases.sql',
-          '015_gtin_evidence_trust.sql', '016_source_classification_and_domain_cleanup.sql',
-          '017_reviewer_identity_and_registry_trust.sql', '018_guest_transfer_authorizations.sql',
-          '019_writeback_and_billing_emails.sql', '020_platform_neutral_provenance.sql',
-          '021_email_verification_and_compliance_events.sql',
-        ],
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 21),
       });
       const res = await repo.checkSchemaReadiness();
       assert.equal(res.isReady, false);
-      assert.deepEqual(res.pendingMigrations, ['022_ai_commerce_intelligence_and_domain_verification.sql']);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(21));
       assert.match(res.error!, /Required migration "022_ai_commerce_intelligence_and_domain_verification\.sql" has not been applied/);
+      assert.equal(getReleaseCalled(), true);
+    });
+
+    test('[Mock Unit Test] 15u. checkSchemaReadiness fails when 023_commerce_protection_foundation.sql is pending', async () => {
+      const { repo, getReleaseCalled } = createMockPostgresPool({
+        columnRows: validColumns,
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 22),
+      });
+      const res = await repo.checkSchemaReadiness();
+      assert.equal(res.isReady, false);
+      assert.deepEqual(res.pendingMigrations, ALL_REQUIRED_MIGRATIONS.slice(22));
+      assert.match(res.error!, /Required migration "023_commerce_protection_foundation\.sql" has not been applied/);
+      assert.equal(getReleaseCalled(), true);
+    });
+
+    test('[Mock Unit Test] 15v. checkSchemaReadiness fails when 024_protection_composite_fk_delete_semantics.sql is pending', async () => {
+      const { repo, getReleaseCalled } = createMockPostgresPool({
+        columnRows: validColumns,
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS.slice(0, 23),
+      });
+      const res = await repo.checkSchemaReadiness();
+      assert.equal(res.isReady, false);
+      assert.deepEqual(res.pendingMigrations, ['024_protection_composite_fk_delete_semantics.sql']);
+      assert.match(res.error!, /Required migration "024_protection_composite_fk_delete_semantics\.sql" has not been applied/);
+      assert.equal(getReleaseCalled(), true);
+    });
+
+    test('[Mock Unit Test] 15w. checkSchemaReadiness fails when Protection migration checksum mismatches or is missing', async () => {
+      const { repo, getReleaseCalled } = createMockPostgresPool({
+        columnRows: validColumns,
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS,
+        protectionChecksums: {
+          '023_commerce_protection_foundation.sql': '0'.repeat(64),
+        },
+      });
+      const res = await repo.checkSchemaReadiness();
+      assert.equal(res.isReady, false);
+      assert.match(res.error!, /Checksum mismatch|missing migration checksum/i);
+      assert.equal(getReleaseCalled(), true);
+    });
+
+    test('[Mock Unit Test] 15x. checkSchemaReadiness fails when Protection composite FK lacks column-specific ON DELETE SET NULL', async () => {
+      const { repo, getReleaseCalled } = createMockPostgresPool({
+        columnRows: validColumns,
+        appliedMigrations: ALL_REQUIRED_MIGRATIONS,
+        protectionFkRows: PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS.map((f, idx) => ({
+          table_name: f.table,
+          constraint_name: f.constraintName,
+          confdeltype: 'n',
+          delete_set_cols: idx === 0 ? null : f.nullableColumn,
+        })),
+      });
+      const res = await repo.checkSchemaReadiness();
+      assert.equal(res.isReady, false);
+      assert.match(res.error!, /fk_protection_change_events_prev_snap_ws.*ON DELETE SET NULL \(previous_snapshot_id\)/);
       assert.equal(getReleaseCalled(), true);
     });
 

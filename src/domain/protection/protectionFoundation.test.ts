@@ -9,7 +9,10 @@ import {
   type ProductSnapshotData,
 } from './index';
 import {
+  PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS,
+  PROTECTION_FK_FIX_MIGRATION_FILE,
   PROTECTION_MIGRATION_FILE,
+  PROTECTION_REQUIRED_MIGRATIONS,
   PROTECTION_REQUIRED_TABLES,
 } from '../../server/db/protectionRepository';
 import { ProtectionMemoryStore } from '../../server/db/protectionMemoryStore';
@@ -17,6 +20,7 @@ import { ProtectionPostgresStore } from '../../server/db/protectionPostgresStore
 import { MemoryRepository } from '../../server/db/memoryRepository';
 import { PostgresRepository } from '../../server/db/postgresRepository';
 import {
+  AUTHORITATIVE_REQUIRED_MIGRATIONS,
   computeMigrationChecksum,
   getDefaultMigrationsDir,
 } from '../../server/db/migrate';
@@ -594,11 +598,16 @@ describe('Commerce Protection Foundation — Domain & Store Contracts', () => {
 
   it('ProtectionPostgresStore query-contract test (mock queryFn — NOT live PostgreSQL)', async () => {
     const calls: Array<{ sql: string; params?: unknown[] }> = [];
-    const migrationSql = fs.readFileSync(
-      path.join(getDefaultMigrationsDir(), PROTECTION_MIGRATION_FILE),
-      'utf8'
+    const checksums = new Map(
+      PROTECTION_REQUIRED_MIGRATIONS.map((id) => [
+        id,
+        computeMigrationChecksum(fs.readFileSync(path.join(getDefaultMigrationsDir(), id), 'utf8')),
+      ])
     );
-    const expectedChecksum = computeMigrationChecksum(migrationSql);
+
+    let simulateMissing024 = false;
+    let simulateNullConfdelsetcols = false;
+    let simulateBadChecksum = false;
 
     const store = new ProtectionPostgresStore({
       queryFn: async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
@@ -610,9 +619,27 @@ describe('Commerce Protection Foundation — Domain & Store Contracts', () => {
           };
         }
         if (sql.includes('schema_migrations')) {
+          const rows = PROTECTION_REQUIRED_MIGRATIONS.filter(
+            (id) => !(simulateMissing024 && id === PROTECTION_FK_FIX_MIGRATION_FILE)
+          ).map((id) => ({
+            id,
+            checksum: simulateBadChecksum && id === PROTECTION_MIGRATION_FILE ? 'f'.repeat(64) : checksums.get(id),
+          }));
           return {
-            rows: [{ id: PROTECTION_MIGRATION_FILE, checksum: expectedChecksum }] as T[],
-            rowCount: 1,
+            rows: rows as T[],
+            rowCount: rows.length,
+          };
+        }
+        if (sql.includes('pg_constraint') && sql.includes('confdelsetcols')) {
+          const rows = PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS.map((f, idx) => ({
+            table_name: f.table,
+            constraint_name: f.constraintName,
+            confdeltype: 'n',
+            delete_set_cols: simulateNullConfdelsetcols && idx === 0 ? null : f.nullableColumn,
+          }));
+          return {
+            rows: rows as T[],
+            rowCount: rows.length,
           };
         }
         if (sql.includes('INSERT INTO catalog_change_events')) {
@@ -648,9 +675,28 @@ describe('Commerce Protection Foundation — Domain & Store Contracts', () => {
 
     const readiness = await store.checkProtectionSchemaReadiness();
     assert.equal(readiness.isReady, true);
-    assert.equal(readiness.migrationId, PROTECTION_MIGRATION_FILE);
+    assert.equal(readiness.migrationId, PROTECTION_FK_FIX_MIGRATION_FILE);
     assert.equal(readiness.checksumVerified, true);
     assert.deepEqual(readiness.missingTables, []);
+    assert.deepEqual(readiness.pendingMigrations, []);
+
+    simulateMissing024 = true;
+    const missing024 = await store.checkProtectionSchemaReadiness();
+    assert.equal(missing024.isReady, false);
+    assert.deepEqual(missing024.pendingMigrations, [PROTECTION_FK_FIX_MIGRATION_FILE]);
+    simulateMissing024 = false;
+
+    simulateBadChecksum = true;
+    const badChecksum = await store.checkProtectionSchemaReadiness();
+    assert.equal(badChecksum.isReady, false);
+    assert.equal(badChecksum.checksumVerified, false);
+    simulateBadChecksum = false;
+
+    simulateNullConfdelsetcols = true;
+    const badFk = await store.checkProtectionSchemaReadiness();
+    assert.equal(badFk.isReady, false);
+    assert.ok(badFk.invalidForeignKeys && badFk.invalidForeignKeys.length === 1);
+    simulateNullConfdelsetcols = false;
 
     const change = await store.createChangeEvent({
       workspaceId: 'ws_pg',
@@ -703,6 +749,31 @@ describe('Commerce Protection Foundation — Domain & Store Contracts', () => {
       const content = fs.readFileSync(path.join(protectionDir, file), 'utf8');
       assert.doesNotMatch(content, /mockData/);
     }
+  });
+
+  it('Migration 024 fixes all 4 nullable composite FKs with column-specific ON DELETE SET NULL and is registered in AUTHORITATIVE_REQUIRED_MIGRATIONS', () => {
+    const mig024Path = path.join(getDefaultMigrationsDir(), PROTECTION_FK_FIX_MIGRATION_FILE);
+    assert.equal(fs.existsSync(mig024Path), true);
+    const sql024 = fs.readFileSync(mig024Path, 'utf8');
+    assert.match(computeMigrationChecksum(sql024), /^[a-f0-9]{64}$/);
+
+    for (const fk of PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS) {
+      assert.match(sql024, new RegExp(`DROP CONSTRAINT IF EXISTS\\s+${fk.constraintName}\\b`, 'i'));
+      assert.match(
+        sql024,
+        new RegExp(`ON DELETE SET NULL\\s*\\(\\s*${fk.nullableColumn}\\s*\\)`, 'i')
+      );
+    }
+
+    assert.doesNotMatch(sql024, /\bDROP\s+TABLE\b/i);
+    assert.doesNotMatch(sql024, /\bTRUNCATE\s+TABLE\b/i);
+
+    assert.ok(AUTHORITATIVE_REQUIRED_MIGRATIONS.includes(PROTECTION_MIGRATION_FILE));
+    assert.ok(AUTHORITATIVE_REQUIRED_MIGRATIONS.includes(PROTECTION_FK_FIX_MIGRATION_FILE));
+    assert.equal(
+      AUTHORITATIVE_REQUIRED_MIGRATIONS[AUTHORITATIVE_REQUIRED_MIGRATIONS.length - 1],
+      PROTECTION_FK_FIX_MIGRATION_FILE
+    );
   });
 
   it('preserves existing billing plan prices and adds unconfigured protection capability extension points', () => {

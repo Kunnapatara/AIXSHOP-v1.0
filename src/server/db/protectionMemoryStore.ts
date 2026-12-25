@@ -38,7 +38,8 @@ import {
   generateProtectionId,
   normalizeAndValidateFinancialImpact,
   normalizeIsoTimestamp,
-  PROTECTION_MIGRATION_FILE,
+  PROTECTION_FK_FIX_MIGRATION_FILE,
+  PROTECTION_REQUIRED_MIGRATIONS,
   ProtectionRepository,
   ProtectionSchemaReadinessResult,
 } from './protectionRepository';
@@ -79,10 +80,12 @@ export class ProtectionMemoryStore implements ProtectionRepository {
   async checkProtectionSchemaReadiness(): Promise<ProtectionSchemaReadinessResult> {
     return {
       isReady: true,
-      migrationId: PROTECTION_MIGRATION_FILE,
+      migrationId: PROTECTION_FK_FIX_MIGRATION_FILE,
       migrationApplied: true,
       checksumVerified: true,
       missingTables: [],
+      appliedMigrations: [...PROTECTION_REQUIRED_MIGRATIONS],
+      pendingMigrations: [],
     };
   }
 

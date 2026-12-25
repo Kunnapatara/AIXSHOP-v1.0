@@ -20,8 +20,17 @@ import {
   ExpiredEphemeralCleanupResult,
   WorkspaceBillingRecipient,
 } from './repository';
-import { computeMigrationChecksum, getDefaultMigrationsDir, sanitizeDiagnosticMessage } from './migrate';
-import { ProtectionRepository } from './protectionRepository';
+import {
+  AUTHORITATIVE_REQUIRED_MIGRATIONS,
+  computeMigrationChecksum,
+  getDefaultMigrationsDir,
+  sanitizeDiagnosticMessage,
+} from './migrate';
+import {
+  PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS,
+  PROTECTION_REQUIRED_TABLES,
+  ProtectionRepository,
+} from './protectionRepository';
 import { ProtectionPostgresStore } from './protectionPostgresStore';
 import {
   TopicPresenceState,
@@ -299,6 +308,7 @@ export class PostgresRepository implements DatabaseRepository {
       'domain_verification_challenges',
       'product_intelligence_snapshots',
       'feed_platform_statuses',
+      ...PROTECTION_REQUIRED_TABLES,
     ];
 
     try {
@@ -515,36 +525,13 @@ export class PostgresRepository implements DatabaseRepository {
           };
         }
 
-        // Verify applied migrations (001 through 015 are all required for current version)
+        // Verify applied migrations using the single authoritative migration list (001 through 024)
         const migRes = await client.query<{ id: string }>(
           'SELECT id FROM schema_migrations ORDER BY id ASC'
         );
         const appliedMigrations = migRes.rows.map(r => r.id);
 
-        const requiredMigrations = [
-          '001_initial_schema.sql',
-          '002_tenant_referential_integrity.sql',
-          '003_store_sku_limit.sql',
-          '004_backfill_store_sku_count.sql',
-          '005_billing_subscriptions.sql',
-          '006_audit_history_snapshots.sql',
-          '007_shopify_integration.sql',
-          '008_audit_composite_integrity_and_shopify_hardening.sql',
-          '009_durable_sync_runs_and_ai_discovery.sql',
-          '010_remediation_integrity_and_leases.sql',
-          '011_corrective_integrity_and_visibility_provenance.sql',
-          '012_production_blockers_integrity.sql',
-          '013_billing_webhook_recovery.sql',
-          '014_auth_recovery_and_operation_leases.sql',
-          '015_gtin_evidence_trust.sql',
-          '016_source_classification_and_domain_cleanup.sql',
-          '017_reviewer_identity_and_registry_trust.sql',
-          '018_guest_transfer_authorizations.sql',
-          '019_writeback_and_billing_emails.sql',
-          '020_platform_neutral_provenance.sql',
-          '021_email_verification_and_compliance_events.sql',
-          '022_ai_commerce_intelligence_and_domain_verification.sql',
-        ];
+        const requiredMigrations = AUTHORITATIVE_REQUIRED_MIGRATIONS;
         const pendingMigrations = requiredMigrations.filter(m => !appliedMigrations.includes(m));
 
         if (pendingMigrations.length > 0) {
@@ -816,6 +803,27 @@ export class PostgresRepository implements DatabaseRepository {
           }
         }
 
+        // 4.3 Verify Protection schema readiness (Migrations 023 & 024 checksums + column-specific SET NULL FKs)
+        // Reuse the same checked-out pool client to prevent extra connection acquisition or deadlocks.
+        const protectionReadiness = await new ProtectionPostgresStore({
+          queryFn: (sql, params) => client.query(sql, params) as any,
+        }).checkProtectionSchemaReadiness();
+
+        if (!protectionReadiness.isReady) {
+          return {
+            isReady: false,
+            ...(protectionReadiness.missingTables.length > 0
+              ? { missingTables: protectionReadiness.missingTables }
+              : {}),
+            ...(protectionReadiness.pendingMigrations && protectionReadiness.pendingMigrations.length > 0
+              ? { pendingMigrations: protectionReadiness.pendingMigrations }
+              : {}),
+            error:
+              protectionReadiness.error ||
+              'Commerce Protection database schema is not ready. Run "npm run db:migrate".',
+          };
+        }
+
         return {
           isReady: true,
           details: {
@@ -827,6 +835,9 @@ export class PostgresRepository implements DatabaseRepository {
               'shopify_sync_runs(workspace_id, id) UNIQUE',
               'ai_visibility_metrics(workspace_id, observation_date, platform, discovery_topic) UNIQUE',
               ...requiredCompositeFks.map(f => f.description),
+              ...PROTECTION_COLUMN_SPECIFIC_SET_NULL_FKS.map(
+                f => `${f.table}.${f.constraintName} ON DELETE SET NULL (${f.nullableColumn})`
+              ),
               'products(workspace_id) -> workspaces(id)',
             ],
           },
