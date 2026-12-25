@@ -18,6 +18,11 @@ import {
   mapShopifyProductNodeToDomain,
 } from './shopifyNormalizer';
 import { shopifySourceAdapter } from './shopifyAdapter';
+import {
+  hasShopifyInventoryScope,
+  observeCommittedCatalogBatch,
+  type CatalogObservationBatchSummary,
+} from '../protection/catalogChangeService';
 
 export { extractShopifyNumericId, mapShopifyProductNodeToDomain };
 
@@ -39,6 +44,7 @@ export interface SyncCatalogResult {
   excludedByPlan: number;
   status: 'completed' | 'partially_completed' | 'failed';
   message: string;
+  changeIntelligence?: CatalogObservationBatchSummary;
 }
 
 /**
@@ -313,6 +319,10 @@ async function executeSyncShopifyCatalog(
       fetchedNodeMap.set(p.id, p);
     }
 
+    // Capture exact committed products emitted inside the atomic transaction for post-commit observation
+    let committedProductsForObservation: Product[] = [];
+    let committedCurrency = storeProfile?.currency || 'USD';
+
     // Persist catalog, authoritative Shopify provenance, and final sync run status atomically in a single transaction
     const commitResult = await repo.commitShopifyCatalogSyncAtomic({
       workspaceId,
@@ -402,6 +412,9 @@ async function executeSyncShopifyCatalog(
           nextConnectors.push(updatedConnector);
         }
 
+        committedProductsForObservation = freshlyMerged;
+        committedCurrency = effectiveStore?.currency || storeProfile?.currency || 'USD';
+
         return {
           nextCatalog: {
             ...latestCatalog,
@@ -431,6 +444,22 @@ async function executeSyncShopifyCatalog(
     });
     syncRun = commitResult.syncRun;
 
+    // Safe idempotent post-commit Catalog Change Intelligence observation.
+    // Runs strictly after commitShopifyCatalogSyncAtomic commits so uncommitted or rolled-back products are never observed.
+    // Never infers deletions from unseen products in partial or complete sync batches.
+    const changeIntelligence = await observeCommittedCatalogBatch({
+      repo,
+      workspaceId,
+      products: committedProductsForObservation,
+      source: 'shopify_admin_sync',
+      sourceEventRef: syncRun.id,
+      isCompleteSync: !isPartiallyCompleted,
+      normalizeOptions: {
+        currency: committedCurrency,
+        hasInventoryScope: hasShopifyInventoryScope(connection.grantedScopes),
+      },
+    });
+
     return {
       syncRun,
       productsDiscovered: totalDiscoveredProducts,
@@ -439,6 +468,7 @@ async function executeSyncShopifyCatalog(
       excludedByPlan: excludedSkusCount,
       status: finalStatus,
       message,
+      changeIntelligence,
     };
   } catch (err: any) {
     await repo.updateShopifySyncRun(syncRunId, workspaceId, {

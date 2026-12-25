@@ -19,6 +19,12 @@ import { mapWebhookPayloadToDomainProduct } from './shopifyNormalizer';
 import { shopifySourceAdapter } from './shopifyAdapter';
 import { defaultOpsAlertService } from '../services/monitoringService';
 import { sendShopifyReauthRequiredEmail } from '../services/emailService';
+import {
+  hasShopifyInventoryScope,
+  observeCommittedProduct,
+  observeCommittedProductDeletion,
+  type CatalogObservationResult,
+} from '../protection/catalogChangeService';
 
 export { mapWebhookPayloadToDomainProduct };
 
@@ -566,6 +572,7 @@ export interface WebhookProcessResult {
   topic: string;
   shopDomain: string;
   message?: string;
+  changeIntelligence?: CatalogObservationResult;
 }
 
 export interface ComplianceWebhookProcessResult {
@@ -669,12 +676,19 @@ async function executeShopifyWebhookTopicMutation(params: {
   shop: string;
   topic: string;
   eventId: string;
+  deliveryId?: string | null;
+  grantedScopes?: string | null;
   payload: any;
   leaseOwner?: string;
-}): Promise<{ outcomeStatus: 'processed' | 'ignored'; ignoredReason?: string }> {
-  const { repo, workspaceId, shop, topic, eventId, payload, leaseOwner } = params;
+}): Promise<{
+  outcomeStatus: 'processed' | 'ignored';
+  ignoredReason?: string;
+  changeIntelligence?: CatalogObservationResult;
+}> {
+  const { repo, workspaceId, shop, topic, eventId, deliveryId, grantedScopes, payload, leaseOwner } = params;
   let outcomeStatus: 'processed' | 'ignored' = 'processed';
   let ignoredReason: string | undefined;
+  let changeIntelligence: CatalogObservationResult | undefined;
 
   if (topic === 'app/uninstalled') {
     const uninstallOutcome = await repo.commitShopifyWebhookMutationAtomic<{
@@ -720,6 +734,11 @@ async function executeShopifyWebhookTopicMutation(params: {
       await notifyAppUninstalled(repo, workspaceId, shop);
     }
   } else if (topic === 'products/create' || topic === 'products/update' || topic === 'products/delete') {
+    let committedObservationContext:
+      | { kind: 'upsert'; product: Product; isExplicitCreate: boolean; currency: string }
+      | { kind: 'delete'; productId: string; deletedProduct: Product | null; currency: string }
+      | null = null;
+
     const mutationOutcome = await repo.commitShopifyWebhookMutationAtomic<{
       status: 'processed' | 'ignored';
       reason?: string;
@@ -800,6 +819,12 @@ async function executeShopifyWebhookTopicMutation(params: {
             };
             updatedProduct.completenessScore = calculateProductCompleteness(updatedProduct);
             currentProducts[existingIdx] = updatedProduct;
+            committedObservationContext = {
+              kind: 'upsert',
+              product: updatedProduct,
+              isExplicitCreate: false,
+              currency: storeProfile?.currency || 'USD',
+            };
           } else {
             // Create: check plan quota against authoritative SKU count inside lock
             const currentUsage = countCatalogSkus(currentProducts);
@@ -816,6 +841,12 @@ async function executeShopifyWebhookTopicMutation(params: {
               };
             }
             currentProducts.push(incomingProduct);
+            committedObservationContext = {
+              kind: 'upsert',
+              product: incomingProduct,
+              isExplicitCreate: topic === 'products/create',
+              currency: storeProfile?.currency || 'USD',
+            };
           }
 
           const nextCatalog: StoragePayloadV1 = {
@@ -853,9 +884,22 @@ async function executeShopifyWebhookTopicMutation(params: {
           };
         } else {
           // products/delete
+          const existingToDelete =
+            catalog.products.find(
+              (p: Product) => p.id === productId || p.attributes?.sourceProductId === numericId
+            ) || null;
+          const deletedProductId = existingToDelete?.id || productId;
+
           const currentProducts = catalog.products.filter(
             (p: Product) => p.id !== productId && p.attributes?.sourceProductId !== numericId
           );
+
+          committedObservationContext = {
+            kind: 'delete',
+            productId: deletedProductId,
+            deletedProduct: existingToDelete,
+            currency: storeProfile?.currency || 'USD',
+          };
 
           const nextCatalog: StoragePayloadV1 = {
             ...catalog,
@@ -868,7 +912,7 @@ async function executeShopifyWebhookTopicMutation(params: {
 
           return {
             nextCatalog,
-            provenanceDeletes: [productId],
+            provenanceDeletes: [deletedProductId],
             webhookStatus: 'processed',
             result: { status: 'processed' },
           };
@@ -878,6 +922,44 @@ async function executeShopifyWebhookTopicMutation(params: {
 
     outcomeStatus = mutationOutcome.result.status;
     ignoredReason = mutationOutcome.result.reason;
+
+    // Safe idempotent post-commit Catalog Change Intelligence observation.
+    // Never fires for ignored, stale, quota-rejected, or rolled-back mutations.
+    if (outcomeStatus === 'processed' && committedObservationContext) {
+      const ctx = committedObservationContext as
+        | { kind: 'upsert'; product: Product; isExplicitCreate: boolean; currency: string }
+        | { kind: 'delete'; productId: string; deletedProduct: Product | null; currency: string };
+      const sourceEventRef = deliveryId || eventId;
+      const hasInventoryScope = hasShopifyInventoryScope(grantedScopes);
+
+      if (ctx.kind === 'upsert') {
+        changeIntelligence = await observeCommittedProduct({
+          repo,
+          workspaceId,
+          product: ctx.product,
+          source: 'shopify_webhook',
+          sourceEventRef,
+          isExplicitCreate: ctx.isExplicitCreate,
+          normalizeOptions: {
+            currency: ctx.currency,
+            hasInventoryScope,
+          },
+        });
+      } else {
+        changeIntelligence = await observeCommittedProductDeletion({
+          repo,
+          workspaceId,
+          productId: ctx.productId,
+          deletedProduct: ctx.deletedProduct,
+          source: 'shopify_webhook',
+          sourceEventRef,
+          normalizeOptions: {
+            currency: ctx.currency,
+            hasInventoryScope,
+          },
+        });
+      }
+    }
   } else {
     outcomeStatus = 'ignored';
     ignoredReason = `Unsupported or no-op Shopify webhook topic "${topic}".`;
@@ -891,7 +973,7 @@ async function executeShopifyWebhookTopicMutation(params: {
     );
   }
 
-  return { outcomeStatus, ignoredReason };
+  return { outcomeStatus, ignoredReason, changeIntelligence };
 }
 
 /**
@@ -1183,12 +1265,14 @@ export async function processShopifyWebhook(
 
   // 4. Process event based on topic with distributed workspace lock and authoritative DB catalog reload
   try {
-    const { outcomeStatus, ignoredReason } = await executeShopifyWebhookTopicMutation({
+    const { outcomeStatus, ignoredReason, changeIntelligence } = await executeShopifyWebhookTopicMutation({
       repo,
       workspaceId,
       shop,
       topic,
       eventId,
+      deliveryId: deliveryId || null,
+      grantedScopes: connection.grantedScopes,
       payload,
       leaseOwner,
     });
@@ -1203,6 +1287,7 @@ export async function processShopifyWebhook(
       message: outcomeStatus === 'ignored'
         ? ignoredReason
         : `Successfully processed Shopify webhook for ${topic}.`,
+      ...(changeIntelligence ? { changeIntelligence } : {}),
     };
   } catch (err: any) {
     const nextRetryAt = computeWebhookNextRetryAt(currentAttempt);
@@ -1266,12 +1351,15 @@ export async function recoverFailedShopifyWebhooks(
 
     const attemptNumber = Math.max(1, (claim.event?.attemptCount || evt.attemptCount || 0) + 1);
     try {
+      const conn = await repo.getShopifyConnection(evt.workspaceId).catch(() => null);
       const { outcomeStatus, ignoredReason } = await executeShopifyWebhookTopicMutation({
         repo,
         workspaceId: evt.workspaceId,
         shop: evt.shopDomain,
         topic: evt.topic,
         eventId: evt.eventId,
+        deliveryId: evt.deliveryId || null,
+        grantedScopes: conn?.grantedScopes || null,
         payload: evt.payload,
         leaseOwner: claim.leaseOwner,
       });

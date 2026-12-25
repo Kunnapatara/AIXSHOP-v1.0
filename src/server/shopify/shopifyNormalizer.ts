@@ -4,6 +4,21 @@ import { normalizeShopDomain } from './client';
 import { parseSourcePrice } from '../../domain/validation/price';
 import { calculateProductCompleteness } from '../../domain/catalog/completeness';
 
+function normalizeShopifyTags(raw: unknown): string[] {
+  const parts = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+    ? raw.split(',')
+    : [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    if (typeof part !== 'string') continue;
+    const trimmed = part.trim();
+    if (trimmed) seen.add(trimmed);
+  }
+  return Array.from(seen).sort((a, b) => a.localeCompare(b));
+}
+
 /**
  * Extracts numeric ID from Shopify GID format: "gid://shopify/Product/12345678" -> "12345678"
  */
@@ -96,6 +111,8 @@ export function mapShopifyProductNodeToDomain(
     });
   }
 
+  const normalizedTags = normalizeShopifyTags(node.tags);
+
   // 5. Build canonical Product entity
   const prod: Product = {
     id: prodId,
@@ -119,6 +136,7 @@ export function mapShopifyProductNodeToDomain(
       shopifyStatus: node.status || 'ACTIVE',
       ...(node.updatedAt ? { shopifyUpdatedAt: node.updatedAt } : {}),
       ...(node.isGiftCard === true ? { shopifyIsGiftCard: 'true' } : {}),
+      ...(normalizedTags.length > 0 ? { shopifyTags: normalizedTags.join(', ') } : {}),
       provenance: 'shopify_graphql_admin_api',
       canonicalProductUrl: productUrl,
       urlProvenance: canonicalDomain ? 'verified_shopify_store_domain' : 'unavailable_store_domain',
@@ -152,6 +170,18 @@ export function mapWebhookPayloadToDomainProduct(
     const vNumId = String(v.id || `${numericId}_${idx}`);
     const parsedPrice = parseSourcePrice(v.price);
     const hasNumericInventory = typeof v.inventory_quantity === 'number';
+    const variantAttrs: Record<string, string> = {
+      sourceVariantId: vNumId,
+      shopifyVariantGid: `gid://shopify/ProductVariant/${vNumId}`,
+      ...(hasNumericInventory ? { inventoryLastSync: webhookSyncTimestamp } : {}),
+    };
+    if (
+      v.compare_at_price !== undefined &&
+      v.compare_at_price !== null &&
+      String(v.compare_at_price).trim() !== ''
+    ) {
+      variantAttrs.compareAtPrice = String(v.compare_at_price);
+    }
 
     return {
       id: `v_shopify_${vNumId}`,
@@ -160,11 +190,7 @@ export function mapWebhookPayloadToDomainProduct(
       barcode: (v.barcode || '').trim(),
       price: parsedPrice.price,
       inventoryCount: hasNumericInventory ? v.inventory_quantity : null,
-      attributes: {
-        sourceVariantId: vNumId,
-        shopifyVariantGid: `gid://shopify/ProductVariant/${vNumId}`,
-        ...(hasNumericInventory ? { inventoryLastSync: webhookSyncTimestamp } : {}),
-      },
+      attributes: variantAttrs,
     };
   });
 
@@ -183,6 +209,8 @@ export function mapWebhookPayloadToDomainProduct(
     : canonicalDomain && numericId
     ? `https://${canonicalDomain}/products/${numericId}`
     : '';
+
+  const normalizedTags = normalizeShopifyTags(payload.tags);
 
   const prod: Product = {
     id: prodId,
@@ -206,6 +234,7 @@ export function mapWebhookPayloadToDomainProduct(
       shopifyStatus: payload.status || 'active',
       shopifyUpdatedAt: payload.updated_at || new Date().toISOString(),
       ...(payload.gift_card === true ? { shopifyIsGiftCard: 'true' } : {}),
+      ...(normalizedTags.length > 0 ? { shopifyTags: normalizedTags.join(', ') } : {}),
       provenance: 'shopify_webhook',
       canonicalProductUrl: productUrl,
       urlProvenance: canonicalDomain ? 'verified_shopify_store_domain' : 'unavailable_store_domain',

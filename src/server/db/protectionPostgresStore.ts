@@ -301,6 +301,15 @@ export class ProtectionPostgresStore implements ProtectionRepository {
     return 'postgres';
   }
 
+  async resolveStoreId(workspaceId: string): Promise<string | null> {
+    const ws = assertValidWorkspaceId(workspaceId);
+    const res = await this.queryFn<{ id: string }>(
+      `SELECT id FROM stores WHERE workspace_id = $1 LIMIT 1`,
+      [ws]
+    );
+    return res.rows.length > 0 && res.rows[0].id ? String(res.rows[0].id) : null;
+  }
+
   async checkProtectionSchemaReadiness(): Promise<ProtectionSchemaReadinessResult> {
     try {
       const tableRes = await this.queryFn<{ table_name: string }>(

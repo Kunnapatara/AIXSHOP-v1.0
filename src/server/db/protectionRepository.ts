@@ -97,6 +97,7 @@ export const PROTECTION_REQUIRED_TABLES: readonly string[] = [
 export interface ProtectionRepository {
   getBackendType(): 'postgres' | 'memory';
   checkProtectionSchemaReadiness(): Promise<ProtectionSchemaReadinessResult>;
+  resolveStoreId?(workspaceId: string): Promise<string | null>;
 
   // Product / Variant Historical Snapshots
   createSnapshot(input: CreateProductSnapshotInput): Promise<CreateSnapshotResult>;

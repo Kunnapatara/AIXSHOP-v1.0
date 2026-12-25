@@ -5,3 +5,4 @@ export * from './verificationTypes';
 export * from './riskTypes';
 export * from './alertTypes';
 export * from './recoveryTypes';
+export * from './changeDetection';
