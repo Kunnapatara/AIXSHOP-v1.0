@@ -1121,6 +1121,22 @@ export async function processShopifyComplianceWebhook(
 }
 
 /**
+ * Builds a fixed-length, collision-resistant surrogate primary key (62 chars, <= VARCHAR(64))
+ * for shopify_webhook_events.id from the canonical tuple (shopDomain, topic, eventId).
+ * Uses JSON array serialization to eliminate delimiter ambiguity and never truncates
+ * the stored business identity columns (shop_domain, topic, event_id, delivery_id).
+ */
+export function buildShopifyWebhookEventRecordId(
+  shopDomain: string,
+  topic: string,
+  eventId: string
+): string {
+  const canonicalTuple = JSON.stringify([shopDomain, topic, eventId]);
+  const digest = crypto.createHash('sha256').update(canonicalTuple, 'utf8').digest('hex');
+  return `whevt_${digest.slice(0, 56)}`;
+}
+
+/**
  * Verifies and processes incoming Shopify webhook events.
  * Enforces raw body HMAC verification, delivery ID idempotency, and tenant isolation.
  */
@@ -1206,7 +1222,7 @@ export async function processShopifyWebhook(
   let claimResult: import('./types').ShopifyWebhookClaimResult;
   try {
     claimResult = await repo.claimShopifyWebhookEvent({
-      id: `whevt_${shop}_${topic.replace(/\//g, '_')}_${eventId}`,
+      id: buildShopifyWebhookEventRecordId(shop, topic, eventId),
       workspaceId,
       shopDomain: shop,
       eventId,
