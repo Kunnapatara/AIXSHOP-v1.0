@@ -17,6 +17,8 @@ import {
   ExpiredEphemeralCleanupResult,
   WorkspaceBillingRecipient,
 } from './repository';
+import { ProtectionRepository } from './protectionRepository';
+import { ProtectionMemoryStore } from './protectionMemoryStore';
 import {
   TopicPresenceState,
   VisibilityConflictPolicy,
@@ -130,6 +132,7 @@ export class MemoryRepository implements DatabaseRepository {
   private shopifyWritebackOperations: Map<string, ShopifyWriteBackOperationRecord> = new Map(); // id -> record
   private billingEmailDeliveries: Map<string, BillingEmailDeliveryRecord> = new Map(); // id -> record
   private retentionCleanupLockHeld = false;
+  readonly protection: ProtectionRepository = new ProtectionMemoryStore();
 
   constructor(seedDefaultDemoWorkspace = false) {
     if (seedDefaultDemoWorkspace) {

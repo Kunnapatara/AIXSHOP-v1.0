@@ -45,6 +45,7 @@ import {
   GuestTransferCommitResult,
   GuestTransferConflictStrategy,
 } from '../../domain/catalog/guestTransfer';
+import { ProtectionRepository } from './protectionRepository';
 
 export interface DeleteAccountResult {
   deletedUserId: string;
@@ -173,6 +174,7 @@ export interface DatabaseRepository {
   checkSchemaReadiness(): Promise<SchemaReadinessResult>;
   getBackendType(): 'postgres' | 'memory';
   close?(): Promise<void>;
+  readonly protection?: ProtectionRepository;
 
   // Shared distributed rate limiting (Workstream G)
   consumeRateLimit(

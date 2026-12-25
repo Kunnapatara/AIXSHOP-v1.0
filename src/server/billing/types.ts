@@ -1,3 +1,5 @@
+import type { ProtectionPlanCapabilityLimits } from '../../domain/protection/types';
+
 export type PlanTier = 'Free Audit' | 'Starter' | 'Growth' | 'Enterprise';
 
 export type SubscriptionStatus = 
@@ -19,6 +21,8 @@ export interface BillingPlanDefinition {
   billingInterval: 'month' | 'year' | 'none';
   skuLimit: number;
   features: string[];
+  /** Optional additive extension point for Commerce Protection capabilities (unconfigured by default). */
+  protectionCapabilities?: ProtectionPlanCapabilityLimits;
 }
 
 export const AUTHORITATIVE_PLANS: Readonly<Record<string, BillingPlanDefinition>> = {

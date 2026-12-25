@@ -1,6 +1,7 @@
 import { StoreProfile, Product, ProductCandidate, CandidateProductStatus } from '../../types';
 import { evaluateCandidateProducts } from '../../domain/ingestion/storeIngestion';
 import { SubscriptionRecord } from '../billing/types';
+import type { ProtectionPlanCapabilityLimits } from '../../domain/protection/types';
 
 export interface WorkspacePlanEntitlement {
   isValid: boolean;
@@ -10,6 +11,8 @@ export interface WorkspacePlanEntitlement {
   subscriptionStatus?: string;
   isPastDue?: boolean;
   error?: string;
+  /** Optional additive extension point for Commerce Protection capabilities (undefined unless explicitly configured). */
+  protectionCapabilities?: ProtectionPlanCapabilityLimits;
 }
 
 export interface QuotaCheckResult {
@@ -744,3 +747,56 @@ export function getCommercialPlanSummary(): CommercialPlanSummaryItem[] {
   ];
 }
 
+export interface ProtectionCapabilityExtensionResult {
+  baseEntitlement: WorkspacePlanEntitlement;
+  configured: boolean;
+  capabilities: ProtectionPlanCapabilityLimits;
+}
+
+/**
+ * Additive extension point reserved for future Commerce Protection tier policies.
+ * Intentionally leaves all protection limits unconfigured (null) until explicit commercial
+ * tier rules are approved — preserving existing Free ($0), Starter ($49), Growth ($149),
+ * and Enterprise ($499) entitlement behavior without inventing arbitrary limits.
+ */
+export function resolveProtectionCapabilityExtension(
+  storeProfile: StoreProfile | null | undefined,
+  subscription?: SubscriptionRecord | null,
+  configuredOverrides?: Partial<Record<string, ProtectionPlanCapabilityLimits>>
+): ProtectionCapabilityExtensionResult {
+  const baseEntitlement = resolveWorkspacePlanEntitlement(storeProfile, subscription);
+  const normalizedTier = baseEntitlement.tier.trim().toLowerCase();
+  const explicitPolicy = configuredOverrides?.[normalizedTier];
+
+  if (!explicitPolicy) {
+    return {
+      baseEntitlement,
+      configured: false,
+      capabilities: {
+        maxMonitoredProducts: null,
+        maxMonitoredVariants: null,
+        monitoringFrequency: null,
+        monthlyVerificationRunsLimit: null,
+        historicalRetentionDays: null,
+        alertChannels: null,
+        alertDeduplicationEnabled: null,
+        maxStores: null,
+      },
+    };
+  }
+
+  return {
+    baseEntitlement,
+    configured: true,
+    capabilities: {
+      maxMonitoredProducts: explicitPolicy.maxMonitoredProducts ?? null,
+      maxMonitoredVariants: explicitPolicy.maxMonitoredVariants ?? null,
+      monitoringFrequency: explicitPolicy.monitoringFrequency ?? null,
+      monthlyVerificationRunsLimit: explicitPolicy.monthlyVerificationRunsLimit ?? null,
+      historicalRetentionDays: explicitPolicy.historicalRetentionDays ?? null,
+      alertChannels: explicitPolicy.alertChannels ? [...explicitPolicy.alertChannels] : null,
+      alertDeduplicationEnabled: explicitPolicy.alertDeduplicationEnabled ?? null,
+      maxStores: explicitPolicy.maxStores ?? null,
+    },
+  };
+}

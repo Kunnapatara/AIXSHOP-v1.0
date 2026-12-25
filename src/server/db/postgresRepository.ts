@@ -21,6 +21,8 @@ import {
   WorkspaceBillingRecipient,
 } from './repository';
 import { computeMigrationChecksum, getDefaultMigrationsDir, sanitizeDiagnosticMessage } from './migrate';
+import { ProtectionRepository } from './protectionRepository';
+import { ProtectionPostgresStore } from './protectionPostgresStore';
 import {
   TopicPresenceState,
   VisibilityConflictPolicy,
@@ -114,9 +116,13 @@ const RETENTION_ADVISORY_LOCK_KEY_2 = 1380271182;
 export class PostgresRepository implements DatabaseRepository {
   private pool: Pool;
   private lockStorage = new AsyncLocalStorage<WorkspaceLockContext>();
+  readonly protection: ProtectionRepository;
 
   constructor(pool: Pool) {
     this.pool = pool;
+    this.protection = new ProtectionPostgresStore({
+      queryFn: (sql, params) => this.query(sql, params),
+    });
   }
 
   getBackendType(): 'postgres' {
