@@ -1,13 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { Pool } from 'pg';
+import { Pool, PoolConfig } from 'pg';
 import { getPostgresPoolConfig } from './index';
-import { runMigrations } from './migrate';
+import { checkMigrationStatus, runMigrations } from './migrate';
 import { PostgresRepository } from './postgresRepository';
+import { ProtectionPostgresStore } from './protectionPostgresStore';
 import {
   PROTECTION_FK_FIX_MIGRATION_FILE,
   PROTECTION_MIGRATION_FILE,
+  PROTECTION_REQUIRED_TABLES,
 } from './protectionRepository';
 import { ProtectionStoreError } from '../../domain/protection';
 
@@ -16,10 +18,28 @@ const SKIP_REASON = PG_CONFIG
   ? undefined
   : 'Live PostgreSQL environment (DATABASE_URL / SQL_HOST / PGHOST) is not configured';
 
-function withSearchPathConfig(baseConfig: NonNullable<typeof PG_CONFIG>, schemaName: string) {
+const PROT_DB_PREFIX = 'aixshop_prot_test_';
+
+function buildTempDbName(): string {
+  const candidate = `${PROT_DB_PREFIX}${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  if (!/^aixshop_prot_test_[a-z0-9_]+$/.test(candidate) || candidate.length > 63) {
+    throw new Error(`Invalid temporary PostgreSQL database identifier: ${candidate}`);
+  }
+  return candidate;
+}
+
+function buildDatabasePoolConfig(baseConfig: PoolConfig, targetDbName: string): PoolConfig {
+  if (baseConfig.connectionString) {
+    const parsed = new URL(baseConfig.connectionString);
+    parsed.pathname = `/${targetDbName}`;
+    return {
+      ...baseConfig,
+      connectionString: parsed.toString(),
+    };
+  }
   return {
     ...baseConfig,
-    options: `-c search_path=${schemaName}`,
+    database: targetDbName,
   };
 }
 
@@ -29,25 +49,47 @@ describe('Commerce Protection Foundation — Live PostgreSQL 16 Integration', ()
     { skip: SKIP_REASON },
     async () => {
       assert.ok(PG_CONFIG);
-      const schemaName = `aixshop_prot_${crypto.randomBytes(6).toString('hex')}`;
+      const dbName = buildTempDbName();
       const adminPool = new Pool(PG_CONFIG);
       let isolatedPool: Pool | null = null;
       let secondPool: Pool | null = null;
+      let dbCreated = false;
+      let originalDbName = '';
+      let testFailed = false;
 
       try {
-        await adminPool.query(`CREATE SCHEMA "${schemaName}"`);
-        isolatedPool = new Pool(withSearchPathConfig(PG_CONFIG, schemaName));
-        secondPool = new Pool(withSearchPathConfig(PG_CONFIG, schemaName));
+        // Use a disposable temporary database (matching migrate.test.ts and postgresEntitlements.test.ts)
+        // instead of a sibling schema so Migrations 008/009 information_schema.columns checks
+        // never collide with tables already migrated in public.
+        const origRes = await adminPool.query<{ db: string }>('SELECT current_database() AS db');
+        originalDbName = origRes.rows[0]?.db || '';
+        assert.ok(originalDbName, 'Administrative connection must resolve current_database()');
+        assert.notEqual(dbName, originalDbName, 'Temporary database name must differ from original database');
 
-        // 0. Apply all migrations including 023 and 024 on a clean PostgreSQL 16 schema
+        await adminPool.query(`CREATE DATABASE "${dbName}"`);
+        dbCreated = true;
+
+        isolatedPool = new Pool(buildDatabasePoolConfig(PG_CONFIG, dbName));
+        secondPool = new Pool(buildDatabasePoolConfig(PG_CONFIG, dbName));
+
+        const dbCheck = await isolatedPool.query<{ db: string }>('SELECT current_database() AS db');
+        assert.equal(dbCheck.rows[0]?.db, dbName);
+
+        // 0. Apply all migrations including 023 and 024 on a clean PostgreSQL 16 database
         const migResult = await runMigrations(isolatedPool);
         assert.ok(migResult.applied.includes(PROTECTION_MIGRATION_FILE));
         assert.ok(migResult.applied.includes(PROTECTION_FK_FIX_MIGRATION_FILE));
 
+        const migStatus = await checkMigrationStatus(isolatedPool);
+        assert.equal(migStatus.isUpToDate, true);
+        assert.equal(migStatus.integrityVerified, true);
+        assert.deepEqual(migStatus.pendingMigrations, []);
+        assert.deepEqual(migStatus.checksumMismatches, []);
+
         const repoA = new PostgresRepository(isolatedPool);
         const repoB = new PostgresRepository(secondPool);
 
-        // 13. Verify schema readiness and migration checksum integrity
+        // 13. Verify schema readiness, all 7 Protection tables, and migration checksum integrity
         const overallReady = await repoA.checkSchemaReadiness();
         assert.equal(overallReady.isReady, true, overallReady.error);
 
@@ -56,10 +98,17 @@ describe('Commerce Protection Foundation — Live PostgreSQL 16 Integration', ()
         assert.equal(protReady.checksumVerified, true);
         assert.deepEqual(protReady.missingTables, []);
 
+        const tableCheck = await isolatedPool.query<{ table_name: string }>(
+          `SELECT table_name FROM information_schema.tables
+           WHERE table_schema = current_schema() AND table_name = ANY($1::text[])`,
+          [[...PROTECTION_REQUIRED_TABLES]]
+        );
+        assert.equal(tableCheck.rows.length, PROTECTION_REQUIRED_TABLES.length);
+
         // Seed two isolated tenant workspaces and stores
         await isolatedPool.query(
           `INSERT INTO workspaces (id, name, slug) VALUES ($1, $2, $3), ($4, $5, $6)`,
-          ['ws_int_a', 'Workspace A', `ws-int-a-${schemaName}`, 'ws_int_b', 'Workspace B', `ws-int-b-${schemaName}`]
+          ['ws_int_a', 'Workspace A', `ws-int-a-${dbName}`, 'ws_int_b', 'Workspace B', `ws-int-b-${dbName}`]
         );
         await isolatedPool.query(
           `INSERT INTO stores (id, workspace_id, name, domain, currency, tier)
@@ -267,35 +316,87 @@ describe('Commerce Protection Foundation — Live PostgreSQL 16 Integration', ()
           })
         );
 
-        // 14. Rollback behavior via AsyncLocalStorage transaction context inside withWorkspaceLock
+        // 14. Rollback behavior inside a real PostgreSQL BEGIN/ROLLBACK transaction.
+        // Note: PostgresRepository.withWorkspaceLock() only acquires a session advisory lock
+        // (inTransaction: false); it does not open a SQL transaction on its own.
         const rollbackEventId = 'evt_pg_rollback_1';
-        await assert.rejects(() =>
-          repoA.withWorkspaceLock('ws_int_a', async () => {
-            await repoA.protection.createChangeEvent({
-              workspaceId: 'ws_int_a',
-              storeId: 'store_int_a',
-              eventId: rollbackEventId,
-              productId: 'prod_1',
-              changeType: 'title_changed',
-              previousValue: 'Old',
-              currentValue: 'New',
-              source: 'shopify_webhook',
-            });
-            throw new Error('Intentional rollback trigger');
-          })
-        );
-        const afterRollback = await repoB.protection.getChangeEvents('ws_int_a');
-        assert.equal(afterRollback.some((e) => e.eventId === rollbackEventId), false);
+        const rollbackIssueDedup = 'risk_pg_rollback_1';
+        const rollbackAlertDedup = 'alert_pg_rollback_1';
+        const txClient = await isolatedPool.connect();
+        try {
+          const txStore = new ProtectionPostgresStore({
+            queryFn: (sql, params) => txClient.query(sql, params) as any,
+          });
+          await txClient.query('BEGIN');
+          await txStore.createChangeEvent({
+            workspaceId: 'ws_int_a',
+            storeId: 'store_int_a',
+            eventId: rollbackEventId,
+            productId: 'prod_1',
+            changeType: 'title_changed',
+            previousValue: 'Old',
+            currentValue: 'New',
+            source: 'shopify_webhook',
+          });
+          const rbIssue = await txStore.createRiskIssue({
+            workspaceId: 'ws_int_a',
+            storeId: 'store_int_a',
+            dedupKey: rollbackIssueDedup,
+            productId: 'prod_1',
+            issueType: 'product_price_mismatch',
+            severity: 'medium',
+            priorityScore: 50,
+            priorityReason: 'Rollback verification issue',
+          });
+          await txStore.createAlert({
+            workspaceId: 'ws_int_a',
+            storeId: 'store_int_a',
+            issueId: rbIssue.issue.id,
+            dedupKey: rollbackAlertDedup,
+            alertType: 'risk_detected',
+            severity: 'medium',
+            title: 'Rollback Alert',
+            summary: 'Must not persist after ROLLBACK',
+          });
 
-        // Migration 024 composite FK delete semantics (workspace_id NEVER nulled!)
+          // Separate connection must not observe uncommitted writes (PostgreSQL MVCC)
+          assert.equal(
+            (await repoB.protection.getChangeEvents('ws_int_a')).some((e) => e.eventId === rollbackEventId),
+            false
+          );
+
+          throw new Error('Intentional rollback trigger');
+        } catch (err) {
+          await txClient.query('ROLLBACK');
+          assert.match(err instanceof Error ? err.message : String(err), /Intentional rollback trigger/);
+        } finally {
+          txClient.release();
+        }
+        const afterRollbackEvents = await repoB.protection.getChangeEvents('ws_int_a');
+        assert.equal(afterRollbackEvents.some((e) => e.eventId === rollbackEventId), false);
+        assert.equal(afterRollbackEvents.length, 1);
+        assert.equal(afterRollbackEvents[0].eventId, 'evt_pg_int_1');
+        assert.equal((await repoB.protection.getRiskIssues('ws_int_a')).length, 1);
+        assert.equal((await repoB.protection.getAlertHistory('ws_int_a')).length, 1);
+
+        // Migration 024 composite FK delete semantics (all 4 nullable FKs; workspace_id NEVER nulled!)
         await isolatedPool.query(
           `DELETE FROM catalog_product_snapshots WHERE workspace_id = $1 AND id = $2`,
           ['ws_int_a', snap1.snapshot.id]
         );
-        const [changeAfterSnapDelete] = await repoB.protection.getChangeEvents('ws_int_a');
-        assert.equal(changeAfterSnapDelete.workspaceId, 'ws_int_a');
-        assert.equal(changeAfterSnapDelete.previousSnapshotId, null);
-        assert.equal(changeAfterSnapDelete.currentSnapshotId, snap2.snapshot.id);
+        const [changeAfterPrevSnapDelete] = await repoB.protection.getChangeEvents('ws_int_a');
+        assert.equal(changeAfterPrevSnapDelete.workspaceId, 'ws_int_a');
+        assert.equal(changeAfterPrevSnapDelete.previousSnapshotId, null);
+        assert.equal(changeAfterPrevSnapDelete.currentSnapshotId, snap2.snapshot.id);
+
+        await isolatedPool.query(
+          `DELETE FROM catalog_product_snapshots WHERE workspace_id = $1 AND id = $2`,
+          ['ws_int_a', snap2.snapshot.id]
+        );
+        const [changeAfterCurrSnapDelete] = await repoB.protection.getChangeEvents('ws_int_a');
+        assert.equal(changeAfterCurrSnapDelete.workspaceId, 'ws_int_a');
+        assert.equal(changeAfterCurrSnapDelete.previousSnapshotId, null);
+        assert.equal(changeAfterCurrSnapDelete.currentSnapshotId, null);
 
         await isolatedPool.query(
           `DELETE FROM storefront_verification_runs WHERE workspace_id = $1 AND id = $2`,
@@ -315,7 +416,7 @@ describe('Commerce Protection Foundation — Live PostgreSQL 16 Integration', ()
         assert.equal(alertAfterIssueDelete.workspaceId, 'ws_int_a');
         assert.equal(alertAfterIssueDelete.issueId, null);
 
-        // Tampered checksum MUST fail readiness
+        // Tampered checksum MUST fail both Protection readiness and overall schema readiness
         await isolatedPool.query(
           `UPDATE schema_migrations SET checksum = $2 WHERE id = $1`,
           [PROTECTION_MIGRATION_FILE, 'a'.repeat(64)]
@@ -324,6 +425,9 @@ describe('Commerce Protection Foundation — Live PostgreSQL 16 Integration', ()
         assert.equal(tamperedReady.isReady, false);
         assert.equal(tamperedReady.checksumVerified, false);
 
+        const tamperedOverall = await repoA.checkSchemaReadiness();
+        assert.equal(tamperedOverall.isReady, false);
+
         // Parent workspace/store CASCADE deletion succeeds cleanly
         await isolatedPool.query(`DELETE FROM workspaces WHERE id = $1`, ['ws_int_a']);
         const remainingAlerts = await isolatedPool.query(
@@ -331,10 +435,29 @@ describe('Commerce Protection Foundation — Live PostgreSQL 16 Integration', ()
           ['ws_int_a']
         );
         assert.equal(remainingAlerts.rows[0].cnt, 0);
+      } catch (err) {
+        testFailed = true;
+        throw err;
       } finally {
         await isolatedPool?.end().catch(() => {});
         await secondPool?.end().catch(() => {});
-        await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`).catch(() => {});
+        if (dbCreated && dbName.startsWith(PROT_DB_PREFIX) && dbName !== originalDbName) {
+          try {
+            const verRes = await adminPool.query<{ ver: string }>('SHOW server_version_num');
+            const serverVersionNum = parseInt(verRes.rows[0]?.ver || '0', 10);
+            if (serverVersionNum >= 130000) {
+              await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+            } else {
+              await adminPool.query(
+                `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
+                [dbName]
+              );
+              await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+            }
+          } catch (dropErr) {
+            if (!testFailed) throw dropErr;
+          }
+        }
         await adminPool.end().catch(() => {});
       }
     }
