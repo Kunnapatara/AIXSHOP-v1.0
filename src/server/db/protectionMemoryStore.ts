@@ -68,9 +68,27 @@ export class ProtectionMemoryStore implements ProtectionRepository {
   private readonly alerts = new Map<string, MerchantAlertRecord>();
   private readonly alertDeliveryAttempts = new Map<string, AlertDeliveryAttemptRecord>();
   private readonly recoveryEvents = new Map<string, RecoveryWorkflowEventRecord>();
+  private snapshotSequence = 0;
+  private readonly snapshotInsertionOrder = new Map<string, number>();
 
   private key(workspaceId: string, id: string): string {
     return `${workspaceId}::${id}`;
+  }
+
+  private compareSnapshotsDesc(a: ProductSnapshotRecord, b: ProductSnapshotRecord): number {
+    const capturedDiff = new Date(b.capturedAt).getTime() - new Date(a.capturedAt).getTime();
+    if (capturedDiff !== 0) return capturedDiff;
+    const createdDiff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    if (createdDiff !== 0) return createdDiff;
+    if (a.sourceVersion !== b.sourceVersion) {
+      if (a.sourceVersion === null) return 1;
+      if (b.sourceVersion === null) return -1;
+      if (b.sourceVersion > a.sourceVersion) return 1;
+      if (b.sourceVersion < a.sourceVersion) return -1;
+    }
+    const seqA = this.snapshotInsertionOrder.get(this.key(a.workspaceId, a.id)) ?? 0;
+    const seqB = this.snapshotInsertionOrder.get(this.key(b.workspaceId, b.id)) ?? 0;
+    return seqB - seqA;
   }
 
   getBackendType(): 'memory' {
@@ -130,7 +148,9 @@ export class ProtectionMemoryStore implements ProtectionRepository {
       createdAt: now,
     };
 
-    this.snapshots.set(this.key(workspaceId, record.id), record);
+    const snapKey = this.key(workspaceId, record.id);
+    this.snapshots.set(snapKey, record);
+    this.snapshotInsertionOrder.set(snapKey, ++this.snapshotSequence);
     return { snapshot: clone(record), deduplicated: false };
   }
 
@@ -150,11 +170,7 @@ export class ProtectionMemoryStore implements ProtectionRepository {
           s.productId === productId &&
           s.variantId === targetVariant
       )
-      .sort((a, b) => {
-        const tDiff = new Date(b.capturedAt).getTime() - new Date(a.capturedAt).getTime();
-        if (tDiff !== 0) return tDiff;
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-      });
+      .sort((a, b) => this.compareSnapshotsDesc(a, b));
     return matches.length > 0 ? clone(matches[0]) : null;
   }
 
@@ -177,7 +193,7 @@ export class ProtectionMemoryStore implements ProtectionRepository {
         if (!inRange(s.capturedAt, options.since, options.until)) return false;
         return true;
       })
-      .sort((a, b) => new Date(b.capturedAt).getTime() - new Date(a.capturedAt).getTime())
+      .sort((a, b) => this.compareSnapshotsDesc(a, b))
       .slice(offset, offset + limit)
       .map(clone);
   }

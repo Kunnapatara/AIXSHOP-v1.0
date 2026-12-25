@@ -539,7 +539,7 @@ export class ProtectionPostgresStore implements ProtectionRepository {
       `SELECT * FROM catalog_product_snapshots
        WHERE workspace_id = $1 AND store_id = $2 AND product_id = $3
          AND COALESCE(variant_id, '__product__') = COALESCE($4, '__product__')
-       ORDER BY captured_at DESC, created_at DESC
+       ORDER BY captured_at DESC, created_at DESC, source_version DESC NULLS LAST, id DESC
        LIMIT 1`,
       [tenant.workspaceId, tenant.storeId, productId, variantId ?? null]
     );
@@ -595,7 +595,7 @@ export class ProtectionPostgresStore implements ProtectionRepository {
     const res = await this.queryFn(
       `SELECT * FROM catalog_product_snapshots
        WHERE ${clauses.join(' AND ')}
-       ORDER BY captured_at DESC, created_at DESC
+       ORDER BY captured_at DESC, created_at DESC, source_version DESC NULLS LAST, id DESC
        LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
       params
     );

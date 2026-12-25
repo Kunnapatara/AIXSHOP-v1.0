@@ -599,8 +599,16 @@ describe('Deliverable B — Catalog Change Intelligence', () => {
     };
     const wh1 = await processShopifyWebhook(repo, rawWh1, headersWh1);
     const wh1Dup = await processShopifyWebhook(repo, rawWh1, headersWh1);
+    const wh1DiffDeliveryId = await processShopifyWebhook(repo, rawWh1, {
+      ...headersWh1,
+      'x-shopify-delivery-id': 'deliv_dedup_601_65_retry_diff_id',
+    });
     assert.equal(wh1.processed, true);
+    assert.equal(wh1.changeIntelligence?.changeEventsCreated, 1);
     assert.equal(wh1Dup.duplicate, true);
+    assert.equal(wh1DiffDeliveryId.processed, true);
+    assert.equal(wh1DiffDeliveryId.changeIntelligence?.changeEventsCreated, 0);
+    assert.equal(wh1DiffDeliveryId.changeIntelligence?.status, 'unchanged');
 
     const syncAfterWh = await syncShopifyCatalog(repo, workspaceId, {
       customFetch: makeGraphQLFetch([changedTo65]) as any,
@@ -639,8 +647,10 @@ describe('Deliverable B — Catalog Change Intelligence', () => {
 
     const allPriceEvents = await repo.protection.getChangeEvents(workspaceId, { storeId, productId: 'p_shopify_601', changeType: 'price_changed' });
     assert.equal(allPriceEvents.length, 2, 'Both $75->$65 and revert $65->$75 must be recorded');
-    assert.ok(allPriceEvents.some((e) => e.source === 'shopify_webhook' && e.currentValue === 65));
-    assert.ok(allPriceEvents.some((e) => e.source === 'shopify_admin_sync' && e.currentValue === 75));
+    const downEvent = allPriceEvents.find((e) => e.previousValue === 75 && e.currentValue === 65);
+    const upEvent = allPriceEvents.find((e) => e.previousValue === 65 && e.currentValue === 75);
+    assert.ok(downEvent && downEvent.source === 'shopify_webhook' && downEvent.sourceEventRef === 'deliv_dedup_601_65');
+    assert.ok(upEvent && upEvent.source === 'shopify_admin_sync' && upEvent.sourceEventRef === syncRevert.syncRun.id);
 
     // Deterministic eventId is identical across webhook and sync for the exact same transition
     const desc = {
@@ -670,6 +680,142 @@ describe('Deliverable B — Catalog Change Intelligence', () => {
       currentContentHash: sha256Hex('curr'),
     });
     assert.equal(id1, id2);
+  });
+
+  it('11b. Same-millisecond snapshots resolve deterministically for duplicate webhooks, webhook->sync, sync->webhook, and reverse transitions', async () => {
+    const OrigDate = Date;
+    const fixedTime = new OrigDate('2026-12-24T12:00:00.000Z').getTime();
+    const origNow = Date.now;
+    class FrozenDate extends OrigDate {
+      constructor(...args: any[]) {
+        if (args.length === 0) super(fixedTime);
+        else super(...(args as [any]));
+      }
+      static now() {
+        return fixedTime;
+      }
+    }
+    globalThis.Date = FrozenDate as unknown as DateConstructor;
+
+    try {
+      const repo = new MemoryRepository(false);
+      const { workspaceId, storeId } = await seedWorkspace(repo, 'dedup_same_ms');
+
+      const initial: MockGqlProduct = {
+        id: '602',
+        title: 'Precision Scale Same-MS',
+        tags: ['scale', 'brew'],
+        updatedAt: '2026-12-01T10:00:00Z',
+        variants: [{ id: '60201', title: 'Black', sku: 'SCL-MS', barcode: '012345678905', price: '75.00', compareAtPrice: '90.00' }],
+      };
+      await syncShopifyCatalog(repo, workspaceId, { customFetch: makeGraphQLFetch([initial]) as any });
+
+      // (A) Price $75 -> $65 via webhook, retried with same delivery ID and a different delivery ID
+      const changedTo65: MockGqlProduct = {
+        ...initial,
+        tags: ['brew', 'scale'],
+        updatedAt: '2026-12-01T11:00:00Z',
+        variants: [{ ...initial.variants[0], price: '65.00' }],
+      };
+      const rawWh1 = Buffer.from(JSON.stringify(makeWebhookPayload(changedTo65)));
+      const headersWh1 = {
+        'x-shopify-topic': 'products/update',
+        'x-shopify-shop-domain': SHOP_A,
+        'x-shopify-delivery-id': 'deliv_ms_602_65',
+        'x-shopify-hmac-sha256': signWebhook(rawWh1),
+      };
+      const wh1 = await processShopifyWebhook(repo, rawWh1, headersWh1);
+      const wh1Dup = await processShopifyWebhook(repo, rawWh1, headersWh1);
+      const wh1DiffId = await processShopifyWebhook(repo, rawWh1, {
+        ...headersWh1,
+        'x-shopify-delivery-id': 'deliv_ms_602_65_retry',
+      });
+      assert.equal(wh1.changeIntelligence?.changeEventsCreated, 1);
+      assert.equal(wh1Dup.duplicate, true);
+      assert.equal(wh1DiffId.changeIntelligence?.changeEventsCreated, 0);
+      assert.equal(wh1DiffId.changeIntelligence?.status, 'unchanged');
+
+      // (B) Sync observing $65 after webhook in the SAME millisecond must see $65 as latest (unchangedProducts === 1)
+      const syncAfterWh = await syncShopifyCatalog(repo, workspaceId, {
+        customFetch: makeGraphQLFetch([changedTo65]) as any,
+      });
+      assert.equal(syncAfterWh.changeIntelligence?.changeEventsCreated, 0);
+      assert.equal(syncAfterWh.changeIntelligence?.unchangedProducts, 1);
+
+      const eventsAfter65 = await repo.protection.getChangeEvents(workspaceId, {
+        storeId,
+        productId: 'p_shopify_602',
+        changeType: 'price_changed',
+      });
+      assert.equal(eventsAfter65.length, 1);
+      assert.equal(eventsAfter65[0].source, 'shopify_webhook');
+      assert.equal(eventsAfter65[0].sourceEventRef, 'deliv_ms_602_65');
+
+      // (C) Genuine reverse transition $65 -> $75 via sync in the SAME millisecond, then webhook observing $75
+      const revertedTo75: MockGqlProduct = {
+        ...initial,
+        updatedAt: '2026-12-01T12:00:00Z',
+        variants: [{ ...initial.variants[0], price: '75.00' }],
+      };
+      const syncRevert = await syncShopifyCatalog(repo, workspaceId, {
+        customFetch: makeGraphQLFetch([revertedTo75]) as any,
+      });
+      assert.equal(syncRevert.changeIntelligence?.changeEventsCreated, 1);
+
+      const rawWh2 = Buffer.from(JSON.stringify(makeWebhookPayload(revertedTo75)));
+      const whAfterSync = await processShopifyWebhook(repo, rawWh2, {
+        'x-shopify-topic': 'products/update',
+        'x-shopify-shop-domain': SHOP_A,
+        'x-shopify-delivery-id': 'deliv_ms_602_75',
+        'x-shopify-hmac-sha256': signWebhook(rawWh2),
+      });
+      assert.equal(whAfterSync.processed, true);
+      assert.equal(whAfterSync.changeIntelligence?.changeEventsCreated, 0);
+      assert.equal(whAfterSync.changeIntelligence?.status, 'unchanged');
+
+      const allEvents = await repo.protection.getChangeEvents(workspaceId, {
+        storeId,
+        productId: 'p_shopify_602',
+        changeType: 'price_changed',
+      });
+      assert.equal(allEvents.length, 2, 'Same-millisecond reverse transition $65->$75 must not be suppressed');
+      assert.ok(allEvents.some((e) => e.previousValue === 75 && e.currentValue === 65 && e.source === 'shopify_webhook'));
+      assert.ok(
+        allEvents.some(
+          (e) =>
+            e.previousValue === 65 &&
+            e.currentValue === 75 &&
+            e.source === 'shopify_admin_sync' &&
+            e.sourceEventRef === syncRevert.syncRun.id
+        )
+      );
+
+      // Even with null sourceVersion in the exact same millisecond, monotonic insertion sequence selects the newest snapshot
+      const noVersionBase = makeSampleProduct({
+        id: 'p_ms_nover',
+        attributes: { sourcePlatform: 'shopify', sourceProductId: '603', shopifyHandle: 'nover', shopifyStatus: 'active' },
+        variants: [{ ...makeSampleProduct().variants[0], id: 'v_ms_nover', price: 75 }],
+      });
+      const noVersionDown = makeSampleProduct({
+        id: 'p_ms_nover',
+        attributes: { sourcePlatform: 'shopify', sourceProductId: '603', shopifyHandle: 'nover', shopifyStatus: 'active' },
+        variants: [{ ...makeSampleProduct().variants[0], id: 'v_ms_nover', price: 65 }],
+      });
+      await observeCommittedProduct({ repo, workspaceId, product: noVersionBase, source: 'shopify_admin_sync', sourceEventRef: 'nv_1' });
+      const nvDown = await observeCommittedProduct({ repo, workspaceId, product: noVersionDown, source: 'shopify_webhook', sourceEventRef: 'nv_2' });
+      assert.equal(nvDown.changeEventsCreated, 1);
+      const nvDup = await observeCommittedProduct({ repo, workspaceId, product: noVersionDown, source: 'shopify_admin_sync', sourceEventRef: 'nv_3' });
+      assert.equal(nvDup.status, 'unchanged');
+      const nvUp = await observeCommittedProduct({ repo, workspaceId, product: noVersionBase, source: 'shopify_admin_sync', sourceEventRef: 'nv_4' });
+      assert.equal(nvUp.changeEventsCreated, 1);
+      const nvEvents = await repo.protection.getChangeEvents(workspaceId, { storeId, productId: 'p_ms_nover', changeType: 'price_changed' });
+      assert.equal(nvEvents.length, 2);
+      assert.ok(nvEvents.some((e) => e.previousValue === 75 && e.currentValue === 65 && e.source === 'shopify_webhook'));
+      assert.ok(nvEvents.some((e) => e.previousValue === 65 && e.currentValue === 75 && e.source === 'shopify_admin_sync'));
+    } finally {
+      globalThis.Date = OrigDate;
+      Date.now = origNow;
+    }
   });
 
   it('14. Stale out-of-order webhook is rejected and produces no snapshot or false event', async () => {
@@ -871,7 +1017,20 @@ describe('Deliverable B — Catalog Change Intelligence', () => {
             if (filterBySourceVersion && s.source_version !== params[5]) return false;
             return true;
           });
-          return { rows: matched.slice(-1), rowCount: matched.length ? 1 : 0 };
+          const sorted = [...matched].sort((a, b) => {
+            const cDiff = new Date(b.captured_at).getTime() - new Date(a.captured_at).getTime();
+            if (cDiff !== 0) return cDiff;
+            const crDiff = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+            if (crDiff !== 0) return crDiff;
+            if (a.source_version !== b.source_version) {
+              if (!a.source_version) return 1;
+              if (!b.source_version) return -1;
+              if (b.source_version > a.source_version) return 1;
+              if (b.source_version < a.source_version) return -1;
+            }
+            return b.id.localeCompare(a.id);
+          });
+          return { rows: sorted.slice(0, 1), rowCount: sorted.length ? 1 : 0 };
         }
         if (sql.includes('INSERT INTO catalog_product_snapshots')) {
           const row = {
@@ -969,6 +1128,42 @@ describe('Deliverable B — Catalog Change Intelligence', () => {
 
     // Every query touching stores/snapshots/events passed workspace_id as $1/$2 parameter
     assert.ok(queries.some((q) => q.sql.includes('SELECT id FROM stores WHERE workspace_id = $1')));
+    assert.ok(
+      queries.some((q) =>
+        q.sql.includes('ORDER BY captured_at DESC, created_at DESC, source_version DESC NULLS LAST, id DESC')
+      )
+    );
+
+    // Reverse transition parity on mock PostgreSQL: same-timestamp $75 -> $65 -> $75 with sync/webhook deduplication
+    const sameTs = '2026-12-24T12:00:00.000Z';
+    const base75 = makeSampleProduct({
+      id: 'p_pg_rev',
+      attributes: { sourcePlatform: 'shopify', sourceProductId: '991', shopifyHandle: 'rev', shopifyStatus: 'active', shopifyUpdatedAt: '2026-12-01T10:00:00Z' },
+      variants: [{ ...makeSampleProduct().variants[0], id: 'v_pg_rev', price: 75 }],
+    });
+    const down65 = makeSampleProduct({
+      id: 'p_pg_rev',
+      attributes: { sourcePlatform: 'shopify', sourceProductId: '991', shopifyHandle: 'rev', shopifyStatus: 'active', shopifyUpdatedAt: '2026-12-01T11:00:00Z' },
+      variants: [{ ...makeSampleProduct().variants[0], id: 'v_pg_rev', price: 65 }],
+    });
+    const up75 = makeSampleProduct({
+      id: 'p_pg_rev',
+      attributes: { sourcePlatform: 'shopify', sourceProductId: '991', shopifyHandle: 'rev', shopifyStatus: 'active', shopifyUpdatedAt: '2026-12-01T12:00:00Z' },
+      variants: [{ ...makeSampleProduct().variants[0], id: 'v_pg_rev', price: 75 }],
+    });
+    await observeCommittedProduct({ repo: pgRepo, workspaceId: 'ws_pg_ci_1', product: base75, source: 'shopify_admin_sync', sourceEventRef: 'pg_s1', capturedAt: sameTs });
+    const pgDownWh = await observeCommittedProduct({ repo: pgRepo, workspaceId: 'ws_pg_ci_1', product: down65, source: 'shopify_webhook', sourceEventRef: 'pg_wh1', capturedAt: sameTs });
+    const pgDownSync = await observeCommittedProduct({ repo: pgRepo, workspaceId: 'ws_pg_ci_1', product: down65, source: 'shopify_admin_sync', sourceEventRef: 'pg_s2', capturedAt: sameTs });
+    const pgUpSync = await observeCommittedProduct({ repo: pgRepo, workspaceId: 'ws_pg_ci_1', product: up75, source: 'shopify_admin_sync', sourceEventRef: 'pg_s3', capturedAt: sameTs });
+    const pgUpWh = await observeCommittedProduct({ repo: pgRepo, workspaceId: 'ws_pg_ci_1', product: up75, source: 'shopify_webhook', sourceEventRef: 'pg_wh2', capturedAt: sameTs });
+    assert.equal(pgDownWh.changeEventsCreated, 1);
+    assert.equal(pgDownSync.status, 'unchanged');
+    assert.equal(pgUpSync.changeEventsCreated, 1);
+    assert.equal(pgUpWh.status, 'unchanged');
+    const pgRevEvents = storedEvents.filter((e) => e.product_id === 'p_pg_rev' && e.change_type === 'price_changed');
+    assert.equal(pgRevEvents.length, 2);
+    assert.ok(pgRevEvents.some((e) => e.previous_value_json === 75 && e.current_value_json === 65 && e.source === 'shopify_webhook' && e.source_event_ref === 'pg_wh1'));
+    assert.ok(pgRevEvents.some((e) => e.previous_value_json === 65 && e.current_value_json === 75 && e.source === 'shopify_admin_sync' && e.source_event_ref === 'pg_s3'));
   });
 
   const pgConfig = getPostgresPoolConfig();
