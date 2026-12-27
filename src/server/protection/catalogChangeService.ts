@@ -15,6 +15,17 @@ import type {
   ProtectionDataSource,
   ProtectionFieldAvailability,
 } from '../../domain/protection/types';
+import type { CatalogChangeEventRecord } from '../../domain/protection/changeEventTypes';
+import type { TrustedGtinVerificationContext } from '../../domain/audit/categoryApplicability';
+import type {
+  RiskDetectionThresholds,
+  RiskSyncContext,
+} from '../../domain/protection/riskDetection';
+import {
+  detectAndPersistCatalogRisks,
+  evaluateAndPersistRisksForChangeEvents,
+  type RiskDetectionRunSummary,
+} from './riskDetectionService';
 
 export interface CatalogObservationResult {
   status: 'baseline_created' | 'updated' | 'unchanged' | 'deleted' | 'skipped_unavailable' | 'failed';
@@ -27,6 +38,7 @@ export interface CatalogObservationResult {
   changeEventsDeduplicated: number;
   previousSnapshotId: string | null;
   currentSnapshotId: string | null;
+  riskDetection?: RiskDetectionRunSummary;
   error?: string;
 }
 
@@ -44,6 +56,7 @@ export interface CatalogObservationBatchSummary {
   changeEventsDeduplicated: number;
   unchangedProducts: number;
   failedProducts: number;
+  riskDetection?: RiskDetectionRunSummary;
   errors: Array<{ productId: string; message: string }>;
 }
 
@@ -102,6 +115,9 @@ export async function observeCommittedProduct(params: {
   isExplicitCreate?: boolean;
   capturedAt?: string;
   normalizeOptions?: NormalizeProductOptions;
+  trustedGtinContext?: TrustedGtinVerificationContext;
+  riskThresholds?: Partial<RiskDetectionThresholds>;
+  syncContext?: RiskSyncContext;
 }): Promise<CatalogObservationResult> {
   const protection = params.repo.protection;
   const sourceEventRef = params.sourceEventRef?.trim() || null;
@@ -196,6 +212,7 @@ export async function observeCommittedProduct(params: {
 
     // First observation (no previous snapshot)
     if (!latestSnapshot) {
+      const baselineEvents: CatalogChangeEventRecord[] = [];
       if (params.isExplicitCreate) {
         const descriptor: FieldChangeDescriptor = {
           productId: obs.productId,
@@ -235,7 +252,24 @@ export async function observeCommittedProduct(params: {
         });
         if (evRes.duplicate) changeEventsDeduplicated++;
         else changeEventsCreated++;
+        baselineEvents.push(evRes.event);
       }
+
+      const riskDetection = await detectAndPersistCatalogRisks({
+        repo: params.repo,
+        workspaceId: params.workspaceId,
+        storeId,
+        product: params.product,
+        snapshotId: prodSnapRes.snapshot.id,
+        committedEvents: baselineEvents,
+        source: params.source,
+        sourceEventRef,
+        observedAt: capturedAt,
+        syncContext: params.syncContext,
+        normalizeOptions: params.normalizeOptions,
+        trustedGtinContext: params.trustedGtinContext,
+        thresholds: params.riskThresholds,
+      });
 
       return {
         status: 'baseline_created',
@@ -248,6 +282,7 @@ export async function observeCommittedProduct(params: {
         changeEventsDeduplicated,
         previousSnapshotId: null,
         currentSnapshotId: prodSnapRes.snapshot.id,
+        riskDetection,
       };
     }
 
@@ -258,6 +293,7 @@ export async function observeCommittedProduct(params: {
       obs.snapshotData
     );
 
+    const committedEvents: CatalogChangeEventRecord[] = [];
     for (const descriptor of descriptors) {
       const eventId = buildDeterministicChangeEventId({
         workspaceId: params.workspaceId,
@@ -287,7 +323,24 @@ export async function observeCommittedProduct(params: {
       });
       if (evRes.duplicate) changeEventsDeduplicated++;
       else changeEventsCreated++;
+      committedEvents.push(evRes.event);
     }
+
+    const riskDetection = await detectAndPersistCatalogRisks({
+      repo: params.repo,
+      workspaceId: params.workspaceId,
+      storeId,
+      product: params.product,
+      snapshotId: prodSnapRes.snapshot.id,
+      committedEvents,
+      source: params.source,
+      sourceEventRef,
+      observedAt: capturedAt,
+      syncContext: params.syncContext,
+      normalizeOptions: params.normalizeOptions,
+      trustedGtinContext: params.trustedGtinContext,
+      thresholds: params.riskThresholds,
+    });
 
     return {
       status: descriptors.length > 0 ? 'updated' : 'unchanged',
@@ -300,6 +353,7 @@ export async function observeCommittedProduct(params: {
       changeEventsDeduplicated,
       previousSnapshotId: latestSnapshot.id,
       currentSnapshotId: prodSnapRes.snapshot.id,
+      riskDetection,
     };
   } catch (err: any) {
     const message = err?.message || 'Unexpected Protection persistence error';
@@ -425,6 +479,18 @@ export async function observeCommittedProductDeletion(params: {
       detectedAt: capturedAt,
     });
 
+    const riskDetection = await evaluateAndPersistRisksForChangeEvents({
+      repo: params.repo,
+      workspaceId: params.workspaceId,
+      storeId,
+      events: [evRes.event],
+      syncContext: {
+        isPartialSync: false,
+        explicitDeletionConfirmed: true,
+        deletionsInferred: false,
+      },
+    });
+
     return {
       status: 'deleted',
       productId: params.productId,
@@ -436,6 +502,7 @@ export async function observeCommittedProductDeletion(params: {
       changeEventsDeduplicated: evRes.duplicate ? 1 : 0,
       previousSnapshotId: lastKnownSnapshot?.id ?? null,
       currentSnapshotId: null,
+      riskDetection,
     };
   } catch (err: any) {
     const message = err?.message || 'Unexpected Protection deletion observation error';
@@ -471,6 +538,8 @@ export async function observeCommittedCatalogBatch(params: {
   isCompleteSync: boolean;
   capturedAt?: string;
   normalizeOptions?: NormalizeProductOptions;
+  trustedGtinContext?: TrustedGtinVerificationContext;
+  riskThresholds?: Partial<RiskDetectionThresholds>;
 }): Promise<CatalogObservationBatchSummary> {
   const protection = params.repo.protection;
   const sourceEventRef = params.sourceEventRef?.trim() || null;
@@ -526,6 +595,15 @@ export async function observeCommittedCatalogBatch(params: {
   let unchangedProducts = 0;
   let failedProducts = 0;
   const errors: Array<{ productId: string; message: string }> = [];
+  const batchRiskDetection: RiskDetectionRunSummary = {
+    status: 'completed',
+    candidatesDetected: 0,
+    issuesCreated: 0,
+    issuesDeduplicated: 0,
+    failedCount: 0,
+    errors: [],
+    createdIssueIds: [],
+  };
 
   for (const product of params.products) {
     const res = await observeCommittedProduct({
@@ -537,12 +615,27 @@ export async function observeCommittedCatalogBatch(params: {
       sourceEventRef,
       capturedAt,
       normalizeOptions: params.normalizeOptions,
+      trustedGtinContext: params.trustedGtinContext,
+      riskThresholds: params.riskThresholds,
+      syncContext: {
+        isPartialSync: !params.isCompleteSync,
+        deletionsInferred: false,
+      },
     });
 
     snapshotsCreated += res.snapshotsCreated;
     snapshotsDeduplicated += res.snapshotsDeduplicated;
     changeEventsCreated += res.changeEventsCreated;
     changeEventsDeduplicated += res.changeEventsDeduplicated;
+
+    if (res.riskDetection) {
+      batchRiskDetection.candidatesDetected += res.riskDetection.candidatesDetected;
+      batchRiskDetection.issuesCreated += res.riskDetection.issuesCreated;
+      batchRiskDetection.issuesDeduplicated += res.riskDetection.issuesDeduplicated;
+      batchRiskDetection.failedCount += res.riskDetection.failedCount;
+      batchRiskDetection.errors.push(...res.riskDetection.errors);
+      batchRiskDetection.createdIssueIds.push(...res.riskDetection.createdIssueIds);
+    }
 
     if (res.status === 'baseline_created') {
       baselineSnapshotsCreated++;
@@ -553,6 +646,9 @@ export async function observeCommittedCatalogBatch(params: {
       errors.push({ productId: product.id, message: res.error || 'Unknown error' });
     }
   }
+
+  batchRiskDetection.status =
+    batchRiskDetection.failedCount > 0 ? 'partial_failure' : 'completed';
 
   return {
     status: failedProducts > 0 ? 'partial_failure' : 'completed',
@@ -568,6 +664,7 @@ export async function observeCommittedCatalogBatch(params: {
     changeEventsDeduplicated,
     unchangedProducts,
     failedProducts,
+    riskDetection: batchRiskDetection,
     errors,
   };
 }
