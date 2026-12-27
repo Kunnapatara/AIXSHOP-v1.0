@@ -173,6 +173,7 @@ export function resolveNavigationPageFromLocation(
         pageParam === 'audit' ||
         pageParam === 'products' ||
         pageParam === 'actions' ||
+        pageParam === 'risks' ||
         pageParam === 'ai-discovery' ||
         pageParam === 'feed-readiness' ||
         pageParam === 'business-profile' ||

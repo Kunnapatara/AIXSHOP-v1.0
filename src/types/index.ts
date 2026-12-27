@@ -5,6 +5,7 @@ export type NavigationPage =
   | 'products' 
   | 'product-detail' 
   | 'actions' 
+  | 'risks'
   | 'ai-discovery'
   | 'feed-readiness'
   | 'business-profile'

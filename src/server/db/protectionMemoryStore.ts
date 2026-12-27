@@ -42,6 +42,11 @@ import {
   PROTECTION_REQUIRED_MIGRATIONS,
   ProtectionRepository,
   ProtectionSchemaReadinessResult,
+  RiskIssueListQueryOptions,
+  RiskIssueListResult,
+  RiskIssueSortField,
+  RiskIssueSortOrder,
+  RiskIssueSummaryCounts,
 } from './protectionRepository';
 
 function clone<T>(value: T): T {
@@ -398,6 +403,44 @@ export class ProtectionMemoryStore implements ProtectionRepository {
     return found && found.workspaceId === ws ? clone(found) : null;
   }
 
+  private matchesRiskIssueFilter(
+    r: RiskIssueRecord,
+    workspaceId: string,
+    options: RiskIssueQueryOptions
+  ): boolean {
+    if (r.workspaceId !== workspaceId) return false;
+    if (options.storeId && r.storeId !== options.storeId) return false;
+    if (options.productId !== undefined && r.productId !== options.productId) return false;
+    if (options.variantId !== undefined && r.variantId !== options.variantId) return false;
+    if (options.issueType && r.issueType !== options.issueType) return false;
+    if (options.severity && r.severity !== options.severity) return false;
+    if (options.status && r.status !== options.status) return false;
+    if (!inRange(r.detectedAt, options.since, options.until)) return false;
+    return true;
+  }
+
+  private sortRiskIssues(
+    items: RiskIssueRecord[],
+    sortBy: RiskIssueSortField = 'priority_score',
+    sortOrder: RiskIssueSortOrder = 'desc'
+  ): RiskIssueRecord[] {
+    const dir = sortOrder === 'asc' ? 1 : -1;
+    return items.sort((a, b) => {
+      let diff = 0;
+      if (sortBy === 'priority_score') {
+        diff = a.priorityScore - b.priorityScore;
+      } else if (sortBy === 'updated_at') {
+        diff = new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime();
+      } else {
+        diff = new Date(a.detectedAt).getTime() - new Date(b.detectedAt).getTime();
+      }
+      if (diff !== 0) return diff * dir;
+      const detectedDiff = new Date(b.detectedAt).getTime() - new Date(a.detectedAt).getTime();
+      if (detectedDiff !== 0) return detectedDiff;
+      return b.id.localeCompare(a.id);
+    });
+  }
+
   async getRiskIssues(
     workspaceId: string,
     options: RiskIssueQueryOptions = {}
@@ -406,31 +449,90 @@ export class ProtectionMemoryStore implements ProtectionRepository {
     const limit = clampQueryLimit(options.limit);
     const offset = clampQueryOffset(options.offset);
 
-    return Array.from(this.riskIssues.values())
-      .filter((r) => {
-        if (r.workspaceId !== ws) return false;
-        if (options.storeId && r.storeId !== options.storeId) return false;
-        if (options.productId !== undefined && r.productId !== options.productId) return false;
-        if (options.variantId !== undefined && r.variantId !== options.variantId) return false;
-        if (options.issueType && r.issueType !== options.issueType) return false;
-        if (options.severity && r.severity !== options.severity) return false;
-        if (options.status && r.status !== options.status) return false;
-        if (!inRange(r.detectedAt, options.since, options.until)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
-        return new Date(b.detectedAt).getTime() - new Date(a.detectedAt).getTime();
-      })
+    return this.sortRiskIssues(
+      Array.from(this.riskIssues.values()).filter((r) => this.matchesRiskIssueFilter(r, ws, options)),
+      'priority_score',
+      'desc'
+    )
       .slice(offset, offset + limit)
       .map(clone);
+  }
+
+  async getRiskIssueSummary(workspaceId: string, storeId?: string): Promise<RiskIssueSummaryCounts> {
+    const ws = assertValidWorkspaceId(workspaceId);
+    const summary: RiskIssueSummaryCounts = {
+      totalActive: 0,
+      criticalActive: 0,
+      highActive: 0,
+      mediumActive: 0,
+      lowActive: 0,
+      resolvedCount: 0,
+      openCount: 0,
+      acknowledgedCount: 0,
+      inProgressCount: 0,
+      verificationFailedCount: 0,
+      reopenedCount: 0,
+      totalCount: 0,
+    };
+
+    for (const r of this.riskIssues.values()) {
+      if (r.workspaceId !== ws) continue;
+      if (storeId && r.storeId !== storeId) continue;
+      summary.totalCount += 1;
+
+      if (r.status === 'resolved') {
+        summary.resolvedCount += 1;
+      } else {
+        summary.totalActive += 1;
+        if (r.severity === 'critical') summary.criticalActive += 1;
+        else if (r.severity === 'high') summary.highActive += 1;
+        else if (r.severity === 'medium') summary.mediumActive += 1;
+        else if (r.severity === 'low') summary.lowActive += 1;
+      }
+
+      if (r.status === 'open') summary.openCount += 1;
+      else if (r.status === 'acknowledged') summary.acknowledgedCount += 1;
+      else if (r.status === 'in_progress') summary.inProgressCount += 1;
+      else if (r.status === 'verification_failed') summary.verificationFailedCount += 1;
+      else if (r.status === 'reopened') summary.reopenedCount += 1;
+    }
+
+    return summary;
+  }
+
+  async queryRiskIssues(
+    workspaceId: string,
+    options: RiskIssueListQueryOptions = {}
+  ): Promise<RiskIssueListResult> {
+    const ws = assertValidWorkspaceId(workspaceId);
+    const limit = clampQueryLimit(options.limit, 25, 100);
+    const offset = clampQueryOffset(options.offset);
+    const sortBy: RiskIssueSortField = options.sortBy ?? 'priority_score';
+    const sortOrder: RiskIssueSortOrder = options.sortOrder ?? 'desc';
+
+    const matched = this.sortRiskIssues(
+      Array.from(this.riskIssues.values()).filter((r) => this.matchesRiskIssueFilter(r, ws, options)),
+      sortBy,
+      sortOrder
+    );
+    const summary = await this.getRiskIssueSummary(ws, options.storeId);
+
+    return {
+      items: matched.slice(offset, offset + limit).map(clone),
+      total: matched.length,
+      summary,
+    };
   }
 
   async updateRiskIssueStatus(
     workspaceId: string,
     issueId: string,
     status: RecoveryStatus,
-    options: { resolvedAt?: string | null; hasVerificationEvidence?: boolean } = {}
+    options: {
+      resolvedAt?: string | null;
+      hasVerificationEvidence?: boolean;
+      expectedStatus?: RecoveryStatus;
+    } = {}
   ): Promise<RiskIssueRecord> {
     const ws = assertValidWorkspaceId(workspaceId);
     if (status === 'resolved' && options.hasVerificationEvidence !== true) {
@@ -443,6 +545,14 @@ export class ProtectionMemoryStore implements ProtectionRepository {
     const existing = this.riskIssues.get(this.key(ws, issueId));
     if (!existing || existing.workspaceId !== ws) {
       throw new ProtectionStoreError('RECORD_NOT_FOUND', `Risk issue "${issueId}" not found in workspace.`);
+    }
+
+    if (options.expectedStatus !== undefined && existing.status !== options.expectedStatus) {
+      throw new ProtectionStoreError(
+        'INVALID_RECOVERY_TRANSITION',
+        `Risk issue status changed concurrently (expected "${options.expectedStatus}", current "${existing.status}").`,
+        409
+      );
     }
 
     const updated: RiskIssueRecord = {

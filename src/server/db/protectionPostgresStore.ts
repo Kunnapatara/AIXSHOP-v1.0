@@ -51,6 +51,11 @@ import {
   PROTECTION_REQUIRED_TABLES,
   ProtectionRepository,
   ProtectionSchemaReadinessResult,
+  RiskIssueListQueryOptions,
+  RiskIssueListResult,
+  RiskIssueSortField,
+  RiskIssueSortOrder,
+  RiskIssueSummaryCounts,
 } from './protectionRepository';
 
 export type ProtectionPgQueryFn = <T = Record<string, unknown>>(
@@ -947,13 +952,12 @@ export class ProtectionPostgresStore implements ProtectionRepository {
     return res.rows.length > 0 ? mapRiskIssueRow(res.rows[0]) : null;
   }
 
-  async getRiskIssues(
+  private buildRiskIssueFilterClauses(
     workspaceId: string,
-    options: RiskIssueQueryOptions = {}
-  ): Promise<RiskIssueRecord[]> {
-    const ws = assertValidWorkspaceId(workspaceId);
+    options: RiskIssueQueryOptions
+  ): { clauses: string[]; params: unknown[] } {
     const clauses: string[] = ['workspace_id = $1'];
-    const params: unknown[] = [ws];
+    const params: unknown[] = [workspaceId];
 
     if (options.storeId) {
       params.push(options.storeId);
@@ -996,6 +1000,32 @@ export class ProtectionPostgresStore implements ProtectionRepository {
       clauses.push(`detected_at <= $${params.length}::timestamptz`);
     }
 
+    return { clauses, params };
+  }
+
+  private buildRiskIssueOrderBy(
+    sortBy: RiskIssueSortField = 'priority_score',
+    sortOrder: RiskIssueSortOrder = 'desc'
+  ): string {
+    const dir = sortOrder === 'asc' ? 'ASC' : 'DESC';
+    switch (sortBy) {
+      case 'updated_at':
+        return `updated_at ${dir}, detected_at DESC, id DESC`;
+      case 'detected_at':
+        return `detected_at ${dir}, id DESC`;
+      case 'priority_score':
+      default:
+        return `priority_score ${dir}, detected_at DESC, id DESC`;
+    }
+  }
+
+  async getRiskIssues(
+    workspaceId: string,
+    options: RiskIssueQueryOptions = {}
+  ): Promise<RiskIssueRecord[]> {
+    const ws = assertValidWorkspaceId(workspaceId);
+    const { clauses, params } = this.buildRiskIssueFilterClauses(ws, options);
+
     params.push(clampQueryLimit(options.limit));
     const limitIdx = params.length;
     params.push(clampQueryOffset(options.offset));
@@ -1011,11 +1041,96 @@ export class ProtectionPostgresStore implements ProtectionRepository {
     return res.rows.map(mapRiskIssueRow);
   }
 
+  async getRiskIssueSummary(workspaceId: string, storeId?: string): Promise<RiskIssueSummaryCounts> {
+    const ws = assertValidWorkspaceId(workspaceId);
+    const clauses: string[] = ['workspace_id = $1'];
+    const params: unknown[] = [ws];
+    if (storeId) {
+      params.push(storeId);
+      clauses.push(`store_id = $${params.length}`);
+    }
+
+    const res = await this.queryFn<Record<string, unknown>>(
+      `SELECT
+         COUNT(*)::int AS total_count,
+         COUNT(*) FILTER (WHERE status <> 'resolved')::int AS total_active,
+         COUNT(*) FILTER (WHERE status <> 'resolved' AND severity = 'critical')::int AS critical_active,
+         COUNT(*) FILTER (WHERE status <> 'resolved' AND severity = 'high')::int AS high_active,
+         COUNT(*) FILTER (WHERE status <> 'resolved' AND severity = 'medium')::int AS medium_active,
+         COUNT(*) FILTER (WHERE status <> 'resolved' AND severity = 'low')::int AS low_active,
+         COUNT(*) FILTER (WHERE status = 'resolved')::int AS resolved_count,
+         COUNT(*) FILTER (WHERE status = 'open')::int AS open_count,
+         COUNT(*) FILTER (WHERE status = 'acknowledged')::int AS acknowledged_count,
+         COUNT(*) FILTER (WHERE status = 'in_progress')::int AS in_progress_count,
+         COUNT(*) FILTER (WHERE status = 'verification_failed')::int AS verification_failed_count,
+         COUNT(*) FILTER (WHERE status = 'reopened')::int AS reopened_count
+       FROM protection_risk_issues
+       WHERE ${clauses.join(' AND ')}`,
+      params
+    );
+    const row = res.rows[0] ?? {};
+    return {
+      totalCount: Number(row.total_count ?? 0),
+      totalActive: Number(row.total_active ?? 0),
+      criticalActive: Number(row.critical_active ?? 0),
+      highActive: Number(row.high_active ?? 0),
+      mediumActive: Number(row.medium_active ?? 0),
+      lowActive: Number(row.low_active ?? 0),
+      resolvedCount: Number(row.resolved_count ?? 0),
+      openCount: Number(row.open_count ?? 0),
+      acknowledgedCount: Number(row.acknowledged_count ?? 0),
+      inProgressCount: Number(row.in_progress_count ?? 0),
+      verificationFailedCount: Number(row.verification_failed_count ?? 0),
+      reopenedCount: Number(row.reopened_count ?? 0),
+    };
+  }
+
+  async queryRiskIssues(
+    workspaceId: string,
+    options: RiskIssueListQueryOptions = {}
+  ): Promise<RiskIssueListResult> {
+    const ws = assertValidWorkspaceId(workspaceId);
+    const { clauses, params } = this.buildRiskIssueFilterClauses(ws, options);
+    const whereSql = clauses.join(' AND ');
+    const orderBySql = this.buildRiskIssueOrderBy(options.sortBy, options.sortOrder);
+
+    const listParams = [...params];
+    listParams.push(clampQueryLimit(options.limit, 25, 100));
+    const limitIdx = listParams.length;
+    listParams.push(clampQueryOffset(options.offset));
+    const offsetIdx = listParams.length;
+
+    const [rowsRes, countRes, summary] = await Promise.all([
+      this.queryFn(
+        `SELECT * FROM protection_risk_issues
+         WHERE ${whereSql}
+         ORDER BY ${orderBySql}
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        listParams
+      ),
+      this.queryFn<{ total: number }>(
+        `SELECT COUNT(*)::int AS total FROM protection_risk_issues WHERE ${whereSql}`,
+        params
+      ),
+      this.getRiskIssueSummary(ws, options.storeId),
+    ]);
+
+    return {
+      items: rowsRes.rows.map(mapRiskIssueRow),
+      total: Number(countRes.rows[0]?.total ?? 0),
+      summary,
+    };
+  }
+
   async updateRiskIssueStatus(
     workspaceId: string,
     issueId: string,
     status: RecoveryStatus,
-    options: { resolvedAt?: string | null; hasVerificationEvidence?: boolean } = {}
+    options: {
+      resolvedAt?: string | null;
+      hasVerificationEvidence?: boolean;
+      expectedStatus?: RecoveryStatus;
+    } = {}
   ): Promise<RiskIssueRecord> {
     const ws = assertValidWorkspaceId(workspaceId);
     if (status === 'resolved' && options.hasVerificationEvidence !== true) {
@@ -1025,6 +1140,33 @@ export class ProtectionPostgresStore implements ProtectionRepository {
       );
     }
     const resolvedAt = status === 'resolved' ? normalizeIsoTimestamp(options.resolvedAt) : null;
+    if (options.expectedStatus !== undefined) {
+      const conditionalRes = await this.queryFn(
+        `UPDATE protection_risk_issues
+         SET status = $3,
+             resolved_at = $4::timestamptz,
+             updated_at = NOW()
+         WHERE workspace_id = $1 AND id = $2 AND status = $5
+         RETURNING *`,
+        [ws, issueId, status, resolvedAt, options.expectedStatus]
+      );
+      if (conditionalRes.rows.length > 0) {
+        return mapRiskIssueRow(conditionalRes.rows[0]);
+      }
+      const existingCheck = await this.queryFn<{ status: string }>(
+        `SELECT status FROM protection_risk_issues WHERE workspace_id = $1 AND id = $2 LIMIT 1`,
+        [ws, issueId]
+      );
+      if (existingCheck.rows.length === 0) {
+        throw new ProtectionStoreError('RECORD_NOT_FOUND', `Risk issue "${issueId}" not found in workspace.`);
+      }
+      throw new ProtectionStoreError(
+        'INVALID_RECOVERY_TRANSITION',
+        `Risk issue status changed concurrently (expected "${options.expectedStatus}", current "${String(existingCheck.rows[0].status)}").`,
+        409
+      );
+    }
+
     const res = await this.queryFn(
       `UPDATE protection_risk_issues
        SET status = $3,

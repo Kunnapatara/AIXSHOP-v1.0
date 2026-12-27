@@ -14,6 +14,7 @@ import { AuditPage } from './pages/AuditPage';
 import { ProductsPage } from './pages/ProductsPage';
 import { ProductDetailPage } from './pages/ProductDetailPage';
 import { ActionsPage } from './pages/ActionsPage';
+import { RiskManagementPage } from './pages/RiskManagementPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { AiDiscoveryPage } from './pages/AiDiscoveryPage';
 import { FeedReadinessPage } from './pages/FeedReadinessPage';
@@ -40,6 +41,8 @@ const AppContent: React.FC = () => {
         return <ProductDetailPage />;
       case 'actions':
         return <ActionsPage />;
+      case 'risks':
+        return <RiskManagementPage />;
       case 'ai-discovery':
         return <AiDiscoveryPage />;
       case 'feed-readiness':

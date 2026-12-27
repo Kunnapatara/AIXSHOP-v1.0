@@ -7,3 +7,4 @@ export * from './alertTypes';
 export * from './recoveryTypes';
 export * from './changeDetection';
 export * from './riskDetection';
+export * from './riskStatusTransitions';

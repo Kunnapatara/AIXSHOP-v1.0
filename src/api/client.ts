@@ -1,5 +1,16 @@
 import { StoragePayloadV1 } from '../domain/storage/storageTypes';
-import { StoreProfile, ActionItem, Product, CatalogImportResult, ProductCandidate } from '../types';
+import { StoreProfile, ActionItem, Product, CatalogImportResult, ProductCandidate, FindingSeverity } from '../types';
+import type {
+  CatalogChangeEventRecord,
+  ProductSnapshotRecord,
+  ProtectionJsonValue,
+  RecoveryVerificationEvidence,
+  RecoveryWorkflowEventRecord,
+  RiskIssueRecord,
+  RiskIssueStatus,
+  RiskIssueType,
+  StorefrontVerificationRunRecord,
+} from '../domain/protection';
 import {
   isValidBillingRedirectUrl,
   isValidShopifyAuthUrl,
@@ -867,6 +878,67 @@ class ApiClient {
       body: JSON.stringify(input),
     });
   }
+
+  // Commerce Risk Management Endpoints (Deliverable D)
+  async listRiskIssues(params: RiskIssueListParams = {}): Promise<RiskIssueListApiResponse> {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    if (params.offset !== undefined) query.set('offset', String(params.offset));
+    if (params.status) query.set('status', params.status);
+    if (params.severity) query.set('severity', params.severity);
+    if (params.issueType) query.set('issueType', params.issueType);
+    if (params.productId) query.set('productId', params.productId);
+    if (params.sortBy) query.set('sortBy', params.sortBy);
+    if (params.sortOrder) query.set('sortOrder', params.sortOrder);
+    if (params.since) query.set('since', params.since);
+    if (params.until) query.set('until', params.until);
+    const qs = query.toString();
+    return this.request(`/api/protection/risks${qs ? `?${qs}` : ''}`);
+  }
+
+  async getRiskIssueDetail(issueId: string): Promise<RiskIssueDetailApiResponse> {
+    return this.request(`/api/protection/risks/${encodeURIComponent(issueId)}`);
+  }
+
+  async updateRiskIssueStatus(
+    issueId: string,
+    payload: RiskStatusMutationPayload
+  ): Promise<RiskStatusMutationApiResponse> {
+    return this.request(`/api/protection/risks/${encodeURIComponent(issueId)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async acknowledgeRiskIssue(
+    issueId: string,
+    payload: { expectedStatus?: RiskIssueStatus; note?: string } = {}
+  ): Promise<RiskStatusMutationApiResponse> {
+    return this.request(`/api/protection/risks/${encodeURIComponent(issueId)}/acknowledge`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async resolveRiskIssue(
+    issueId: string,
+    payload: {
+      expectedStatus?: RiskIssueStatus;
+      note?: string;
+      verificationEvidence: {
+        summary: string;
+        verificationRunId?: string | null;
+        verificationOutcome?: RecoveryVerificationEvidence['verificationOutcome'];
+        beforeEvidenceRef?: string | null;
+        afterEvidenceRef?: string | null;
+      };
+    }
+  ): Promise<RiskStatusMutationApiResponse> {
+    return this.request(`/api/protection/risks/${encodeURIComponent(issueId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
 }
 
 export interface ShopifyStatusResponse {
@@ -1051,6 +1123,112 @@ export interface ShopifyWriteBackResponse {
   operation: ShopifyWriteBackOperation;
   action: ActionItem;
   catalogVersion?: number;
+}
+
+export interface RiskIssueSummaryCounts {
+  totalActive: number;
+  criticalActive: number;
+  highActive: number;
+  mediumActive: number;
+  lowActive: number;
+  resolvedCount: number;
+  openCount: number;
+  acknowledgedCount: number;
+  inProgressCount: number;
+  verificationFailedCount: number;
+  reopenedCount: number;
+  totalCount: number;
+}
+
+export interface RiskProductSummary {
+  id: string;
+  title: string;
+  status: string;
+  brand: string;
+  sku: string | null;
+  variantTitle: string | null;
+  canonicalUrl: string | null;
+}
+
+export interface RiskIssueListItem extends RiskIssueRecord {
+  product: RiskProductSummary | null;
+  allowedNextStatuses: RiskIssueStatus[];
+}
+
+export interface HydratedBeforeAfterEvidence {
+  changeEventId: string;
+  changeType: string;
+  fieldPath: string | null;
+  previousValue: ProtectionJsonValue;
+  currentValue: ProtectionJsonValue;
+  previousAvailability: string;
+  currentAvailability: string;
+  source: string;
+  sourceEventRef: string | null;
+  previousSnapshotId: string | null;
+  currentSnapshotId: string | null;
+  detectedAt: string;
+}
+
+export interface RiskIssueListParams {
+  limit?: number;
+  offset?: number;
+  status?: RiskIssueStatus;
+  severity?: FindingSeverity;
+  issueType?: RiskIssueType;
+  productId?: string;
+  sortBy?: 'priority_score' | 'detected_at' | 'updated_at';
+  sortOrder?: 'asc' | 'desc';
+  since?: string;
+  until?: string;
+}
+
+export interface RiskIssueListApiResponse {
+  success: boolean;
+  workspaceId: string;
+  items: RiskIssueListItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  summary: RiskIssueSummaryCounts;
+  reportEntitlement: ReportEntitlement;
+}
+
+export interface RiskIssueDetailApiResponse {
+  success: boolean;
+  workspaceId: string;
+  issue: RiskIssueRecord;
+  product: RiskProductSummary | null;
+  allowedNextStatuses: RiskIssueStatus[];
+  beforeAfterEvidence: HydratedBeforeAfterEvidence[];
+  changeEvents: CatalogChangeEventRecord[];
+  snapshots: ProductSnapshotRecord[];
+  verificationRuns: StorefrontVerificationRunRecord[];
+  recoveryHistory: RecoveryWorkflowEventRecord[];
+  reportEntitlement: ReportEntitlement;
+}
+
+export interface RiskStatusMutationPayload {
+  status: RiskIssueStatus;
+  expectedStatus?: RiskIssueStatus;
+  note?: string;
+  verificationEvidence?: {
+    summary: string;
+    verificationRunId?: string | null;
+    verificationOutcome?: RecoveryVerificationEvidence['verificationOutcome'];
+    beforeEvidenceRef?: string | null;
+    afterEvidenceRef?: string | null;
+  };
+}
+
+export interface RiskStatusMutationApiResponse {
+  success: boolean;
+  workspaceId: string;
+  issue: RiskIssueRecord;
+  recoveryEvent: RecoveryWorkflowEventRecord;
+  allowedNextStatuses: RiskIssueStatus[];
+  reportEntitlement: ReportEntitlement;
 }
 
 export const apiClient = new ApiClient();

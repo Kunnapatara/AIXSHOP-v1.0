@@ -18,6 +18,7 @@ import { createFeedRoutes } from './routes/feedRoutes';
 import { createVisibilityRoutes } from './routes/visibilityRoutes';
 import { createIntelligenceRoutes, IntelligenceRoutesOptions } from './routes/intelligenceRoutes';
 import { createWebMcpRoutes, WebMcpRoutesOptions } from './routes/webmcpRoutes';
+import { createProtectionRoutes } from './routes/protectionRoutes';
 import { VerifyDomainChallengeOptions } from './services/domainVerificationService';
 import { csrfProtection, getAuthRateLimiterDiagnostics } from './middleware/auth';
 import {
@@ -740,6 +741,7 @@ export function createApp(
   app.use('/api/visibility', createVisibilityRoutes(repo));
   app.use('/api/intelligence', createIntelligenceRoutes(repo, options.intelligenceOptions));
   app.use('/api/webmcp', createWebMcpRoutes(repo, options.webmcpOptions));
+  app.use('/api/protection', createProtectionRoutes(repo));
 
   // Explicit API 404 catch-all (prevents unknown /api/* paths from falling through to SPA index.html)
   app.use('/api', (req, res) => {

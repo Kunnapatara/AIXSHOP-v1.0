@@ -14,6 +14,7 @@ import {
   ExternalLink, 
   ChevronRight, 
   ShieldCheck, 
+  ShieldAlert,
   Sparkles, 
   AlertTriangle,
   User,
@@ -99,6 +100,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   ];
 
   const aiCommerceNavItems: { id: NavigationPage; label: string; icon: React.ElementType }[] = [
+    { id: 'risks', label: 'Risk Monitor', icon: ShieldAlert },
     { id: 'ai-discovery', label: 'AI Discovery', icon: Compass },
     { id: 'feed-readiness', label: 'Feed Readiness', icon: FileSpreadsheet },
     { id: 'business-profile', label: 'Business Profile', icon: Building2 },
@@ -112,6 +114,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       case 'products': return 'Product Catalog';
       case 'product-detail': return 'Product Intelligence';
       case 'actions': return 'Merchant Action Center';
+      case 'risks': return 'Commerce Risk Management';
       case 'ai-discovery': return 'AI Discovery Readiness';
       case 'feed-readiness': return 'Feed Readiness & Export';
       case 'business-profile': return 'Brand & Business Profile';

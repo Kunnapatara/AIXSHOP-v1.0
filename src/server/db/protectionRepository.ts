@@ -89,6 +89,35 @@ export const PROTECTION_REQUIRED_TABLES: readonly string[] = [
   'recovery_workflow_events',
 ];
 
+export type RiskIssueSortField = 'priority_score' | 'detected_at' | 'updated_at';
+export type RiskIssueSortOrder = 'asc' | 'desc';
+
+export interface RiskIssueListQueryOptions extends RiskIssueQueryOptions {
+  sortBy?: RiskIssueSortField;
+  sortOrder?: RiskIssueSortOrder;
+}
+
+export interface RiskIssueSummaryCounts {
+  totalActive: number;
+  criticalActive: number;
+  highActive: number;
+  mediumActive: number;
+  lowActive: number;
+  resolvedCount: number;
+  openCount: number;
+  acknowledgedCount: number;
+  inProgressCount: number;
+  verificationFailedCount: number;
+  reopenedCount: number;
+  totalCount: number;
+}
+
+export interface RiskIssueListResult {
+  items: RiskIssueRecord[];
+  total: number;
+  summary: RiskIssueSummaryCounts;
+}
+
 /**
  * Modular persistence interface for Commerce Protection foundation records.
  * Kept separate from core DatabaseRepository methods so existing APIs and mocks remain untouched.
@@ -128,6 +157,11 @@ export interface ProtectionRepository {
   createRiskIssue(input: CreateRiskIssueInput): Promise<CreateRiskIssueResult>;
   getRiskIssueById(workspaceId: string, issueId: string): Promise<RiskIssueRecord | null>;
   getRiskIssues(workspaceId: string, options?: RiskIssueQueryOptions): Promise<RiskIssueRecord[]>;
+  queryRiskIssues?(
+    workspaceId: string,
+    options?: RiskIssueListQueryOptions
+  ): Promise<RiskIssueListResult>;
+  getRiskIssueSummary?(workspaceId: string, storeId?: string): Promise<RiskIssueSummaryCounts>;
   updateRiskIssueStatus(
     workspaceId: string,
     issueId: string,
@@ -135,6 +169,7 @@ export interface ProtectionRepository {
     options?: {
       resolvedAt?: string | null;
       hasVerificationEvidence?: boolean;
+      expectedStatus?: RecoveryStatus;
     }
   ): Promise<RiskIssueRecord>;
 
