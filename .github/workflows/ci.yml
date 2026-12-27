@@ -159,6 +159,12 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Build frontend
+        run: bun run build
+
+      - name: Verify frontend build output (dist/index.html)
+        run: test -f dist/index.html
+
       - name: Install Playwright Chromium browser
         run: npx playwright install --with-deps chromium
 
