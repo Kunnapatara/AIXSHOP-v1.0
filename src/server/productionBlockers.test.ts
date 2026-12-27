@@ -2350,7 +2350,7 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
         const svcFault = new BillingService(
           repoA,
           sandboxProvider,
-          { leaseDurationMs: 120, heartbeatIntervalMs: 30 },
+          { leaseDurationMs: 5000, heartbeatIntervalMs: 1000 },
           { maxAttempts: 3, baseBackoffMs: 0, maxBackoffMs: 0 }
         );
         const signed1 = sandboxProvider.generateSignedPayload(makePayload(evtId, wsId));
@@ -2370,15 +2370,18 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
         const svcExhausted = new BillingService(
           repoA,
           sandboxProvider,
-          { leaseDurationMs: 120, heartbeatIntervalMs: 30 },
+          { leaseDurationMs: 5000, heartbeatIntervalMs: 1000 },
           { maxAttempts: 1, baseBackoffMs: 0, maxBackoffMs: 0 }
         );
         const signed2 = sandboxProvider.generateSignedPayload(makePayload(evtExhaustedId, wsId2));
         await assert.rejects(
           () => svcExhausted.handleWebhook(signed2.payload, signed2.signature),
           (err: any) => {
+            assert.match(err.message, /Simulated PG subscriptions write outage/i);
             assert.equal(err.failureStatePersisted, false);
             assert.equal(err.permanentlyFailed, false, 'Must NEVER falsely report permanentlyFailed when DB did not persist it');
+            assert.match(err.persistenceError || '', /Simulated PG billing_events error persistence outage/i);
+            assert.doesNotMatch(err.persistenceError || '', /TopSecretTriggerPass|UltraSecretPgPass123/);
             return true;
           }
         );
@@ -2400,7 +2403,7 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
         assert.equal(await repoB.getSubscriptionByWorkspace(wsId), null);
         assert.equal((await repoB.getStoreByWorkspace(wsId))?.tier, 'Free Audit');
 
-        // 3. Remove DB fault triggers, wait for short 120ms lease to expire, and recover via independent Connection B
+        // 3. Remove DB fault triggers, expire evtId lease deterministically via PostgreSQL clock_timestamp(), and recover via independent Connection B
         await poolA.query(`
           DROP TRIGGER IF EXISTS ${subTrg} ON subscriptions;
           DROP FUNCTION IF EXISTS ${subFn}();
@@ -2408,7 +2411,12 @@ describe('Workstreams A-I & M — Production Blockers & Integrity Regression Sui
           DROP FUNCTION IF EXISTS ${beFn}();
         `);
 
-        await new Promise((r) => setTimeout(r, 180));
+        await poolA.query(
+          `UPDATE billing_events
+           SET lease_expires_at = clock_timestamp() - INTERVAL '1 millisecond'
+           WHERE event_id = $1 AND status = 'processing'`,
+          [evtId]
+        );
 
         // Clean evtExhaustedId out of sandbox sweep before recovering evtId on Pool B
         await poolA.query(`DELETE FROM billing_events WHERE event_id = $1`, [evtExhaustedId]);

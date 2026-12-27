@@ -3970,5 +3970,127 @@ describe('AIXSHOP v1.0 — Billing & Payment-Based Entitlements Suite', () => {
       assert.equal(staleWebhook.action, 'ignored');
       assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.tier, 'Growth');
     });
+
+    test('E1.1.1 Lease-loss error path reports failureStatePersisted=false and permanentlyFailed=false without overwriting lease ownership', async () => {
+      const { localRepo, wsId } = await createTenant('e1_1_lease_lost');
+      const sandbox = new SandboxBillingProvider('e1_1_whsec_test');
+
+      // Case 1: applyBillingTransition throws expired lease ownership error (e.g., slow CI runner crossing lease_expires_at)
+      let markFailureCalls = 0;
+      const expiredTransitionRepo = new Proxy(localRepo, {
+        get(target, prop, receiver) {
+          if (prop === 'applyBillingTransition') {
+            return async () => {
+              throw new Error('Billing lease ownership lost or expired for event evt_e1_1_expired: stale worker rejected.');
+            };
+          }
+          if (prop === 'markBillingEventFailure') {
+            return async (...args: any[]) => {
+              markFailureCalls += 1;
+              return (target as any).markBillingEventFailure(...args);
+            };
+          }
+          const orig = Reflect.get(target, prop, receiver);
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+
+      const evt1 = {
+        id: 'evt_e1_1_expired',
+        type: 'checkout.session.completed',
+        created: Math.floor(Date.now() / 1000),
+        data: {
+          object: {
+            client_reference_id: wsId,
+            customer: 'cus_e1_1_1',
+            subscription: 'sub_e1_1_1',
+            metadata: { tier: 'Growth' },
+            payment_status: 'paid',
+          },
+        },
+      };
+      const signed1 = sandbox.generateSignedPayload(evt1);
+      const svc1 = new BillingService(
+        expiredTransitionRepo,
+        sandbox,
+        { leaseDurationMs: 5000, heartbeatIntervalMs: 1000 },
+        { maxAttempts: 1, baseBackoffMs: 0, maxBackoffMs: 0 }
+      );
+      await assert.rejects(
+        () => svc1.handleWebhook(signed1.payload, signed1.signature),
+        (err: any) => {
+          assert.equal(err.code, 'BILLING_LEASE_LOST');
+          assert.equal(err.statusCode, 503);
+          assert.equal(err.failureStatePersisted, false);
+          assert.equal(err.permanentlyFailed, false);
+          return true;
+        }
+      );
+      assert.equal(markFailureCalls, 0, 'Must NOT call markBillingEventFailure after lease loss');
+      assert.equal((await localRepo.getBillingEventById(evt1.id))?.status, 'processing');
+
+      // Case 2: Heartbeat renewal returns false mid-flight before commit guard
+      let heartbeatCalls = 0;
+      let markFailureCalls2 = 0;
+      const hbRejectedRepo = new Proxy(localRepo, {
+        get(target, prop, receiver) {
+          if (prop === 'getSubscriptionByWorkspace') {
+            return async (id: string) => {
+              await new Promise((r) => setTimeout(r, 45));
+              return target.getSubscriptionByWorkspace(id);
+            };
+          }
+          if (prop === 'renewBillingEventLease') {
+            return async () => {
+              heartbeatCalls += 1;
+              return false;
+            };
+          }
+          if (prop === 'markBillingEventFailure') {
+            return async (...args: any[]) => {
+              markFailureCalls2 += 1;
+              return (target as any).markBillingEventFailure(...args);
+            };
+          }
+          const orig = Reflect.get(target, prop, receiver);
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+
+      const evt2 = {
+        id: 'evt_e1_1_hb_lost',
+        type: 'checkout.session.completed',
+        created: Math.floor(Date.now() / 1000),
+        data: {
+          object: {
+            client_reference_id: wsId,
+            customer: 'cus_e1_1_2',
+            subscription: 'sub_e1_1_2',
+            metadata: { tier: 'Growth' },
+            payment_status: 'paid',
+          },
+        },
+      };
+      const signed2 = sandbox.generateSignedPayload(evt2);
+      const svc2 = new BillingService(
+        hbRejectedRepo,
+        sandbox,
+        { leaseDurationMs: 120, heartbeatIntervalMs: 15 },
+        { maxAttempts: 1, baseBackoffMs: 0, maxBackoffMs: 0 }
+      );
+      await assert.rejects(
+        () => svc2.handleWebhook(signed2.payload, signed2.signature),
+        (err: any) => {
+          assert.equal(err.code, 'BILLING_LEASE_LOST');
+          assert.equal(err.statusCode, 503);
+          assert.equal(err.failureStatePersisted, false);
+          assert.equal(err.permanentlyFailed, false);
+          return true;
+        }
+      );
+      assert.ok(heartbeatCalls >= 1, 'Expected heartbeat renewal to execute');
+      assert.equal(markFailureCalls2, 0, 'Must NOT call markBillingEventFailure after heartbeat lease loss');
+      assert.equal((await localRepo.getBillingEventById(evt2.id))?.status, 'processing');
+    });
   });
 });

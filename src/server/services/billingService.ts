@@ -1482,6 +1482,10 @@ export class BillingService {
       if (isLeaseLost && err && typeof err === 'object') {
         err.code = err.code || 'BILLING_LEASE_LOST';
         err.statusCode = 503;
+        // Failure state is intentionally NOT written after lease loss to preserve ownership semantics.
+        // Report explicit false flags instead of leaving persistence/permanent-failure state undefined.
+        err.failureStatePersisted = false;
+        err.permanentlyFailed = false;
       }
       if (!isLeaseLost) {
         const classification = classifyWebhookProcessingError(err);
