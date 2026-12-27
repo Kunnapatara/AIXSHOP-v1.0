@@ -84,7 +84,14 @@ describe('Deliverable B.1.1 — Durable Webhook ID Integrity', () => {
     return { userId, workspaceId, shopDomain };
   }
 
-  function makeProductWebhookBody(productId: number | null, title: string, updatedAt = '2026-12-20T10:00:00Z'): Buffer {
+  function makeProductWebhookBody(
+    productId: number | null,
+    title: string,
+    updatedAt = '2026-12-20T10:00:00Z',
+    variantId?: number
+  ): Buffer {
+    const resolvedProductId = productId ?? 901;
+    const resolvedVariantId = variantId ?? resolvedProductId * 100 + 1;
     const payload: Record<string, unknown> = {
       title,
       body_html: `<p>${title}</p>`,
@@ -96,10 +103,10 @@ describe('Deliverable B.1.1 — Durable Webhook ID Integrity', () => {
       images: [],
       variants: [
         {
-          id: 90101,
-          product_id: productId ?? 901,
+          id: resolvedVariantId,
+          product_id: resolvedProductId,
           title: 'Default',
-          sku: 'WHID-SKU-1',
+          sku: `WHID-SKU-${resolvedProductId}`,
           barcode: '012345678905',
           price: '42.00',
         },
@@ -185,6 +192,16 @@ describe('Deliverable B.1.1 — Durable Webhook ID Integrity', () => {
 
     // Payload-derived fallback eventId (no delivery ID, no payload.id -> sha256_<32 hex>)
     const noIdBody = makeProductWebhookBody(null, 'No Delivery Or Payload ID');
+    assert.deepEqual(
+      makeProductWebhookBody(881, 'Long Delivery Product'),
+      rawBody,
+      'Repeated webhook fixture generation must be deterministic'
+    );
+    assert.notEqual(
+      JSON.parse(rawBody.toString('utf8')).variants[0].id,
+      JSON.parse(noIdBody.toString('utf8')).variants[0].id,
+      'Distinct products in the same workspace must have distinct variant IDs'
+    );
     const digest = crypto
       .createHash('sha256')
       .update(`${longShop}:products/update:${noIdBody.toString('utf8')}`)
