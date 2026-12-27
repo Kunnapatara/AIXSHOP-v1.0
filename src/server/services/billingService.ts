@@ -156,6 +156,244 @@ export function normalizeStripeSubscriptionStatus(rawStatusInput: unknown): Norm
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function extractStripeId(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  if (isPlainObject(value) && typeof value.id === 'string') {
+    const trimmed = value.id.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  return undefined;
+}
+
+function isValidUnixSeconds(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function createBillingError(
+  message: string,
+  statusCode: number,
+  code: string,
+  options?: { nonRetryable?: boolean }
+): Error & { statusCode: number; code: string; nonRetryable?: boolean } {
+  const err: any = new Error(message);
+  err.statusCode = statusCode;
+  err.code = code;
+  if (options?.nonRetryable !== undefined) {
+    err.nonRetryable = options.nonRetryable;
+  }
+  return err;
+}
+
+function logBillingDiagnostic(
+  level: 'info' | 'warn' | 'error',
+  meta: {
+    eventId: string;
+    eventType: string;
+    classification: string;
+    retryable?: boolean;
+    workspaceId?: string | null;
+    subscriptionId?: string | null;
+    invoiceId?: string | null;
+    paymentIntentId?: string | null;
+    chargeId?: string | null;
+    reason?: string;
+  }
+): void {
+  const safeMeta: Record<string, unknown> = {
+    eventId: meta.eventId,
+    eventType: meta.eventType,
+    classification: meta.classification,
+  };
+  if (meta.retryable !== undefined) safeMeta.retryable = meta.retryable;
+  if (meta.workspaceId) safeMeta.workspaceId = meta.workspaceId;
+  if (meta.subscriptionId) safeMeta.subscriptionId = meta.subscriptionId;
+  if (meta.invoiceId) safeMeta.invoiceId = meta.invoiceId;
+  if (meta.paymentIntentId) safeMeta.paymentIntentId = meta.paymentIntentId;
+  if (meta.chargeId) safeMeta.chargeId = meta.chargeId;
+  if (meta.reason) safeMeta.reason = sanitizeBillingErrorMessage(meta.reason);
+
+  if (level === 'error') {
+    console.error('[AIXSHOP Billing]', safeMeta);
+  } else if (level === 'warn') {
+    console.warn('[AIXSHOP Billing]', safeMeta);
+  } else {
+    console.log('[AIXSHOP Billing]', safeMeta);
+  }
+}
+
+/**
+ * Extracts billing period strictly from Stripe v23 (2026-09-30.endive) subscription items.
+ * Top-level Subscription.current_period_start / current_period_end were removed in v23.
+ */
+export function extractSubscriptionPeriodFromObject(subscriptionObj: any): {
+  periodStartIso?: string;
+  periodEndIso?: string;
+} {
+  if (!isPlainObject(subscriptionObj)) return {};
+  const items = Array.isArray(subscriptionObj.items?.data) ? subscriptionObj.items.data : [];
+  let minStart: number | undefined;
+  let maxEnd: number | undefined;
+
+  for (const item of items) {
+    if (!isPlainObject(item)) continue;
+    if (isValidUnixSeconds(item.current_period_start)) {
+      minStart = minStart === undefined ? item.current_period_start : Math.min(minStart, item.current_period_start);
+    }
+    if (isValidUnixSeconds(item.current_period_end)) {
+      maxEnd = maxEnd === undefined ? item.current_period_end : Math.max(maxEnd, item.current_period_end);
+    }
+  }
+
+  return {
+    periodStartIso: minStart !== undefined ? new Date(minStart * 1000).toISOString() : undefined,
+    periodEndIso: maxEnd !== undefined ? new Date(maxEnd * 1000).toISOString() : undefined,
+  };
+}
+
+export interface InvoiceSubscriptionContext {
+  subscriptionId?: string;
+  workspaceId?: string;
+  customerId?: string;
+  isSubscriptionInvoice: boolean;
+}
+
+/**
+ * Extracts subscription and workspace references strictly from Stripe v23 (2026-09-30.endive) Invoice fields:
+ * - invoice.parent.subscription_details.{subscription, metadata.workspaceId}
+ * - invoice.lines.data[].parent.subscription_item_details.subscription
+ * - invoice.metadata.workspaceId
+ * - invoice.customer
+ */
+export function extractInvoiceSubscriptionContext(invoiceObj: any): InvoiceSubscriptionContext {
+  if (!isPlainObject(invoiceObj)) {
+    return { isSubscriptionInvoice: false };
+  }
+
+  const parentSubDetails = isPlainObject(invoiceObj.parent?.subscription_details)
+    ? invoiceObj.parent.subscription_details
+    : undefined;
+  let subscriptionId = extractStripeId(parentSubDetails?.subscription);
+  let hasSubLineItem = false;
+
+  const lines = Array.isArray(invoiceObj.lines?.data) ? invoiceObj.lines.data : [];
+  for (const line of lines) {
+    if (!isPlainObject(line)) continue;
+    const subItemDetails = isPlainObject(line.parent?.subscription_item_details)
+      ? line.parent.subscription_item_details
+      : undefined;
+    if (subItemDetails || line.parent?.type === 'subscription_item_details') {
+      hasSubLineItem = true;
+    }
+    if (!subscriptionId && subItemDetails) {
+      subscriptionId = extractStripeId(subItemDetails.subscription);
+    }
+  }
+
+  const workspaceFromParent =
+    typeof parentSubDetails?.metadata?.workspaceId === 'string' && parentSubDetails.metadata.workspaceId.trim()
+      ? parentSubDetails.metadata.workspaceId.trim()
+      : undefined;
+  const workspaceFromInvoiceMeta =
+    typeof invoiceObj.metadata?.workspaceId === 'string' && invoiceObj.metadata.workspaceId.trim()
+      ? invoiceObj.metadata.workspaceId.trim()
+      : undefined;
+
+  const workspaceId = workspaceFromParent || workspaceFromInvoiceMeta;
+  const customerId = extractStripeId(invoiceObj.customer);
+  const isSubscriptionInvoice = Boolean(
+    subscriptionId ||
+      invoiceObj.parent?.type === 'subscription_details' ||
+      parentSubDetails ||
+      hasSubLineItem
+  );
+
+  return {
+    subscriptionId,
+    workspaceId,
+    customerId,
+    isSubscriptionInvoice,
+  };
+}
+
+/**
+ * Extracts billed service period from a Stripe v23 Invoice.
+ * Prefers non-proration subscription line item periods; falls back to invoice.period_start/end
+ * only when period_end > period_start so collapsed usage windows never overwrite real periods.
+ */
+export function extractInvoicePeriodFromObject(
+  invoiceObj: any,
+  fallbackStartIso: string,
+  fallbackEndIso: string
+): { periodStartIso: string; periodEndIso: string } {
+  if (!isPlainObject(invoiceObj)) {
+    return { periodStartIso: fallbackStartIso, periodEndIso: fallbackEndIso };
+  }
+
+  const lines = Array.isArray(invoiceObj.lines?.data) ? invoiceObj.lines.data : [];
+  let selectedLinePeriod: { start?: number; end?: number } | undefined;
+  let fallbackLinePeriod: { start?: number; end?: number } | undefined;
+
+  for (const line of lines) {
+    if (!isPlainObject(line) || !isPlainObject(line.period)) continue;
+    const start = line.period.start;
+    const end = line.period.end;
+    if (!isValidUnixSeconds(start) || !isValidUnixSeconds(end) || end < start) continue;
+
+    const subItemDetails = isPlainObject(line.parent?.subscription_item_details)
+      ? line.parent.subscription_item_details
+      : undefined;
+    const isSubLine = Boolean(subItemDetails || line.parent?.type === 'subscription_item_details');
+    const isProration = subItemDetails?.proration === true;
+
+    if (isSubLine && !isProration && end > start) {
+      selectedLinePeriod = { start, end };
+      break;
+    }
+    if (!fallbackLinePeriod && end > start) {
+      fallbackLinePeriod = { start, end };
+    }
+  }
+
+  const chosenLine = selectedLinePeriod || fallbackLinePeriod;
+  if (chosenLine?.start && chosenLine?.end) {
+    return {
+      periodStartIso: new Date(chosenLine.start * 1000).toISOString(),
+      periodEndIso: new Date(chosenLine.end * 1000).toISOString(),
+    };
+  }
+
+  if (
+    isValidUnixSeconds(invoiceObj.period_start) &&
+    isValidUnixSeconds(invoiceObj.period_end) &&
+    invoiceObj.period_end > invoiceObj.period_start
+  ) {
+    return {
+      periodStartIso: new Date(invoiceObj.period_start * 1000).toISOString(),
+      periodEndIso: new Date(invoiceObj.period_end * 1000).toISOString(),
+    };
+  }
+
+  return { periodStartIso: fallbackStartIso, periodEndIso: fallbackEndIso };
+}
+
+const HANDLED_BILLING_EVENT_TYPES = new Set([
+  'checkout.session.completed',
+  'customer.subscription.created',
+  'customer.subscription.updated',
+  'customer.subscription.deleted',
+  'invoice.paid',
+  'invoice.payment_succeeded',
+  'invoice.payment_failed',
+  'charge.refunded',
+]);
+
 export interface BillingLeaseConfig {
   leaseDurationMs?: number;
   heartbeatIntervalMs?: number;
@@ -393,15 +631,47 @@ export class BillingService {
     }
 
     const now = new Date();
-    const periodStartIso = typeof subscriptionObj?.current_period_start === 'number'
-      ? new Date(subscriptionObj.current_period_start * 1000).toISOString()
-      : now.toISOString();
-    const periodEndIso = typeof subscriptionObj?.current_period_end === 'number'
-      ? new Date(subscriptionObj.current_period_end * 1000).toISOString()
-      : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    const extractedPeriod = extractSubscriptionPeriodFromObject(subscriptionObj);
+    const resolvedSubId = subscriptionId || `sub_${session.id}`;
 
     const result = await this.repo.withWorkspaceLock(workspaceId, async () => {
       const existingSub = await this.repo.getSubscriptionByWorkspace(workspaceId);
+      const canReuseExistingPeriod = Boolean(
+        existingSub && existingSub.subscriptionId === resolvedSubId
+      );
+
+      let periodStartIso = extractedPeriod.periodStartIso;
+      let periodEndIso = extractedPeriod.periodEndIso;
+
+      if (!periodStartIso || !periodEndIso) {
+        if (canReuseExistingPeriod && existingSub?.currentPeriodStart && existingSub?.currentPeriodEnd) {
+          periodStartIso = periodStartIso || existingSub.currentPeriodStart;
+          periodEndIso = periodEndIso || existingSub.currentPeriodEnd;
+        } else if (isStripe) {
+          throw createBillingError(
+            'Stripe subscription is missing billing period timestamps on subscription items.',
+            400,
+            'MISSING_SUBSCRIPTION_PERIOD',
+            { nonRetryable: true }
+          );
+        } else {
+          periodStartIso = periodStartIso || now.toISOString();
+          periodEndIso = periodEndIso || new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString();
+        }
+      }
+
+      // If a real billing webhook has already updated this exact subscription, do not overwrite
+      // newer authoritative state (tier changes, cancel_at_period_end, past_due, or cancellation/refund)
+      // when the merchant refreshes or replays an older checkout success URL.
+      if (canReuseExistingPeriod && existingSub && (existingSub.lastEventCreated || 0) > 0) {
+        const currentStore = await this.repo.getStoreByWorkspace(workspaceId);
+        return {
+          verified: true,
+          subscription: existingSub,
+          storeProfile: currentStore,
+        };
+      }
+
       const subRecord: SubscriptionRecord = {
         id: existingSub?.id || `subrec_${workspaceId}`,
         workspaceId,
@@ -413,7 +683,8 @@ export class BillingService {
         currentPeriodStart: periodStartIso,
         currentPeriodEnd: periodEndIso,
         cancelAtPeriodEnd: Boolean(subscriptionObj?.cancel_at_period_end),
-        lastEventCreated: Math.max(existingSub?.lastEventCreated || 0, Math.floor(now.getTime() / 1000)),
+        // Never stamp synthetic wall-clock timestamps into lastEventCreated; preserve real webhook ordering only.
+        lastEventCreated: existingSub?.lastEventCreated,
         createdAt: existingSub?.createdAt || now.toISOString(),
         updatedAt: now.toISOString(),
       };
@@ -1265,13 +1536,161 @@ export class BillingService {
     return result;
   }
 
+  private async resolveChargeRefundContext(
+    chargeObj: Record<string, any>,
+    eventId: string,
+    eventType: string
+  ): Promise<{
+    subscriptionId?: string;
+    workspaceId?: string;
+    customerId?: string;
+    paymentIntentId?: string;
+    hasAuthoritativeLink: boolean;
+  }> {
+    const chargeId = extractStripeId(chargeObj.id);
+    const chargeCustomerId = extractStripeId(chargeObj.customer);
+    const paymentIntentObj = isPlainObject(chargeObj.payment_intent) ? chargeObj.payment_intent : undefined;
+    const paymentIntentId = extractStripeId(chargeObj.payment_intent);
+
+    let subscriptionId =
+      typeof chargeObj.metadata?.subscriptionId === 'string' && chargeObj.metadata.subscriptionId.trim()
+        ? chargeObj.metadata.subscriptionId.trim()
+        : undefined;
+    let workspaceId =
+      typeof chargeObj.metadata?.workspaceId === 'string' && chargeObj.metadata.workspaceId.trim()
+        ? chargeObj.metadata.workspaceId.trim()
+        : undefined;
+    let hasAuthoritativeLink = Boolean(subscriptionId || workspaceId);
+
+    // Stripe v23 (2026-09-30.endive): Charge and PaymentIntent no longer carry invoice/subscription fields.
+    // Traverse PaymentIntent -> InvoicePayment -> Invoice -> parent.subscription_details.
+    if (paymentIntentId && (!subscriptionId || !workspaceId)) {
+      if (typeof this.provider.listInvoicePaymentsByPaymentIntent === 'function') {
+        const invoicePayments = await this.provider.listInvoicePaymentsByPaymentIntent(paymentIntentId);
+        const foundSubIds = new Set<string>();
+        const foundWorkspaceIds = new Set<string>();
+
+        for (const ip of invoicePayments) {
+          if (!isPlainObject(ip)) continue;
+          let invoiceObj = isPlainObject(ip.invoice) ? ip.invoice : null;
+          const invoiceId = extractStripeId(ip.invoice);
+          if (!invoiceObj && invoiceId && typeof this.provider.retrieveInvoice === 'function') {
+            invoiceObj = await this.provider.retrieveInvoice(invoiceId);
+          }
+          if (!invoiceObj || invoiceObj.deleted === true) continue;
+
+          const invCtx = extractInvoiceSubscriptionContext(invoiceObj);
+          if (chargeCustomerId && invCtx.customerId && chargeCustomerId !== invCtx.customerId) {
+            logBillingDiagnostic('error', {
+              eventId,
+              eventType,
+              chargeId,
+              paymentIntentId,
+              invoiceId,
+              classification: 'refund_customer_mismatch',
+              retryable: false,
+              reason: 'Refund charge customer does not match linked invoice customer.',
+            });
+            throw createBillingError(
+              '[Billing] Refund charge customer does not match linked invoice customer.',
+              400,
+              'BILLING_TENANT_MISMATCH',
+              { nonRetryable: true }
+            );
+          }
+          if (invCtx.subscriptionId) foundSubIds.add(invCtx.subscriptionId);
+          if (invCtx.workspaceId) foundWorkspaceIds.add(invCtx.workspaceId);
+          if (invCtx.isSubscriptionInvoice) hasAuthoritativeLink = true;
+        }
+
+        if (foundSubIds.size > 1 || foundWorkspaceIds.size > 1) {
+          logBillingDiagnostic('error', {
+            eventId,
+            eventType,
+            chargeId,
+            paymentIntentId,
+            classification: 'ambiguous_refund_invoice_linkage',
+            retryable: false,
+            reason: 'PaymentIntent maps to multiple conflicting subscriptions or workspaces.',
+          });
+          throw createBillingError(
+            '[Billing] Refund payment intent maps to multiple conflicting subscriptions or workspaces.',
+            400,
+            'BILLING_AMBIGUOUS_REFUND',
+            { nonRetryable: true }
+          );
+        }
+
+        if (!subscriptionId && foundSubIds.size === 1) {
+          subscriptionId = Array.from(foundSubIds)[0];
+        }
+        if (!workspaceId && foundWorkspaceIds.size === 1) {
+          workspaceId = Array.from(foundWorkspaceIds)[0];
+        }
+      }
+
+      // Secondary lookup: PaymentIntent metadata (never guesses from customer alone)
+      if (!subscriptionId && !workspaceId) {
+        let resolvedPi = paymentIntentObj || null;
+        if (!resolvedPi && typeof this.provider.retrievePaymentIntent === 'function') {
+          resolvedPi = await this.provider.retrievePaymentIntent(paymentIntentId);
+        }
+        if (resolvedPi) {
+          const piCustomerId = extractStripeId(resolvedPi.customer);
+          if (!chargeCustomerId || !piCustomerId || chargeCustomerId === piCustomerId) {
+            const piSubId =
+              typeof resolvedPi.metadata?.subscriptionId === 'string' && resolvedPi.metadata.subscriptionId.trim()
+                ? resolvedPi.metadata.subscriptionId.trim()
+                : undefined;
+            const piWsId =
+              typeof resolvedPi.metadata?.workspaceId === 'string' && resolvedPi.metadata.workspaceId.trim()
+                ? resolvedPi.metadata.workspaceId.trim()
+                : undefined;
+            if (piSubId) {
+              subscriptionId = piSubId;
+              hasAuthoritativeLink = true;
+            }
+            if (piWsId) {
+              workspaceId = piWsId;
+              hasAuthoritativeLink = true;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      subscriptionId,
+      workspaceId,
+      customerId: chargeCustomerId,
+      paymentIntentId,
+      hasAuthoritativeLink,
+    };
+  }
+
   private async processEvent(
     event: WebhookEventPayload,
     leaseOwner?: string,
     beforeCommitGuard?: () => Promise<void>
   ): Promise<WebhookProcessingResult> {
-    const dataObj = event.data?.object || {};
-    const eventCreated = event.created || Math.floor(Date.now() / 1000);
+    if (HANDLED_BILLING_EVENT_TYPES.has(event.type) && !isPlainObject(event.data?.object)) {
+      logBillingDiagnostic('error', {
+        eventId: event.id,
+        eventType: event.type,
+        classification: 'malformed_event_data_object',
+        retryable: false,
+        reason: 'Webhook event data.object is missing or not a JSON object.',
+      });
+      throw createBillingError(
+        `[Billing] Malformed webhook payload for event ${event.id} (${event.type}): missing data.object.`,
+        400,
+        'BILLING_MALFORMED_PAYLOAD',
+        { nonRetryable: true }
+      );
+    }
+
+    const dataObj = isPlainObject(event.data?.object) ? event.data.object : {};
+    const eventCreated = isValidUnixSeconds(event.created) ? event.created : Math.floor(Date.now() / 1000);
 
     switch (event.type) {
       case 'checkout.session.completed': {
@@ -1287,8 +1706,9 @@ export class BillingService {
 
         // Validate real Stripe customer and subscription IDs (no fabricated placeholders in Stripe mode)
         const isStripe = this.provider.providerName === 'stripe';
-        const customerId = dataObj.customer || dataObj.customerId;
-        const subscriptionId = dataObj.subscription || dataObj.subscriptionId;
+        const customerId = extractStripeId(dataObj.customer) || extractStripeId(dataObj.customerId);
+        const expandedCheckoutSub = isPlainObject(dataObj.subscription) ? dataObj.subscription : null;
+        const subscriptionId = extractStripeId(dataObj.subscription) || extractStripeId(dataObj.subscriptionId);
 
         if (isStripe) {
           if (!customerId || typeof customerId !== 'string' || !customerId.startsWith('cus_')) {
@@ -1370,20 +1790,30 @@ export class BillingService {
         }
 
         const now = new Date();
-        const periodEnd = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+        const checkoutSubPeriod = extractSubscriptionPeriodFromObject(expandedCheckoutSub);
+        const resolvedCheckoutSubId = subscriptionId || existingSub?.subscriptionId || (dataObj.id ? `sub_${dataObj.id}` : `sub_${Date.now()}`);
+        const sameSub = Boolean(existingSub && existingSub.subscriptionId === resolvedCheckoutSubId);
+        const periodStartIso =
+          checkoutSubPeriod.periodStartIso ||
+          (sameSub && existingSub?.currentPeriodStart ? existingSub.currentPeriodStart : now.toISOString());
+        const periodEndIso =
+          checkoutSubPeriod.periodEndIso ||
+          (sameSub && existingSub?.currentPeriodEnd
+            ? existingSub.currentPeriodEnd
+            : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString());
 
         const subscriptionRecord: SubscriptionRecord = {
           id: existingSub?.id || `subrec_${workspaceId}`,
           workspaceId,
           provider: this.provider.providerName,
           customerId: customerId || `cust_${workspaceId}`,
-          subscriptionId: subscriptionId || existingSub?.subscriptionId || (dataObj.id ? `sub_${dataObj.id}` : `sub_${Date.now()}`),
+          subscriptionId: resolvedCheckoutSubId,
           tier: plan.tier,
           status: subStatus,
-          currentPeriodStart: now.toISOString(),
-          currentPeriodEnd: periodEnd.toISOString(),
+          currentPeriodStart: periodStartIso,
+          currentPeriodEnd: periodEndIso,
           cancelAtPeriodEnd: false,
-          lastEventCreated: eventCreated,
+          lastEventCreated: Math.max(existingSub?.lastEventCreated || 0, eventCreated),
           createdAt: existingSub?.createdAt || now.toISOString(),
           updatedAt: now.toISOString(),
         };
@@ -1429,21 +1859,76 @@ export class BillingService {
 
       case 'customer.subscription.created':
       case 'customer.subscription.updated': {
-        const subId = dataObj.id;
-        let workspaceId = dataObj.metadata?.workspaceId || dataObj.workspaceId;
+        const subId = extractStripeId(dataObj.id);
+        const subCustomerId = extractStripeId(dataObj.customer);
+        let workspaceId =
+          typeof dataObj.metadata?.workspaceId === 'string' && dataObj.metadata.workspaceId.trim()
+            ? dataObj.metadata.workspaceId.trim()
+            : typeof dataObj.workspaceId === 'string' && dataObj.workspaceId.trim()
+            ? dataObj.workspaceId.trim()
+            : undefined;
 
-        let existingSub: SubscriptionRecord | null = null;
-        if (workspaceId) {
+        const existingBySubId = subId ? await this.repo.getSubscriptionBySubscriptionId(subId) : null;
+        if (existingBySubId && workspaceId && existingBySubId.workspaceId !== workspaceId) {
+          logBillingDiagnostic('error', {
+            eventId: event.id,
+            eventType: event.type,
+            workspaceId,
+            subscriptionId: subId,
+            classification: 'subscription_workspace_mismatch',
+            retryable: false,
+            reason: 'Subscription ID already belongs to a different workspace.',
+          });
+          throw createBillingError(
+            '[Billing] Subscription ID conflicts with a different workspace.',
+            400,
+            'BILLING_TENANT_MISMATCH',
+            { nonRetryable: true }
+          );
+        }
+
+        let existingSub: SubscriptionRecord | null = existingBySubId;
+        if (!existingSub && workspaceId) {
           existingSub = await this.repo.getSubscriptionByWorkspace(workspaceId);
-        } else if (subId) {
-          existingSub = await this.repo.getSubscriptionBySubscriptionId(subId);
-          if (existingSub) {
-            workspaceId = existingSub.workspaceId;
-          }
+        } else if (existingBySubId && !workspaceId) {
+          workspaceId = existingBySubId.workspaceId;
         }
 
         if (!workspaceId) {
+          logBillingDiagnostic('warn', {
+            eventId: event.id,
+            eventType: event.type,
+            subscriptionId: subId,
+            classification: 'missing_workspace_in_subscription_event',
+            retryable: false,
+            reason: 'Missing workspaceId in subscription event.',
+          });
           return { success: false, action: 'ignored', message: 'Missing workspaceId in subscription update.' };
+        }
+
+        if (
+          existingSub &&
+          subId &&
+          existingSub.subscriptionId === subId &&
+          subCustomerId?.startsWith('cus_') &&
+          existingSub.customerId?.startsWith('cus_') &&
+          subCustomerId !== existingSub.customerId
+        ) {
+          logBillingDiagnostic('error', {
+            eventId: event.id,
+            eventType: event.type,
+            workspaceId,
+            subscriptionId: subId,
+            classification: 'subscription_customer_mismatch',
+            retryable: false,
+            reason: 'Customer ID does not match existing subscription record.',
+          });
+          throw createBillingError(
+            '[Billing] Subscription event customer does not match existing record.',
+            400,
+            'BILLING_TENANT_MISMATCH',
+            { nonRetryable: true }
+          );
         }
 
         // Out-of-order event check
@@ -1529,20 +2014,25 @@ export class BillingService {
           };
         }
 
+        const extractedSubPeriod = extractSubscriptionPeriodFromObject(dataObj);
+        const nowIso = new Date().toISOString();
         const subRecord: SubscriptionRecord = {
           id: existingSub?.id || `subrec_${workspaceId}`,
           workspaceId,
           provider: this.provider.providerName,
-          customerId: dataObj.customer || existingSub?.customerId || `cust_${workspaceId}`,
-          subscriptionId: dataObj.id || existingSub?.subscriptionId || `sub_${Date.now()}`,
+          customerId: subCustomerId || existingSub?.customerId || `cust_${workspaceId}`,
+          subscriptionId: subId || existingSub?.subscriptionId || `sub_${Date.now()}`,
           tier: plan.tier,
           status,
-          currentPeriodStart: dataObj.current_period_start ? new Date(dataObj.current_period_start * 1000).toISOString() : new Date().toISOString(),
-          currentPeriodEnd: dataObj.current_period_end ? new Date(dataObj.current_period_end * 1000).toISOString() : new Date(Date.now() + 30 * 86400000).toISOString(),
+          currentPeriodStart: extractedSubPeriod.periodStartIso || existingSub?.currentPeriodStart || nowIso,
+          currentPeriodEnd:
+            extractedSubPeriod.periodEndIso ||
+            existingSub?.currentPeriodEnd ||
+            new Date(Date.now() + 30 * 86400000).toISOString(),
           cancelAtPeriodEnd,
-          lastEventCreated: eventCreated,
-          createdAt: existingSub?.createdAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          lastEventCreated: Math.max(existingSub?.lastEventCreated || 0, eventCreated),
+          createdAt: existingSub?.createdAt || nowIso,
+          updatedAt: nowIso,
         };
 
         // Fail-closed entitlement synchronization:
@@ -1697,233 +2187,575 @@ export class BillingService {
 
       case 'invoice.paid':
       case 'invoice.payment_succeeded': {
-        const subId = dataObj.subscription;
-        let workspaceId = dataObj.subscription_details?.metadata?.workspaceId || dataObj.metadata?.workspaceId || dataObj.workspaceId;
+        const invoiceId = extractStripeId(dataObj.id);
+        const invCtx = extractInvoiceSubscriptionContext(dataObj);
         const billingReason = typeof dataObj.billing_reason === 'string' ? dataObj.billing_reason.trim().toLowerCase() : '';
 
-        let existingSub: SubscriptionRecord | null = null;
-        if (workspaceId) {
+        if (!invCtx.isSubscriptionInvoice && !invCtx.workspaceId) {
+          logBillingDiagnostic('info', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            classification: 'non_subscription_invoice',
+            retryable: false,
+            reason: 'Invoice has no subscription or workspace reference.',
+          });
+          return {
+            success: true,
+            action: 'ignored',
+            message: 'Non-subscription invoice event safely ignored.',
+          };
+        }
+
+        const existingBySubId = invCtx.subscriptionId
+          ? await this.repo.getSubscriptionBySubscriptionId(invCtx.subscriptionId)
+          : null;
+        if (existingBySubId && invCtx.workspaceId && existingBySubId.workspaceId !== invCtx.workspaceId) {
+          logBillingDiagnostic('error', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: invCtx.subscriptionId,
+            workspaceId: invCtx.workspaceId,
+            classification: 'invoice_workspace_mismatch',
+            retryable: false,
+            reason: 'Invoice subscription ID belongs to a different workspace.',
+          });
+          throw createBillingError(
+            '[Billing] Invoice subscription ID conflicts with a different workspace.',
+            400,
+            'BILLING_TENANT_MISMATCH',
+            { nonRetryable: true }
+          );
+        }
+
+        let existingSub: SubscriptionRecord | null = existingBySubId;
+        let workspaceId = existingBySubId?.workspaceId || invCtx.workspaceId;
+        if (!existingSub && workspaceId) {
           existingSub = await this.repo.getSubscriptionByWorkspace(workspaceId);
-        } else if (subId) {
-          existingSub = await this.repo.getSubscriptionBySubscriptionId(subId);
-          if (existingSub) {
-            workspaceId = existingSub.workspaceId;
-          }
-        }
-
-        if (workspaceId && existingSub) {
-          // Out-of-order event check
-          if (existingSub.lastEventCreated && eventCreated < existingSub.lastEventCreated) {
-            return { success: true, action: 'ignored', message: 'Stale invoice payment event safely ignored.' };
-          }
-
-          const planDef = AUTHORITATIVE_PLANS[existingSub.tier.toLowerCase().replace(/\s+/g, '_')];
-          const rawLimit = planDef?.skuLimit;
-          const safeSkuLimit = (rawLimit === Infinity || rawLimit === undefined) ? undefined : rawLimit;
-
-          const linePeriod = dataObj.lines?.data?.[0]?.period;
-          const nextPeriodStart =
-            typeof linePeriod?.start === 'number'
-              ? new Date(linePeriod.start * 1000).toISOString()
-              : typeof dataObj.period_start === 'number'
-              ? new Date(dataObj.period_start * 1000).toISOString()
-              : existingSub.currentPeriodStart;
-          const nextPeriodEnd =
-            typeof linePeriod?.end === 'number'
-              ? new Date(linePeriod.end * 1000).toISOString()
-              : typeof dataObj.period_end === 'number'
-              ? new Date(dataObj.period_end * 1000).toISOString()
-              : existingSub.currentPeriodEnd;
-
-          const amountCents =
-            typeof dataObj.amount_paid === 'number' && Number.isFinite(dataObj.amount_paid)
-              ? dataObj.amount_paid
-              : planDef?.priceCents ?? null;
-          const currency =
-            typeof dataObj.currency === 'string' && dataObj.currency.trim()
-              ? dataObj.currency.trim().toUpperCase()
-              : planDef?.currency || 'USD';
-
-          // Do not resurrect canceled subscription
-          if (existingSub.status === 'past_due') {
-            const updatedSub: SubscriptionRecord = {
-              ...existingSub,
-              status: 'active',
-              currentPeriodStart: nextPeriodStart,
-              currentPeriodEnd: nextPeriodEnd,
-              lastEventCreated: eventCreated,
-              updatedAt: new Date().toISOString(),
-            };
-
-            if (beforeCommitGuard) await beforeCommitGuard();
-            await this.repo.applyBillingTransition({
-              eventId: event.id,
-              subscription: updatedSub,
-              storeProfileUpdate: {
-                tier: existingSub.tier,
-                skuLimit: safeSkuLimit,
-              },
-              markProcessed: true,
-              leaseOwner,
-            });
-
-            if (billingReason !== 'subscription_create') {
-              await this.dispatchBillingLifecycleEmail({
-                workspaceId,
-                deliveryKey: `billing_email:renewal:${workspaceId}:${dataObj.id || event.id}`,
-                eventType: 'recurring_renewal',
-                tier: updatedSub.tier,
-                amountCents,
-                currency,
-                billingInterval: planDef?.billingInterval || 'month',
-                subscriptionStatus: updatedSub.status,
-                currentPeriodStart: updatedSub.currentPeriodStart,
-                currentPeriodEnd: updatedSub.currentPeriodEnd,
-              });
-            }
-
-            return { success: true, action: 'processed', message: 'Invoice payment succeeded recorded and subscription reactivated.', subscription: updatedSub };
-          }
-
-          if (existingSub.status === 'active' || existingSub.status === 'trialing') {
-            const updatedSub: SubscriptionRecord = {
-              ...existingSub,
-              currentPeriodStart: nextPeriodStart,
-              currentPeriodEnd: nextPeriodEnd,
-              lastEventCreated: Math.max(existingSub.lastEventCreated || 0, eventCreated),
-              updatedAt: new Date().toISOString(),
-            };
-
-            if (beforeCommitGuard) await beforeCommitGuard();
-            await this.repo.applyBillingTransition({
-              eventId: event.id,
-              subscription: updatedSub,
-              storeProfileUpdate: {
-                tier: existingSub.tier,
-                skuLimit: safeSkuLimit,
-              },
-              markProcessed: true,
-              leaseOwner,
-            });
-
-            if (billingReason !== 'subscription_create') {
-              await this.dispatchBillingLifecycleEmail({
-                workspaceId,
-                deliveryKey: `billing_email:renewal:${workspaceId}:${dataObj.id || event.id}`,
-                eventType: 'recurring_renewal',
-                tier: updatedSub.tier,
-                amountCents,
-                currency,
-                billingInterval: planDef?.billingInterval || 'month',
-                subscriptionStatus: updatedSub.status,
-                currentPeriodStart: updatedSub.currentPeriodStart,
-                currentPeriodEnd: updatedSub.currentPeriodEnd,
-              });
-            }
-
-            return { success: true, action: 'processed', message: 'Invoice payment succeeded recorded.', subscription: updatedSub };
-          }
-        }
-        if (leaseOwner) {
-          if (beforeCommitGuard) await beforeCommitGuard();
-          await this.repo.updateBillingEventStatus(event.id, 'processed', undefined, leaseOwner);
-        }
-        return { success: true, action: 'processed', message: 'Invoice payment succeeded recorded.' };
-      }
-
-      case 'invoice.payment_failed': {
-        const subId = dataObj.subscription;
-        let workspaceId = dataObj.subscription_details?.metadata?.workspaceId || dataObj.metadata?.workspaceId || dataObj.workspaceId;
-
-        let existingSub: SubscriptionRecord | null = null;
-        if (workspaceId) {
-          existingSub = await this.repo.getSubscriptionByWorkspace(workspaceId);
-        } else if (subId) {
-          existingSub = await this.repo.getSubscriptionBySubscriptionId(subId);
-          if (existingSub) {
-            workspaceId = existingSub.workspaceId;
-          }
-        }
-
-        if (workspaceId && existingSub) {
-          // Out-of-order event check
-          if (existingSub.lastEventCreated && eventCreated < existingSub.lastEventCreated) {
-            return { success: true, action: 'ignored', message: 'Stale invoice payment failure event safely ignored.' };
-          }
-
-          if (existingSub.status !== 'canceled') {
-            const updatedSub: SubscriptionRecord = {
-              ...existingSub,
-              status: 'past_due',
-              lastEventCreated: eventCreated,
-              updatedAt: new Date().toISOString(),
-            };
-
-            if (beforeCommitGuard) await beforeCommitGuard();
-            await this.repo.applyBillingTransition({
-              eventId: event.id,
-              subscription: updatedSub,
-              markProcessed: true,
-              leaseOwner,
-            });
-
-            const failedPlan = AUTHORITATIVE_PLANS[existingSub.tier.toLowerCase().replace(/\s+/g, '_')];
-            const amountCents =
-              typeof dataObj.amount_due === 'number' && Number.isFinite(dataObj.amount_due)
-                ? dataObj.amount_due
-                : failedPlan?.priceCents ?? null;
-            const currency =
-              typeof dataObj.currency === 'string' && dataObj.currency.trim()
-                ? dataObj.currency.trim().toUpperCase()
-                : failedPlan?.currency || 'USD';
-
-            await this.dispatchBillingLifecycleEmail({
-              workspaceId,
-              deliveryKey: `billing_email:payment_failed:${workspaceId}:${dataObj.id || event.id}`,
-              eventType: 'payment_failed',
-              tier: updatedSub.tier,
-              amountCents,
-              currency,
-              billingInterval: failedPlan?.billingInterval || 'month',
-              subscriptionStatus: 'past_due',
-              currentPeriodStart: updatedSub.currentPeriodStart,
-              currentPeriodEnd: updatedSub.currentPeriodEnd,
-            });
-            void defaultOpsAlertService.sendAlert({
-              severity: 'warning',
-              alertKey: `billing_invoice_payment_failed:${workspaceId}`,
-              title: 'Subscription Invoice Payment Failed',
-              summary: `Workspace subscription moved to past_due (${updatedSub.tier})`,
-              workspaceId,
-              details: { eventId: event.id, tier: updatedSub.tier, amountCents, currency },
-            });
-
-            return { success: true, action: 'processed', message: 'Invoice payment failure processed; status marked past_due.', subscription: updatedSub };
-          }
-        }
-        if (leaseOwner) {
-          if (beforeCommitGuard) await beforeCommitGuard();
-          await this.repo.updateBillingEventStatus(event.id, 'processed', undefined, leaseOwner);
-        }
-        return { success: true, action: 'processed', message: 'Invoice payment failure processed; status marked past_due.' };
-      }
-
-      case 'charge.refunded': {
-        const subId = dataObj.subscription;
-        let workspaceId = dataObj.metadata?.workspaceId || dataObj.workspaceId;
-
-        let existingSub: SubscriptionRecord | null = null;
-        if (workspaceId) {
-          existingSub = await this.repo.getSubscriptionByWorkspace(workspaceId);
-        } else if (subId) {
-          existingSub = await this.repo.getSubscriptionBySubscriptionId(subId);
-          if (existingSub) {
-            workspaceId = existingSub.workspaceId;
-          }
         }
 
         if (!workspaceId || !existingSub) {
+          logBillingDiagnostic('warn', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: invCtx.subscriptionId,
+            workspaceId,
+            classification: 'unmatched_subscription_invoice',
+            retryable: true,
+            reason: 'Subscription record not yet available for invoice payment event.',
+          });
+          throw createBillingError(
+            `[Billing] No matching subscription found for ${event.type} event ${event.id}; deferred for retry.`,
+            503,
+            'BILLING_UNMATCHED_SUBSCRIPTION_INVOICE'
+          );
+        }
+
+        if (
+          invCtx.subscriptionId &&
+          existingSub.subscriptionId &&
+          invCtx.subscriptionId !== existingSub.subscriptionId
+        ) {
+          logBillingDiagnostic('warn', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: invCtx.subscriptionId,
+            workspaceId,
+            classification: 'unrelated_subscription_invoice',
+            retryable: false,
+            reason: 'Invoice references a superseded or unrelated subscription ID for this workspace.',
+          });
+          return {
+            success: true,
+            action: 'ignored',
+            message: 'Invoice event for unrelated subscription ID safely ignored.',
+          };
+        }
+
+        if (
+          invCtx.customerId?.startsWith('cus_') &&
+          existingSub.customerId?.startsWith('cus_') &&
+          invCtx.customerId !== existingSub.customerId
+        ) {
+          logBillingDiagnostic('error', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: invCtx.subscriptionId || existingSub.subscriptionId,
+            workspaceId,
+            classification: 'invoice_customer_mismatch',
+            retryable: false,
+            reason: 'Invoice customer ID does not match existing subscription customer.',
+          });
+          throw createBillingError(
+            '[Billing] Invoice customer does not match workspace subscription customer.',
+            400,
+            'BILLING_TENANT_MISMATCH',
+            { nonRetryable: true }
+          );
+        }
+
+        // Out-of-order event check
+        if (existingSub.lastEventCreated && eventCreated < existingSub.lastEventCreated) {
+          return { success: true, action: 'ignored', message: 'Stale invoice payment event safely ignored.' };
+        }
+
+        // Verify payment evidence: never extend period or reactivate unless invoice is actually paid
+        const rawInvoiceStatus = typeof dataObj.status === 'string' ? dataObj.status.trim().toLowerCase() : undefined;
+        if (rawInvoiceStatus !== undefined && rawInvoiceStatus !== 'paid') {
+          logBillingDiagnostic('warn', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: existingSub.subscriptionId,
+            workspaceId,
+            classification: 'invoice_not_paid',
+            retryable: false,
+            reason: `Invoice status "${rawInvoiceStatus}" is not paid.`,
+          });
+          return {
+            success: true,
+            action: 'ignored',
+            message: `Invoice status "${rawInvoiceStatus}" is not paid; entitlement not extended.`,
+          };
+        }
+        if (
+          typeof dataObj.amount_due === 'number' &&
+          Number.isFinite(dataObj.amount_due) &&
+          dataObj.amount_due > 0 &&
+          typeof dataObj.amount_paid === 'number' &&
+          Number.isFinite(dataObj.amount_paid) &&
+          dataObj.amount_paid < dataObj.amount_due
+        ) {
+          logBillingDiagnostic('warn', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: existingSub.subscriptionId,
+            workspaceId,
+            classification: 'invoice_underpaid',
+            retryable: false,
+            reason: 'Invoice amount_paid is less than amount_due.',
+          });
+          return {
+            success: true,
+            action: 'ignored',
+            message: 'Invoice is not fully paid; entitlement not extended.',
+          };
+        }
+
+        const planDef = AUTHORITATIVE_PLANS[existingSub.tier.toLowerCase().replace(/\s+/g, '_')];
+        const rawLimit = planDef?.skuLimit;
+        const safeSkuLimit = (rawLimit === Infinity || rawLimit === undefined) ? undefined : rawLimit;
+
+        const { periodStartIso: nextPeriodStart, periodEndIso: nextPeriodEnd } = extractInvoicePeriodFromObject(
+          dataObj,
+          existingSub.currentPeriodStart,
+          existingSub.currentPeriodEnd
+        );
+
+        const amountCents =
+          typeof dataObj.amount_paid === 'number' && Number.isFinite(dataObj.amount_paid)
+            ? dataObj.amount_paid
+            : planDef?.priceCents ?? null;
+        const currency =
+          typeof dataObj.currency === 'string' && dataObj.currency.trim()
+            ? dataObj.currency.trim().toUpperCase()
+            : planDef?.currency || 'USD';
+
+        // Do not resurrect canceled, unpaid, incomplete, or expired subscriptions
+        if (existingSub.status === 'past_due') {
+          const updatedSub: SubscriptionRecord = {
+            ...existingSub,
+            status: 'active',
+            currentPeriodStart: nextPeriodStart,
+            currentPeriodEnd: nextPeriodEnd,
+            lastEventCreated: Math.max(existingSub.lastEventCreated || 0, eventCreated),
+            updatedAt: new Date().toISOString(),
+          };
+
+          if (beforeCommitGuard) await beforeCommitGuard();
+          await this.repo.applyBillingTransition({
+            eventId: event.id,
+            subscription: updatedSub,
+            storeProfileUpdate: {
+              tier: existingSub.tier,
+              skuLimit: safeSkuLimit,
+            },
+            markProcessed: true,
+            leaseOwner,
+          });
+
+          if (billingReason !== 'subscription_create') {
+            await this.dispatchBillingLifecycleEmail({
+              workspaceId,
+              deliveryKey: `billing_email:renewal:${workspaceId}:${invoiceId || event.id}`,
+              eventType: 'recurring_renewal',
+              tier: updatedSub.tier,
+              amountCents,
+              currency,
+              billingInterval: planDef?.billingInterval || 'month',
+              subscriptionStatus: updatedSub.status,
+              currentPeriodStart: updatedSub.currentPeriodStart,
+              currentPeriodEnd: updatedSub.currentPeriodEnd,
+            });
+          }
+
+          return { success: true, action: 'processed', message: 'Invoice payment succeeded recorded and subscription reactivated.', subscription: updatedSub };
+        }
+
+        if (existingSub.status === 'active' || existingSub.status === 'trialing') {
+          const updatedSub: SubscriptionRecord = {
+            ...existingSub,
+            currentPeriodStart: nextPeriodStart,
+            currentPeriodEnd: nextPeriodEnd,
+            lastEventCreated: Math.max(existingSub.lastEventCreated || 0, eventCreated),
+            updatedAt: new Date().toISOString(),
+          };
+
+          if (beforeCommitGuard) await beforeCommitGuard();
+          await this.repo.applyBillingTransition({
+            eventId: event.id,
+            subscription: updatedSub,
+            storeProfileUpdate: {
+              tier: existingSub.tier,
+              skuLimit: safeSkuLimit,
+            },
+            markProcessed: true,
+            leaseOwner,
+          });
+
+          if (billingReason !== 'subscription_create') {
+            await this.dispatchBillingLifecycleEmail({
+              workspaceId,
+              deliveryKey: `billing_email:renewal:${workspaceId}:${invoiceId || event.id}`,
+              eventType: 'recurring_renewal',
+              tier: updatedSub.tier,
+              amountCents,
+              currency,
+              billingInterval: planDef?.billingInterval || 'month',
+              subscriptionStatus: updatedSub.status,
+              currentPeriodStart: updatedSub.currentPeriodStart,
+              currentPeriodEnd: updatedSub.currentPeriodEnd,
+            });
+          }
+
+          return { success: true, action: 'processed', message: 'Invoice payment succeeded recorded.', subscription: updatedSub };
+        }
+
+        logBillingDiagnostic('warn', {
+          eventId: event.id,
+          eventType: event.type,
+          invoiceId,
+          subscriptionId: existingSub.subscriptionId,
+          workspaceId,
+          classification: 'invoice_for_non_recoverable_subscription',
+          retryable: false,
+          reason: `Subscription status "${existingSub.status}" cannot be extended or resurrected by invoice payment.`,
+        });
+        return {
+          success: true,
+          action: 'ignored',
+          message: `Invoice payment ignored because subscription status is "${existingSub.status}".`,
+        };
+      }
+
+      case 'invoice.payment_failed': {
+        const invoiceId = extractStripeId(dataObj.id);
+        const invCtx = extractInvoiceSubscriptionContext(dataObj);
+
+        if (!invCtx.isSubscriptionInvoice && !invCtx.workspaceId) {
+          logBillingDiagnostic('info', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            classification: 'non_subscription_invoice',
+            retryable: false,
+            reason: 'Failed invoice has no subscription or workspace reference.',
+          });
+          return {
+            success: true,
+            action: 'ignored',
+            message: 'Non-subscription failed invoice event safely ignored.',
+          };
+        }
+
+        const existingBySubId = invCtx.subscriptionId
+          ? await this.repo.getSubscriptionBySubscriptionId(invCtx.subscriptionId)
+          : null;
+        if (existingBySubId && invCtx.workspaceId && existingBySubId.workspaceId !== invCtx.workspaceId) {
+          logBillingDiagnostic('error', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: invCtx.subscriptionId,
+            workspaceId: invCtx.workspaceId,
+            classification: 'invoice_workspace_mismatch',
+            retryable: false,
+            reason: 'Failed invoice subscription ID belongs to a different workspace.',
+          });
+          throw createBillingError(
+            '[Billing] Failed invoice subscription ID conflicts with a different workspace.',
+            400,
+            'BILLING_TENANT_MISMATCH',
+            { nonRetryable: true }
+          );
+        }
+
+        let existingSub: SubscriptionRecord | null = existingBySubId;
+        let workspaceId = existingBySubId?.workspaceId || invCtx.workspaceId;
+        if (!existingSub && workspaceId) {
+          existingSub = await this.repo.getSubscriptionByWorkspace(workspaceId);
+        }
+
+        if (!workspaceId || !existingSub) {
+          logBillingDiagnostic('warn', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: invCtx.subscriptionId,
+            workspaceId,
+            classification: 'unmatched_subscription_invoice',
+            retryable: true,
+            reason: 'Subscription record not yet available for invoice payment failure event.',
+          });
+          throw createBillingError(
+            `[Billing] No matching subscription found for ${event.type} event ${event.id}; deferred for retry.`,
+            503,
+            'BILLING_UNMATCHED_SUBSCRIPTION_INVOICE'
+          );
+        }
+
+        if (
+          invCtx.subscriptionId &&
+          existingSub.subscriptionId &&
+          invCtx.subscriptionId !== existingSub.subscriptionId
+        ) {
+          logBillingDiagnostic('warn', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: invCtx.subscriptionId,
+            workspaceId,
+            classification: 'unrelated_subscription_invoice',
+            retryable: false,
+            reason: 'Failed invoice references a superseded or unrelated subscription ID for this workspace.',
+          });
+          return {
+            success: true,
+            action: 'ignored',
+            message: 'Failed invoice event for unrelated subscription ID safely ignored.',
+          };
+        }
+
+        if (
+          invCtx.customerId?.startsWith('cus_') &&
+          existingSub.customerId?.startsWith('cus_') &&
+          invCtx.customerId !== existingSub.customerId
+        ) {
+          logBillingDiagnostic('error', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: invCtx.subscriptionId || existingSub.subscriptionId,
+            workspaceId,
+            classification: 'invoice_customer_mismatch',
+            retryable: false,
+            reason: 'Failed invoice customer ID does not match existing subscription customer.',
+          });
+          throw createBillingError(
+            '[Billing] Failed invoice customer does not match workspace subscription customer.',
+            400,
+            'BILLING_TENANT_MISMATCH',
+            { nonRetryable: true }
+          );
+        }
+
+        // Out-of-order event check
+        if (existingSub.lastEventCreated && eventCreated < existingSub.lastEventCreated) {
+          return { success: true, action: 'ignored', message: 'Stale invoice payment failure event safely ignored.' };
+        }
+
+        if (existingSub.status === 'canceled') {
+          logBillingDiagnostic('info', {
+            eventId: event.id,
+            eventType: event.type,
+            invoiceId,
+            subscriptionId: existingSub.subscriptionId,
+            workspaceId,
+            classification: 'payment_failed_for_canceled_subscription',
+            retryable: false,
+            reason: 'Canceled subscription is not downgraded to past_due.',
+          });
+          return {
+            success: true,
+            action: 'ignored',
+            message: 'Invoice payment failure ignored because subscription is already canceled.',
+          };
+        }
+
+        const updatedSub: SubscriptionRecord = {
+          ...existingSub,
+          status: 'past_due',
+          lastEventCreated: Math.max(existingSub.lastEventCreated || 0, eventCreated),
+          updatedAt: new Date().toISOString(),
+        };
+
+        if (beforeCommitGuard) await beforeCommitGuard();
+        await this.repo.applyBillingTransition({
+          eventId: event.id,
+          subscription: updatedSub,
+          markProcessed: true,
+          leaseOwner,
+        });
+
+        const failedPlan = AUTHORITATIVE_PLANS[existingSub.tier.toLowerCase().replace(/\s+/g, '_')];
+        const amountCents =
+          typeof dataObj.amount_due === 'number' && Number.isFinite(dataObj.amount_due)
+            ? dataObj.amount_due
+            : failedPlan?.priceCents ?? null;
+        const currency =
+          typeof dataObj.currency === 'string' && dataObj.currency.trim()
+            ? dataObj.currency.trim().toUpperCase()
+            : failedPlan?.currency || 'USD';
+
+        await this.dispatchBillingLifecycleEmail({
+          workspaceId,
+          deliveryKey: `billing_email:payment_failed:${workspaceId}:${invoiceId || event.id}`,
+          eventType: 'payment_failed',
+          tier: updatedSub.tier,
+          amountCents,
+          currency,
+          billingInterval: failedPlan?.billingInterval || 'month',
+          subscriptionStatus: 'past_due',
+          currentPeriodStart: updatedSub.currentPeriodStart,
+          currentPeriodEnd: updatedSub.currentPeriodEnd,
+        });
+        void defaultOpsAlertService.sendAlert({
+          severity: 'warning',
+          alertKey: `billing_invoice_payment_failed:${workspaceId}`,
+          title: 'Subscription Invoice Payment Failed',
+          summary: `Workspace subscription moved to past_due (${updatedSub.tier})`,
+          workspaceId,
+          details: { eventId: event.id, tier: updatedSub.tier, amountCents, currency },
+        });
+
+        return { success: true, action: 'processed', message: 'Invoice payment failure processed; status marked past_due.', subscription: updatedSub };
+      }
+
+      case 'charge.refunded': {
+        const chargeId = extractStripeId(dataObj.id);
+        const refundCtx = await this.resolveChargeRefundContext(dataObj, event.id, event.type);
+
+        const existingBySubId = refundCtx.subscriptionId
+          ? await this.repo.getSubscriptionBySubscriptionId(refundCtx.subscriptionId)
+          : null;
+        if (existingBySubId && refundCtx.workspaceId && existingBySubId.workspaceId !== refundCtx.workspaceId) {
+          logBillingDiagnostic('error', {
+            eventId: event.id,
+            eventType: event.type,
+            chargeId,
+            paymentIntentId: refundCtx.paymentIntentId,
+            subscriptionId: refundCtx.subscriptionId,
+            workspaceId: refundCtx.workspaceId,
+            classification: 'refund_workspace_mismatch',
+            retryable: false,
+            reason: 'Refund subscription ID belongs to a different workspace.',
+          });
+          throw createBillingError(
+            '[Billing] Refund subscription ID conflicts with a different workspace.',
+            400,
+            'BILLING_TENANT_MISMATCH',
+            { nonRetryable: true }
+          );
+        }
+
+        let existingSub: SubscriptionRecord | null = existingBySubId;
+        let workspaceId = existingBySubId?.workspaceId || refundCtx.workspaceId;
+        if (!existingSub && workspaceId) {
+          existingSub = await this.repo.getSubscriptionByWorkspace(workspaceId);
+        }
+
+        if (!workspaceId || !existingSub) {
+          if (refundCtx.hasAuthoritativeLink) {
+            logBillingDiagnostic('warn', {
+              eventId: event.id,
+              eventType: event.type,
+              chargeId,
+              paymentIntentId: refundCtx.paymentIntentId,
+              subscriptionId: refundCtx.subscriptionId,
+              workspaceId,
+              classification: 'unmatched_refund_subscription',
+              retryable: true,
+              reason: 'Refund resolved to a subscription/workspace not yet stored in database.',
+            });
+            throw createBillingError(
+              `[Billing] No matching subscription found for refund event ${event.id}; deferred for retry.`,
+              503,
+              'BILLING_UNMATCHED_REFUND_SUBSCRIPTION'
+            );
+          }
+
+          logBillingDiagnostic('info', {
+            eventId: event.id,
+            eventType: event.type,
+            chargeId,
+            paymentIntentId: refundCtx.paymentIntentId,
+            classification: 'unmatched_refund_no_subscription',
+            retryable: false,
+            reason: 'No authoritative subscription or workspace linkage found for refund event.',
+          });
           return { success: true, action: 'ignored', message: 'No matching workspace subscription found for refund event.' };
+        }
+
+        if (
+          refundCtx.subscriptionId &&
+          existingSub.subscriptionId &&
+          refundCtx.subscriptionId !== existingSub.subscriptionId
+        ) {
+          logBillingDiagnostic('warn', {
+            eventId: event.id,
+            eventType: event.type,
+            chargeId,
+            paymentIntentId: refundCtx.paymentIntentId,
+            subscriptionId: refundCtx.subscriptionId,
+            workspaceId,
+            classification: 'unrelated_refund_subscription',
+            retryable: false,
+            reason: 'Refund references a superseded or unrelated subscription ID for this workspace.',
+          });
+          return {
+            success: true,
+            action: 'ignored',
+            message: 'Refund event for unrelated subscription ID safely ignored.',
+          };
+        }
+
+        if (
+          refundCtx.customerId?.startsWith('cus_') &&
+          existingSub.customerId?.startsWith('cus_') &&
+          refundCtx.customerId !== existingSub.customerId
+        ) {
+          logBillingDiagnostic('error', {
+            eventId: event.id,
+            eventType: event.type,
+            chargeId,
+            paymentIntentId: refundCtx.paymentIntentId,
+            subscriptionId: refundCtx.subscriptionId || existingSub.subscriptionId,
+            workspaceId,
+            classification: 'refund_customer_mismatch',
+            retryable: false,
+            reason: 'Refund charge customer does not match workspace subscription customer.',
+          });
+          throw createBillingError(
+            '[Billing] Refund customer does not match workspace subscription customer.',
+            400,
+            'BILLING_TENANT_MISMATCH',
+            { nonRetryable: true }
+          );
         }
 
         if (existingSub.lastEventCreated && eventCreated < existingSub.lastEventCreated) {
@@ -1937,17 +2769,27 @@ export class BillingService {
         const isFullRefund = Boolean(
           dataObj.refunded === true ||
           (typeof dataObj.amount === 'number' &&
+            Number.isFinite(dataObj.amount) &&
             dataObj.amount > 0 &&
             typeof dataObj.amount_refunded === 'number' &&
+            Number.isFinite(dataObj.amount_refunded) &&
             dataObj.amount_refunded >= dataObj.amount)
         );
 
         if (isFullRefund) {
+          if (existingSub.status === 'canceled') {
+            return {
+              success: true,
+              action: 'ignored',
+              message: `Refund event for already-canceled workspace ${workspaceId} safely ignored.`,
+            };
+          }
+
           const updatedSub: SubscriptionRecord = {
             ...existingSub,
             status: 'canceled',
             cancelAtPeriodEnd: true,
-            lastEventCreated: eventCreated,
+            lastEventCreated: Math.max(existingSub.lastEventCreated || 0, eventCreated),
             updatedAt: new Date().toISOString(),
           };
 

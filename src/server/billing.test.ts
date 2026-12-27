@@ -711,13 +711,21 @@ describe('AIXSHOP v1.0 — Billing & Payment-Based Entitlements Suite', () => {
   // ==========================================
   describe('3. Subscription State Transitions & Downgrade Protection', () => {
     test('3.1 invoice.payment_failed marks subscription past_due and blocks new imports', async () => {
+      const existingSub = await repo.getSubscriptionByWorkspace(workspaceId);
       // 1. Mark subscription past_due
       const eventPayload = {
         id: `evt_failed_${Date.now()}`,
         type: 'invoice.payment_failed',
         data: {
           object: {
-            workspaceId,
+            id: `in_fail_${Date.now()}`,
+            parent: {
+              type: 'subscription_details',
+              subscription_details: {
+                subscription: existingSub?.subscriptionId,
+                metadata: { workspaceId },
+              },
+            },
           },
         },
       };
@@ -742,12 +750,21 @@ describe('AIXSHOP v1.0 — Billing & Payment-Based Entitlements Suite', () => {
     });
 
     test('3.2 invoice.payment_succeeded restores subscription to active', async () => {
+      const existingSub = await repo.getSubscriptionByWorkspace(workspaceId);
       const eventPayload = {
         id: `evt_paid_${Date.now()}`,
         type: 'invoice.payment_succeeded',
         data: {
           object: {
-            workspaceId,
+            id: `in_paid_${Date.now()}`,
+            status: 'paid',
+            parent: {
+              type: 'subscription_details',
+              subscription_details: {
+                subscription: existingSub?.subscriptionId,
+                metadata: { workspaceId },
+              },
+            },
           },
         },
       };
@@ -1435,8 +1452,10 @@ describe('AIXSHOP v1.0 — Billing & Payment-Based Entitlements Suite', () => {
     test('B.2 customer.subscription.updated with unknown ("paused"), empty, or missing status downgrades paid tier to Free Audit', async () => {
       const { resolveWorkspacePlanEntitlement } = await import('./services/entitlementService');
 
-      for (const rawStatus of ['paused', '', undefined, 42] as any[]) {
+      for (const [idx, rawStatus] of (['paused', '', undefined, 42] as any[]).entries()) {
         const wsB = `ws_task_b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const customerId = `cus_task_b_${idx + 1}`;
+        const subscriptionId = `sub_task_b_${idx + 1}`;
         const owner = await repo.createUser({
           id: `usr_${wsB}`,
           email: `${wsB}@example.com`,
@@ -1459,8 +1478,8 @@ describe('AIXSHOP v1.0 — Billing & Payment-Based Entitlements Suite', () => {
           id: `subrec_${wsB}`,
           workspaceId: wsB,
           provider: 'stripe',
-          customerId: 'cus_task_b_1',
-          subscriptionId: 'sub_task_b_1',
+          customerId,
+          subscriptionId,
           tier: 'Growth',
           status: 'active',
           currentPeriodStart: new Date().toISOString(),
@@ -1475,8 +1494,8 @@ describe('AIXSHOP v1.0 — Billing & Payment-Based Entitlements Suite', () => {
         const stripeBillingSvc = new BillingService(repo, stripeProvider);
 
         const eventObj: Record<string, any> = {
-          id: 'sub_task_b_1',
-          customer: 'cus_task_b_1',
+          id: subscriptionId,
+          customer: customerId,
           metadata: { workspaceId: wsB, tier: 'Growth' },
         };
         if (rawStatus !== undefined) {
@@ -3006,7 +3025,950 @@ describe('AIXSHOP v1.0 — Billing & Payment-Based Entitlements Suite', () => {
       assert.match(envExampleTxt, /BILLING_RECOVERY_ENABLED="false"/);
     });
   });
+
+  // ==========================================
+  // 8. Deliverable E.1: Stripe SDK v23 (2026-09-30.endive) Billing Integrity Suite
+  // ==========================================
+  describe('Workstream 7 (Deliverable E.1): Stripe SDK v23 (2026-09-30.endive) Billing Integrity', () => {
+    const V23_PRICES = {
+      Starter: 'price_v23_starter_001',
+      Growth: 'price_v23_growth_002',
+      Enterprise: 'price_v23_ent_003',
+    };
+
+    async function createTenant(label: string) {
+      const localRepo = new MemoryRepository(false);
+      const wsId = `ws_v23_${label}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const owner = await localRepo.createUser({
+        id: `usr_${wsId}`,
+        email: `${wsId}@example.com`,
+        passwordHash: 'hash',
+        fullName: `Owner ${label}`,
+      });
+      await localRepo.createWorkspace({ id: wsId, name: `Store ${label}`, slug: wsId }, owner.id);
+      await localRepo.saveStoreProfile(wsId, {
+        name: `Store ${label}`,
+        domain: `${label}.myshopify.com`,
+        currency: 'USD',
+        skuCount: 0,
+        skuLimit: 2500,
+        tier: 'Free Audit',
+        connectors: [],
+        catalogCompletenessAvg: 0,
+        truthBoundaryStrictness: 'standard',
+      });
+      return { localRepo, wsId };
+    }
+
+    async function addSecondWorkspace(targetRepo: MemoryRepository, label: string) {
+      const wsId = `ws_v23_${label}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const owner = await targetRepo.createUser({
+        id: `usr_${wsId}`,
+        email: `${wsId}@example.com`,
+        passwordHash: 'hash',
+        fullName: `Owner ${label}`,
+      });
+      await targetRepo.createWorkspace({ id: wsId, name: `Store ${label}`, slug: wsId }, owner.id);
+      await targetRepo.saveStoreProfile(wsId, {
+        name: `Store ${label}`,
+        domain: `${label}.myshopify.com`,
+        currency: 'USD',
+        skuCount: 0,
+        skuLimit: 2500,
+        tier: 'Free Audit',
+        connectors: [],
+        catalogCompletenessAvg: 0,
+        truthBoundaryStrictness: 'standard',
+      });
+      return wsId;
+    }
+
+    function createV23StripeMock(handlers?: {
+      retrieveCheckoutSession?: (id: string) => Promise<any>;
+      retrieveSubscription?: (id: string) => Promise<any>;
+      listInvoicePayments?: (params: any) => Promise<any>;
+      retrieveInvoice?: (id: string) => Promise<any>;
+      retrievePaymentIntent?: (id: string) => Promise<any>;
+    }) {
+      return {
+        webhooks: {
+          signature: {
+            verifyHeaderAsync: async (_payload: string, sig: string) => {
+              if (sig.includes('invalid')) throw new Error('Invalid signature');
+              return true;
+            },
+          },
+        },
+        checkout: {
+          sessions: {
+            create: async () => ({ id: 'cs_v23_1', url: 'https://checkout.stripe.com/c/pay/cs_v23_1' }),
+            retrieve: handlers?.retrieveCheckoutSession || (async () => null),
+          },
+        },
+        subscriptions: {
+          retrieve: handlers?.retrieveSubscription || (async () => null),
+        },
+        invoicePayments: {
+          list: handlers?.listInvoicePayments || (async () => ({ data: [] })),
+        },
+        invoices: {
+          retrieve: handlers?.retrieveInvoice || (async () => null),
+        },
+        paymentIntents: {
+          retrieve: handlers?.retrievePaymentIntent || (async () => null),
+        },
+        billingPortal: {
+          sessions: {
+            create: async () => ({ id: 'bps_v23_1', url: 'https://billing.stripe.com/p/session/bps_v23_1' }),
+          },
+        },
+      } as any;
+    }
+
+    function sendV23Event(svc: BillingService, event: any) {
+      return svc.handleWebhook(JSON.stringify(event), 't=123456,v1=valid_v23_sig');
+    }
+
+    test('E1.0 STRIPE_API_VERSION is explicitly pinned to 2026-09-30.endive', async () => {
+      const { STRIPE_API_VERSION } = await import('./billing/providerAdapter');
+      assert.equal(STRIPE_API_VERSION, '2026-09-30.endive');
+    });
+
+    test('E1.1-E1.2 Checkout completed & subscription.created track periods strictly from items.data[0]', async () => {
+      const { localRepo, wsId } = await createTenant('chk_sub_created');
+      const baseSec = Math.floor(Date.now() / 1000);
+      const itemStart = baseSec + 100;
+      const itemEnd = itemStart + 31 * 86400;
+
+      const provider = new StripeBillingProvider(
+        'sk_test_v23',
+        'whsec_v23',
+        createV23StripeMock({
+          retrieveCheckoutSession: async (id) => ({
+            id,
+            object: 'checkout.session',
+            status: 'complete',
+            payment_status: 'paid',
+            client_reference_id: wsId,
+            customer: 'cus_v23_chk_1',
+            metadata: { workspaceId: wsId, tier: 'Starter' },
+            line_items: { data: [{ price: { id: V23_PRICES.Starter } }] },
+            subscription: {
+              id: 'sub_v23_chk_1',
+              status: 'active',
+              cancel_at_period_end: false,
+              // No top-level current_period_start / current_period_end in Stripe v23!
+              items: {
+                data: [
+                  {
+                    id: 'si_v23_chk_1',
+                    price: { id: V23_PRICES.Starter },
+                    current_period_start: itemStart,
+                    current_period_end: itemEnd,
+                  },
+                ],
+              },
+            },
+          }),
+        }),
+        V23_PRICES
+      );
+      const svc = new BillingService(localRepo, provider);
+
+      // 1. Checkout verified via API
+      const verified = await svc.verifyCheckoutSession(wsId, 'cs_v23_test_1');
+      assert.equal(verified.verified, true);
+      assert.equal(verified.subscription.tier, 'Starter');
+      assert.equal(verified.subscription.currentPeriodStart, new Date(itemStart * 1000).toISOString());
+      assert.equal(verified.subscription.currentPeriodEnd, new Date(itemEnd * 1000).toISOString());
+      assert.equal(verified.subscription.lastEventCreated, undefined, 'verifyCheckoutSession must not stamp synthetic lastEventCreated');
+
+      // 1b. Checkout webhook succeeds cleanly
+      const chkEvt = await sendV23Event(svc, {
+        id: 'evt_v23_chk_1',
+        type: 'checkout.session.completed',
+        created: baseSec + 1,
+        data: {
+          object: {
+            id: 'cs_v23_test_1',
+            object: 'checkout.session',
+            client_reference_id: wsId,
+            customer: 'cus_v23_chk_1',
+            subscription: 'sub_v23_chk_1',
+            payment_status: 'paid',
+            metadata: { workspaceId: wsId, tier: 'Starter' },
+          },
+        },
+      });
+      assert.equal(chkEvt.action, 'processed');
+
+      // 2. customer.subscription.created with v23 items.data[0].current_period_* (NO top-level period fields)
+      const subStart2 = baseSec + 200;
+      const subEnd2 = subStart2 + 30 * 86400;
+      const subCreatedRes = await sendV23Event(svc, {
+        id: 'evt_v23_sub_created_1',
+        type: 'customer.subscription.created',
+        created: baseSec + 2,
+        data: {
+          object: {
+            id: 'sub_v23_chk_1',
+            object: 'subscription',
+            customer: 'cus_v23_chk_1',
+            status: 'active',
+            cancel_at_period_end: false,
+            metadata: { workspaceId: wsId },
+            items: {
+              data: [
+                {
+                  id: 'si_v23_chk_1',
+                  price: { id: V23_PRICES.Growth },
+                  current_period_start: subStart2,
+                  current_period_end: subEnd2,
+                },
+              ],
+            },
+          },
+        },
+      });
+      assert.equal(subCreatedRes.action, 'processed');
+      const storedSub = await localRepo.getSubscriptionByWorkspace(wsId);
+      assert.equal(storedSub?.tier, 'Growth');
+      assert.equal(storedSub?.currentPeriodStart, new Date(subStart2 * 1000).toISOString());
+      assert.equal(storedSub?.currentPeriodEnd, new Date(subEnd2 * 1000).toISOString());
+    });
+
+    test('E1.1b verifyCheckoutSession fails closed in Stripe mode if subscription items lack period timestamps', async () => {
+      const { localRepo, wsId } = await createTenant('missing_period');
+      const provider = new StripeBillingProvider(
+        'sk_test_v23',
+        'whsec_v23',
+        createV23StripeMock({
+          retrieveCheckoutSession: async (id) => ({
+            id,
+            status: 'complete',
+            payment_status: 'paid',
+            client_reference_id: wsId,
+            customer: 'cus_v23_mp_1',
+            metadata: { workspaceId: wsId, tier: 'Starter' },
+            subscription: {
+              id: 'sub_v23_mp_1',
+              status: 'active',
+              // Legacy top-level fields must NOT be trusted in v23!
+              current_period_start: 1700000000,
+              current_period_end: 1702592000,
+              items: { data: [{ id: 'si_mp_1', price: { id: V23_PRICES.Starter } }] },
+            },
+          }),
+        }),
+        V23_PRICES
+      );
+      const svc = new BillingService(localRepo, provider);
+      await assert.rejects(
+        () => svc.verifyCheckoutSession(wsId, 'cs_v23_mp_1'),
+        (err: any) => err.code === 'MISSING_SUBSCRIPTION_PERIOD' && err.statusCode === 400
+      );
+      assert.equal((await localRepo.getStoreByWorkspace(wsId))?.tier, 'Free Audit');
+    });
+
+    test('E1.3-E1.7 invoice.paid, renewal, payment_failed, subscription.updated, subscription.deleted with v23 payloads', async () => {
+      const { resolveReportEntitlement } = await import('./services/entitlementService');
+      const { localRepo, wsId } = await createTenant('lifecycle');
+      const provider = new StripeBillingProvider('sk_test_v23', 'whsec_v23', createV23StripeMock(), V23_PRICES);
+      const svc = new BillingService(localRepo, provider);
+      const t0 = Math.floor(Date.now() / 1000) - 600;
+      const p1Start = t0;
+      const p1End = t0 + 30 * 86400;
+      const p2Start = p1End;
+      const p2End = p2Start + 30 * 86400;
+
+      // Seed active subscription via v23 customer.subscription.created
+      await sendV23Event(svc, {
+        id: 'evt_v23_lc_create',
+        type: 'customer.subscription.created',
+        created: t0,
+        data: {
+          object: {
+            id: 'sub_v23_lc_1',
+            customer: 'cus_v23_lc_1',
+            status: 'active',
+            cancel_at_period_end: false,
+            metadata: { workspaceId: wsId },
+            items: {
+              data: [{ price: { id: V23_PRICES.Starter }, current_period_start: p1Start, current_period_end: p1End }],
+            },
+          },
+        },
+      });
+
+      // 3. invoice.paid (v23: NO top-level subscription or subscription_details)
+      const invPaidRes = await sendV23Event(svc, {
+        id: 'evt_v23_lc_inv_paid',
+        type: 'invoice.paid',
+        created: t0 + 10,
+        data: {
+          object: {
+            id: 'in_v23_lc_1',
+            object: 'invoice',
+            customer: 'cus_v23_lc_1',
+            status: 'paid',
+            billing_reason: 'subscription_create',
+            amount_due: 4900,
+            amount_paid: 4900,
+            currency: 'usd',
+            period_start: p1Start,
+            period_end: p1Start, // collapsed window must NOT overwrite line item period
+            parent: {
+              type: 'subscription_details',
+              subscription_details: {
+                subscription: 'sub_v23_lc_1',
+                metadata: { workspaceId: wsId },
+              },
+            },
+            lines: {
+              data: [
+                {
+                  parent: { type: 'subscription_item_details', subscription_item_details: { subscription: 'sub_v23_lc_1', proration: false } },
+                  period: { start: p1Start, end: p1End },
+                },
+              ],
+            },
+          },
+        },
+      });
+      assert.equal(invPaidRes.action, 'processed');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.currentPeriodEnd, new Date(p1End * 1000).toISOString());
+
+      // Non-paid / underpaid invoice must NOT extend period
+      const underpaidRes = await sendV23Event(svc, {
+        id: 'evt_v23_lc_underpaid',
+        type: 'invoice.paid',
+        created: t0 + 15,
+        data: {
+          object: {
+            id: 'in_v23_lc_under',
+            customer: 'cus_v23_lc_1',
+            status: 'paid',
+            amount_due: 4900,
+            amount_paid: 1000,
+            parent: {
+              type: 'subscription_details',
+              subscription_details: { subscription: 'sub_v23_lc_1', metadata: { workspaceId: wsId } },
+            },
+            lines: {
+              data: [
+                {
+                  parent: { type: 'subscription_item_details', subscription_item_details: { subscription: 'sub_v23_lc_1', proration: false } },
+                  period: { start: p2Start, end: p2End + 86400 },
+                },
+              ],
+            },
+          },
+        },
+      });
+      assert.equal(underpaidRes.action, 'ignored');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.currentPeriodEnd, new Date(p1End * 1000).toISOString());
+
+      // 4. Subscription Renewal (skips proration line, picks main subscription item line period)
+      const renewalRes = await sendV23Event(svc, {
+        id: 'evt_v23_lc_renew',
+        type: 'invoice.payment_succeeded',
+        created: t0 + 20,
+        data: {
+          object: {
+            id: 'in_v23_lc_renew',
+            customer: 'cus_v23_lc_1',
+            status: 'paid',
+            billing_reason: 'subscription_cycle',
+            amount_due: 4900,
+            amount_paid: 4900,
+            currency: 'usd',
+            parent: {
+              type: 'subscription_details',
+              subscription_details: { subscription: 'sub_v23_lc_1', metadata: { workspaceId: wsId } },
+            },
+            lines: {
+              data: [
+                {
+                  parent: { type: 'subscription_item_details', subscription_item_details: { subscription: 'sub_v23_lc_1', proration: true } },
+                  period: { start: t0 + 5, end: t0 + 10 },
+                },
+                {
+                  parent: { type: 'subscription_item_details', subscription_item_details: { subscription: 'sub_v23_lc_1', proration: false } },
+                  period: { start: p2Start, end: p2End },
+                },
+              ],
+            },
+          },
+        },
+      });
+      assert.equal(renewalRes.action, 'processed');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.currentPeriodStart, new Date(p2Start * 1000).toISOString());
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.currentPeriodEnd, new Date(p2End * 1000).toISOString());
+
+      // 5. Invoice payment_failed: ignores unrelated subscription ID first, then marks past_due on real sub ID
+      const unrelatedFail = await sendV23Event(svc, {
+        id: 'evt_v23_lc_fail_unrelated',
+        type: 'invoice.payment_failed',
+        created: t0 + 25,
+        data: {
+          object: {
+            id: 'in_v23_old_sub',
+            customer: 'cus_v23_lc_1',
+            parent: {
+              type: 'subscription_details',
+              subscription_details: { subscription: 'sub_v23_superseded_999', metadata: { workspaceId: wsId } },
+            },
+          },
+        },
+      });
+      assert.equal(unrelatedFail.action, 'ignored');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.status, 'active');
+
+      const realFailPayload = {
+        id: 'evt_v23_lc_fail_real',
+        type: 'invoice.payment_failed',
+        created: t0 + 30,
+        data: {
+          object: {
+            id: 'in_v23_lc_fail',
+            customer: 'cus_v23_lc_1',
+            amount_due: 4900,
+            currency: 'usd',
+            // Test extraction via line item subscription_item_details.subscription alone!
+            lines: {
+              data: [
+                {
+                  parent: { type: 'subscription_item_details', subscription_item_details: { subscription: 'sub_v23_lc_1', proration: false } },
+                  period: { start: p2Start, end: p2End },
+                },
+              ],
+            },
+          },
+        },
+      };
+      const failRes = await sendV23Event(svc, realFailPayload);
+      assert.equal(failRes.action, 'processed');
+      const pastDueSub = await localRepo.getSubscriptionByWorkspace(wsId);
+      assert.equal(pastDueSub?.status, 'past_due');
+      assert.equal(pastDueSub?.currentPeriodEnd, new Date(p2End * 1000).toISOString(), 'Failed payment must not extend period');
+      assert.equal(resolveReportEntitlement(await localRepo.getStoreByWorkspace(wsId), pastDueSub).hasFullReportAccess, false);
+      assert.equal(checkPlanQuota(await localRepo.getStoreByWorkspace(wsId), [], 1, pastDueSub).allowed, false);
+
+      // Duplicate payment_failed webhook is idempotent
+      const dupFail = await sendV23Event(svc, realFailPayload);
+      assert.equal(dupFail.action, 'duplicate');
+
+      // 6. Subscription updated -> upgrade to Growth + cancel_at_period_end using items.data[0]
+      const p3Start = p2Start + 50;
+      const p3End = p3Start + 30 * 86400;
+      const updRes = await sendV23Event(svc, {
+        id: 'evt_v23_lc_upd',
+        type: 'customer.subscription.updated',
+        created: t0 + 40,
+        data: {
+          object: {
+            id: 'sub_v23_lc_1',
+            customer: 'cus_v23_lc_1',
+            status: 'active',
+            cancel_at_period_end: true,
+            metadata: { workspaceId: wsId },
+            items: {
+              data: [{ price: { id: V23_PRICES.Growth }, current_period_start: p3Start, current_period_end: p3End }],
+            },
+          },
+        },
+      });
+      assert.equal(updRes.action, 'processed');
+      const updSub = await localRepo.getSubscriptionByWorkspace(wsId);
+      assert.equal(updSub?.tier, 'Growth');
+      assert.equal(updSub?.status, 'active');
+      assert.equal(updSub?.cancelAtPeriodEnd, true);
+      assert.equal(updSub?.currentPeriodEnd, new Date(p3End * 1000).toISOString());
+
+      // 7. Subscription canceled -> downgrades to Free Audit and keeps catalog intact
+      await localRepo.saveWorkspaceCatalog(wsId, {
+        products: [
+          { id: 'p_keep', title: 'Keep Me', brand: '', category: '', description: '', image: '', status: 'active', completenessScore: 90, evidenceCoverageScore: 90, externalDiscoveryStatus: 'observed_in_sample', attributes: {}, findingsCount: 0, lastAudited: '', variants: [{ id: 'v1', sku: 'KEEP-1', title: 'V1', barcode: '', price: 10, inventoryCount: 1, attributes: {} }], offers: [], evidenceDocuments: [] },
+        ],
+        variants: [],
+        offers: [],
+        findings: [],
+        actions: [],
+        evidence: [],
+        storeProfile: (await localRepo.getStoreByWorkspace(wsId))!,
+      });
+      const delRes = await sendV23Event(svc, {
+        id: 'evt_v23_lc_del',
+        type: 'customer.subscription.deleted',
+        created: t0 + 50,
+        data: {
+          object: {
+            id: 'sub_v23_lc_1',
+            customer: 'cus_v23_lc_1',
+            metadata: { workspaceId: wsId },
+          },
+        },
+      });
+      assert.equal(delRes.action, 'processed');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.status, 'canceled');
+      assert.equal((await localRepo.getStoreByWorkspace(wsId))?.tier, 'Free Audit');
+      assert.equal((await localRepo.loadWorkspaceCatalog(wsId))?.products.length, 1);
+    });
+
+    test('E1.8-E1.11 Full Refund via v23 PaymentIntent -> InvoicePayment -> Invoice isolates other workspace; Partial, Duplicate, Out-of-order safe', async () => {
+      const { localRepo, wsId: wsA } = await createTenant('refund_a');
+      const wsB = await addSecondWorkspace(localRepo, 'refund_b');
+      const t0 = Math.floor(Date.now() / 1000) - 300;
+      const periodStart = new Date(t0 * 1000).toISOString();
+      const periodEnd = new Date((t0 + 30 * 86400) * 1000).toISOString();
+
+      await localRepo.saveSubscription({
+        id: `subrec_${wsA}`,
+        workspaceId: wsA,
+        provider: 'stripe',
+        customerId: 'cus_v23_ref_a',
+        subscriptionId: 'sub_v23_ref_a',
+        tier: 'Growth',
+        status: 'active',
+        currentPeriodStart: periodStart,
+        currentPeriodEnd: periodEnd,
+        cancelAtPeriodEnd: false,
+        lastEventCreated: t0,
+        createdAt: periodStart,
+        updatedAt: periodStart,
+      });
+      await localRepo.saveStoreProfile(wsA, {
+        ...(await localRepo.getStoreByWorkspace(wsA))!,
+        tier: 'Growth',
+        skuLimit: 2500,
+      });
+
+      await localRepo.saveSubscription({
+        id: `subrec_${wsB}`,
+        workspaceId: wsB,
+        provider: 'stripe',
+        customerId: 'cus_v23_ref_b',
+        subscriptionId: 'sub_v23_ref_b',
+        tier: 'Enterprise',
+        status: 'active',
+        currentPeriodStart: periodStart,
+        currentPeriodEnd: periodEnd,
+        cancelAtPeriodEnd: false,
+        lastEventCreated: t0,
+        createdAt: periodStart,
+        updatedAt: periodStart,
+      });
+      await localRepo.saveStoreProfile(wsB, {
+        ...(await localRepo.getStoreByWorkspace(wsB))!,
+        tier: 'Enterprise',
+        skuLimit: undefined,
+      });
+
+      const provider = new StripeBillingProvider(
+        'sk_test_v23',
+        'whsec_v23',
+        createV23StripeMock({
+          listInvoicePayments: async (params) => {
+            assert.equal(params.payment.type, 'payment_intent');
+            if (params.payment.payment_intent === 'pi_v23_ref_a') {
+              return {
+                data: [
+                  {
+                    id: 'inpay_v23_1',
+                    invoice: {
+                      id: 'in_v23_ref_a',
+                      customer: 'cus_v23_ref_a',
+                      parent: {
+                        type: 'subscription_details',
+                        subscription_details: {
+                          subscription: 'sub_v23_ref_a',
+                          metadata: { workspaceId: wsA },
+                        },
+                      },
+                    },
+                  },
+                ],
+              };
+            }
+            if (params.payment.payment_intent === 'pi_v23_ambig') {
+              return {
+                data: [
+                  { invoice: { id: 'in_1', customer: 'cus_v23_ref_a', parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_v23_ref_a' } } } },
+                  { invoice: { id: 'in_2', customer: 'cus_v23_ref_a', parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_v23_ref_b' } } } },
+                ],
+              };
+            }
+            return { data: [] };
+          },
+          retrievePaymentIntent: async () => ({
+            id: 'pi_v23_unlinked',
+            customer: 'cus_v23_ref_a',
+            metadata: {},
+          }),
+        }),
+        V23_PRICES
+      );
+      const svc = new BillingService(localRepo, provider);
+
+      // 9. Partial refund preserves active Growth plan
+      const partialRes = await sendV23Event(svc, {
+        id: 'evt_v23_ref_partial',
+        type: 'charge.refunded',
+        created: t0 + 10,
+        data: {
+          object: {
+            id: 'ch_v23_partial',
+            object: 'charge',
+            customer: 'cus_v23_ref_a',
+            payment_intent: 'pi_v23_ref_a',
+            amount: 14900,
+            amount_refunded: 5000,
+            refunded: false,
+            metadata: {},
+          },
+        },
+      });
+      assert.equal(partialRes.action, 'processed');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsA))?.status, 'active');
+      assert.equal((await localRepo.getStoreByWorkspace(wsA))?.tier, 'Growth');
+
+      // 11. Out-of-order stale full refund is ignored
+      const staleRefund = await sendV23Event(svc, {
+        id: 'evt_v23_ref_stale',
+        type: 'charge.refunded',
+        created: t0 - 10,
+        data: {
+          object: {
+            id: 'ch_v23_stale',
+            customer: 'cus_v23_ref_a',
+            payment_intent: 'pi_v23_ref_a',
+            amount: 14900,
+            amount_refunded: 14900,
+            refunded: true,
+            metadata: {},
+          },
+        },
+      });
+      assert.equal(staleRefund.action, 'ignored');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsA))?.status, 'active');
+
+      // Unlinked refund with no invoice and no metadata must NOT guess workspace from customer
+      const unlinkedRes = await sendV23Event(svc, {
+        id: 'evt_v23_ref_unlinked',
+        type: 'charge.refunded',
+        created: t0 + 15,
+        data: {
+          object: {
+            id: 'ch_v23_unlinked',
+            customer: 'cus_v23_ref_a',
+            payment_intent: 'pi_v23_unlinked',
+            amount: 2000,
+            amount_refunded: 2000,
+            refunded: true,
+            metadata: {},
+          },
+        },
+      });
+      assert.equal(unlinkedRes.action, 'ignored');
+      assert.equal((await localRepo.getBillingEventById('evt_v23_ref_unlinked'))?.status, 'ignored');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsA))?.status, 'active');
+
+      // Ambiguous multi-subscription refund fails closed (permanently_failed, no workspace touched)
+      await assert.rejects(
+        () =>
+          sendV23Event(svc, {
+            id: 'evt_v23_ref_ambig',
+            type: 'charge.refunded',
+            created: t0 + 16,
+            data: {
+              object: {
+                id: 'ch_v23_ambig',
+                customer: 'cus_v23_ref_a',
+                payment_intent: 'pi_v23_ambig',
+                amount: 14900,
+                amount_refunded: 14900,
+                refunded: true,
+                metadata: {},
+              },
+            },
+          }),
+        (err: any) => err.code === 'BILLING_AMBIGUOUS_REFUND'
+      );
+      assert.equal((await localRepo.getBillingEventById('evt_v23_ref_ambig'))?.status, 'permanently_failed');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsA))?.status, 'active');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsB))?.status, 'active');
+
+      // 8. Full refund (NO charge.subscription, NO charge.invoice, NO charge.metadata) cancels ONLY wsA, NOT wsB
+      const fullRefundEvt = {
+        id: 'evt_v23_ref_full',
+        type: 'charge.refunded',
+        created: t0 + 20,
+        data: {
+          object: {
+            id: 'ch_v23_full',
+            object: 'charge',
+            customer: 'cus_v23_ref_a',
+            payment_intent: 'pi_v23_ref_a',
+            amount: 14900,
+            amount_refunded: 14900,
+            refunded: true,
+            metadata: {},
+            payment_method_details: { card: { brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2030 } },
+          },
+        },
+      };
+      const fullRes = await sendV23Event(svc, fullRefundEvt);
+      assert.equal(fullRes.action, 'processed');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsA))?.status, 'canceled');
+      assert.equal((await localRepo.getStoreByWorkspace(wsA))?.tier, 'Free Audit');
+      // Workspace B MUST remain completely untouched!
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsB))?.status, 'active');
+      assert.equal((await localRepo.getStoreByWorkspace(wsB))?.tier, 'Enterprise');
+
+      // 10. Duplicate full refund webhook is idempotent no-op
+      const dupRefund = await sendV23Event(svc, fullRefundEvt);
+      assert.equal(dupRefund.action, 'duplicate');
+    });
+
+    test('E1.12-E1.13 Unmatched invoice is NEVER silently marked processed; malformed payload dead-letters cleanly; logs leak no secrets/card data', async () => {
+      const { localRepo, wsId } = await createTenant('unmatched');
+      const wsOther = await addSecondWorkspace(localRepo, 'other');
+      const provider = new StripeBillingProvider('sk_test_v23', 'whsec_secret_never_log', createV23StripeMock(), V23_PRICES);
+      const svc = new BillingService(localRepo, provider, undefined, { maxAttempts: 3, baseBackoffMs: 0, maxBackoffMs: 0 });
+
+      const capturedLogs: string[] = [];
+      const origWarn = console.warn;
+      const origError = console.error;
+      const origLog = console.log;
+      console.warn = (...args: any[]) => capturedLogs.push(JSON.stringify(args));
+      console.error = (...args: any[]) => capturedLogs.push(JSON.stringify(args));
+      console.log = (...args: any[]) => capturedLogs.push(JSON.stringify(args));
+
+      try {
+        // 12a. Unmatched subscription invoice (arrived before checkout/subscription created) -> 503 retryable, status='failed' (NOT 'processed')
+        const unmatchedEvt = {
+          id: 'evt_v23_unmatched_inv_1',
+          type: 'invoice.paid',
+          created: Math.floor(Date.now() / 1000),
+          data: {
+            object: {
+              id: 'in_v23_early_1',
+              customer: 'cus_v23_early_1',
+              status: 'paid',
+              amount_due: 4900,
+              amount_paid: 4900,
+              parent: {
+                type: 'subscription_details',
+                subscription_details: {
+                  subscription: 'sub_v23_early_1',
+                  metadata: { workspaceId: wsId },
+                },
+              },
+              lines: {
+                data: [
+                  {
+                    parent: { type: 'subscription_item_details', subscription_item_details: { subscription: 'sub_v23_early_1', proration: false } },
+                    period: { start: Math.floor(Date.now() / 1000), end: Math.floor(Date.now() / 1000) + 30 * 86400 },
+                  },
+                ],
+              },
+            },
+          },
+        };
+        await assert.rejects(
+          () => sendV23Event(svc, unmatchedEvt),
+          (err: any) => err.statusCode === 503 && err.code === 'BILLING_UNMATCHED_SUBSCRIPTION_INVOICE'
+        );
+        const storedUnmatched = await localRepo.getBillingEventById('evt_v23_unmatched_inv_1');
+        assert.equal(storedUnmatched?.status, 'failed', 'Unmatched subscription invoice must NEVER be marked processed');
+        assert.ok(storedUnmatched?.nextRetryAt);
+
+        // Once the subscription exists, recovery sweep retries and succeeds cleanly!
+        await localRepo.saveSubscription({
+          id: `subrec_${wsId}`,
+          workspaceId: wsId,
+          provider: 'stripe',
+          customerId: 'cus_v23_early_1',
+          subscriptionId: 'sub_v23_early_1',
+          tier: 'Starter',
+          status: 'past_due',
+          currentPeriodStart: new Date(Date.now() - 86400_000).toISOString(),
+          currentPeriodEnd: new Date(Date.now() + 86400_000).toISOString(),
+          cancelAtPeriodEnd: false,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+        const recoverySummary = await svc.recoverPendingWebhookEvents({ limit: 20 });
+        assert.equal(recoverySummary.recovered, 1);
+        assert.equal((await localRepo.getBillingEventById('evt_v23_unmatched_inv_1'))?.status, 'processed');
+        assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.status, 'active');
+
+        // 12b. Cross-tenant invoice mismatch (sub_v23_early_1 belongs to wsId, metadata claims wsOther) -> permanent error, neither mutated
+        await assert.rejects(
+          () =>
+            sendV23Event(svc, {
+              id: 'evt_v23_cross_tenant_inv',
+              type: 'invoice.payment_failed',
+              created: Math.floor(Date.now() / 1000) + 10,
+              data: {
+                object: {
+                  id: 'in_v23_xt',
+                  customer: 'cus_v23_early_1',
+                  parent: {
+                    type: 'subscription_details',
+                    subscription_details: {
+                      subscription: 'sub_v23_early_1',
+                      metadata: { workspaceId: wsOther },
+                    },
+                  },
+                },
+              },
+            }),
+          (err: any) => err.statusCode === 400 && err.code === 'BILLING_TENANT_MISMATCH'
+        );
+        assert.equal((await localRepo.getBillingEventById('evt_v23_cross_tenant_inv'))?.status, 'permanently_failed');
+        assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.status, 'active');
+
+        // 12c. Non-subscription invoice -> marked 'ignored', NOT 'processed'
+        const nonSubRes = await sendV23Event(svc, {
+          id: 'evt_v23_nonsub_inv',
+          type: 'invoice.paid',
+          created: Math.floor(Date.now() / 1000),
+          data: {
+            object: { id: 'in_v23_oneoff', customer: 'cus_oneoff', billing_reason: 'manual', status: 'paid' },
+          },
+        });
+        assert.equal(nonSubRes.action, 'ignored');
+        assert.equal((await localRepo.getBillingEventById('evt_v23_nonsub_inv'))?.status, 'ignored');
+
+        // 13. Malformed payload (missing data.object) -> permanently_failed (HTTP 400)
+        await assert.rejects(
+          () =>
+            sendV23Event(svc, {
+              id: 'evt_v23_malformed_obj',
+              type: 'invoice.paid',
+              created: Math.floor(Date.now() / 1000),
+              data: {},
+            }),
+          (err: any) => err.statusCode === 400 && err.code === 'BILLING_MALFORMED_PAYLOAD'
+        );
+        assert.equal((await localRepo.getBillingEventById('evt_v23_malformed_obj'))?.status, 'permanently_failed');
+
+        // Verify structured logs contain NO secrets, webhook signatures, or card details
+        const allLogs = capturedLogs.join('\n');
+        assert.match(allLogs, /unmatched_subscription_invoice/);
+        assert.match(allLogs, /malformed_event_data_object/);
+        assert.doesNotMatch(allLogs, /sk_test_v23|whsec_secret_never_log|valid_v23_sig|4242/);
+      } finally {
+        console.warn = origWarn;
+        console.error = origError;
+        console.log = origLog;
+      }
+    });
+
+    test('E1.14 Checkout timestamp race (B-4): verifyCheckoutSession never drops earlier real Stripe webhooks, yet preserves real ordering', async () => {
+      const { localRepo, wsId } = await createTenant('race_b4');
+      const nowSec = Math.floor(Date.now() / 1000);
+      const itemStart = nowSec - 5;
+      const itemEnd = itemStart + 30 * 86400;
+
+      const provider = new StripeBillingProvider(
+        'sk_test_v23',
+        'whsec_v23',
+        createV23StripeMock({
+          retrieveCheckoutSession: async (id) => ({
+            id,
+            status: 'complete',
+            payment_status: 'paid',
+            client_reference_id: wsId,
+            customer: 'cus_v23_b4',
+            metadata: { workspaceId: wsId, tier: 'Starter' },
+            line_items: { data: [{ price: { id: V23_PRICES.Starter } }] },
+            subscription: {
+              id: 'sub_v23_b4',
+              status: 'active',
+              cancel_at_period_end: false,
+              items: {
+                data: [{ price: { id: V23_PRICES.Starter }, current_period_start: itemStart, current_period_end: itemEnd }],
+              },
+            },
+          }),
+        }),
+        V23_PRICES
+      );
+      const svc = new BillingService(localRepo, provider);
+
+      // Step 1: User returns quickly; verifyCheckoutSession commits at wall-clock `nowSec`
+      const verified = await svc.verifyCheckoutSession(wsId, 'cs_v23_b4');
+      assert.equal(verified.verified, true);
+      assert.equal(verified.subscription.lastEventCreated, undefined);
+
+      // Step 2: Real Stripe webhook emitted 3 seconds EARLIER (`nowSec - 3`) arrives after redirect -> MUST NOT be dropped as stale!
+      const earlyWebhook = await sendV23Event(svc, {
+        id: 'evt_v23_b4_sub_upd',
+        type: 'customer.subscription.updated',
+        created: nowSec - 3,
+        data: {
+          object: {
+            id: 'sub_v23_b4',
+            customer: 'cus_v23_b4',
+            status: 'active',
+            cancel_at_period_end: false,
+            metadata: { workspaceId: wsId },
+            items: {
+              data: [{ price: { id: V23_PRICES.Growth }, current_period_start: itemStart, current_period_end: itemEnd }],
+            },
+          },
+        },
+      });
+      assert.equal(earlyWebhook.action, 'processed');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.tier, 'Growth');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.lastEventCreated, nowSec - 3);
+
+      // Step 3: Real Stripe webhook at `nowSec + 50` updates lastEventCreated to `nowSec + 50`
+      const newerWebhook = await sendV23Event(svc, {
+        id: 'evt_v23_b4_newer',
+        type: 'customer.subscription.updated',
+        created: nowSec + 50,
+        data: {
+          object: {
+            id: 'sub_v23_b4',
+            customer: 'cus_v23_b4',
+            status: 'active',
+            cancel_at_period_end: true,
+            metadata: { workspaceId: wsId },
+            items: {
+              data: [{ price: { id: V23_PRICES.Growth }, current_period_start: itemStart, current_period_end: itemEnd }],
+            },
+          },
+        },
+      });
+      assert.equal(newerWebhook.action, 'processed');
+
+      // Re-running verifyCheckoutSession must PRESERVE real `lastEventCreated = nowSec + 50`
+      const verifiedAgain = await svc.verifyCheckoutSession(wsId, 'cs_v23_b4');
+      assert.equal(verifiedAgain.subscription.lastEventCreated, nowSec + 50);
+
+      // An older out-of-order event (`nowSec + 10 < nowSec + 50`) must STILL be rejected as stale!
+      const staleWebhook = await sendV23Event(svc, {
+        id: 'evt_v23_b4_stale',
+        type: 'customer.subscription.updated',
+        created: nowSec + 10,
+        data: {
+          object: {
+            id: 'sub_v23_b4',
+            customer: 'cus_v23_b4',
+            status: 'active',
+            cancel_at_period_end: false,
+            metadata: { workspaceId: wsId },
+            items: {
+              data: [{ price: { id: V23_PRICES.Enterprise }, current_period_start: itemStart, current_period_end: itemEnd }],
+            },
+          },
+        },
+      });
+      assert.equal(staleWebhook.action, 'ignored');
+      assert.equal((await localRepo.getSubscriptionByWorkspace(wsId))?.tier, 'Growth');
+    });
+  });
 });
-
-
-

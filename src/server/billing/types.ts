@@ -143,6 +143,9 @@ export interface IBillingProvider {
   getWebhookSecret?(): string;
   retrieveCheckoutSession?(sessionId: string): Promise<any>;
   retrieveSubscription?(subscriptionId: string): Promise<any>;
+  listInvoicePaymentsByPaymentIntent?(paymentIntentId: string): Promise<any[]>;
+  retrieveInvoice?(invoiceId: string): Promise<any | null>;
+  retrievePaymentIntent?(paymentIntentId: string): Promise<any | null>;
   getPlanPriceMap?(): Record<string, string> | undefined;
 }
 

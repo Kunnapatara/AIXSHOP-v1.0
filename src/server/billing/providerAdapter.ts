@@ -11,6 +11,8 @@ import {
   PlanTier 
 } from './types';
 
+export const STRIPE_API_VERSION = '2026-09-30.endive';
+
 const STRIPE_PRICE_ID_REGEX = /^price_[A-Za-z0-9_]{8,}$/;
 const STRIPE_PRICE_PLACEHOLDER_RE =
   /(placeholder|your_price|replace_me|changeme|my_stripe_price|example|sample|todo|^price_(?:test_)?x+$|^price_0+$|<|>)/i;
@@ -182,7 +184,9 @@ export async function verifyStripeConfiguredPrices(
 
   const client =
     stripeClient ||
-    (process.env.STRIPE_SECRET_KEY?.trim() ? new Stripe(process.env.STRIPE_SECRET_KEY.trim()) : null);
+    (process.env.STRIPE_SECRET_KEY?.trim()
+      ? new Stripe(process.env.STRIPE_SECRET_KEY.trim(), { apiVersion: STRIPE_API_VERSION })
+      : null);
   if (!client || typeof client.prices?.retrieve !== 'function') {
     return {
       verified: false,
@@ -325,7 +329,7 @@ export class StripeBillingProvider implements IBillingProvider {
     if (stripeClient) {
       this.stripe = stripeClient;
     } else if (this.apiKey) {
-      this.stripe = new Stripe(this.apiKey);
+      this.stripe = new Stripe(this.apiKey, { apiVersion: STRIPE_API_VERSION });
     } else {
       // Lazy placeholder client until valid API key is configured or injected
       this.stripe = (null as any);
@@ -354,6 +358,32 @@ export class StripeBillingProvider implements IBillingProvider {
   async retrieveSubscription(subscriptionId: string): Promise<Stripe.Subscription | null> {
     if (!this.stripe || !subscriptionId) return null;
     return await this.stripe.subscriptions.retrieve(subscriptionId);
+  }
+
+  async listInvoicePaymentsByPaymentIntent(paymentIntentId: string): Promise<Stripe.InvoicePayment[]> {
+    if (!this.stripe || !paymentIntentId) return [];
+    if (typeof this.stripe.invoicePayments?.list !== 'function') return [];
+    const res = await this.stripe.invoicePayments.list({
+      payment: {
+        type: 'payment_intent',
+        payment_intent: paymentIntentId,
+      },
+      expand: ['data.invoice'],
+      limit: 10,
+    });
+    return Array.isArray(res?.data) ? res.data : [];
+  }
+
+  async retrieveInvoice(invoiceId: string): Promise<Stripe.Invoice | null> {
+    if (!this.stripe || !invoiceId) return null;
+    if (typeof this.stripe.invoices?.retrieve !== 'function') return null;
+    return await this.stripe.invoices.retrieve(invoiceId);
+  }
+
+  async retrievePaymentIntent(paymentIntentId: string): Promise<Stripe.PaymentIntent | null> {
+    if (!this.stripe || !paymentIntentId) return null;
+    if (typeof this.stripe.paymentIntents?.retrieve !== 'function') return null;
+    return await this.stripe.paymentIntents.retrieve(paymentIntentId);
   }
 
   async createCheckoutSession(options: CheckoutSessionOptions): Promise<CheckoutSessionResult> {
@@ -625,9 +655,15 @@ export class SandboxBillingProvider implements IBillingProvider {
       subscription: {
         id: record.subscriptionId,
         status: 'active',
-        current_period_start: nowSec,
-        current_period_end: nowSec + 30 * 24 * 60 * 60,
         cancel_at_period_end: false,
+        items: {
+          data: [
+            {
+              current_period_start: nowSec,
+              current_period_end: nowSec + 30 * 24 * 60 * 60,
+            },
+          ],
+        },
       },
       metadata: {
         workspaceId: record.workspaceId,
