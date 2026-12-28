@@ -27,6 +27,7 @@ import {
 import { executeShopifyWriteBack, ShopifyWriteBackError } from '../shopify/writeBackService';
 import { ShopifyComplianceTopic, ShopifyPublicStatus } from '../shopify/types';
 import { resolveWorkspacePlanEntitlement } from '../services/entitlementService';
+import { redactMonitoringText } from '../services/monitoringService';
 import { getTrustedBaseUrl, resolveTrustedRedirectUrl } from '../config/productionConfig';
 
 export function createShopifyRoutes(repo: DatabaseRepository): Router {
@@ -526,12 +527,12 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
   // 6. POST /api/shopify/webhooks — Verified webhook receiver
   router.post('/webhooks', async (req, res) => {
     try {
-      const rawBody = (req as any).rawBody || req.body;
-      if (!rawBody) {
+      const candidateBody = (req as any).rawBody !== undefined ? (req as any).rawBody : req.body;
+      if (!Buffer.isBuffer(candidateBody) && typeof candidateBody !== 'string') {
         return res.status(400).json({ error: 'Missing raw request body for webhook HMAC verification' });
       }
 
-      const result = await processShopifyWebhook(repo, rawBody, req.headers);
+      const result = await processShopifyWebhook(repo, candidateBody, req.headers);
       if (result.outcome === 'CURRENTLY_PROCESSING' || result.inProgress) {
         return res.status(202).json({
           success: false,
@@ -545,14 +546,15 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
         ...result,
       });
     } catch (err: any) {
-      console.error('[AIXSHOP Shopify Webhook] Webhook processing error:', err.message);
+      const safeErrMsg = redactMonitoringText(err?.message || err || 'Webhook processing failed');
+      console.error('[AIXSHOP Shopify Webhook] Webhook processing error:', safeErrMsg);
       const status =
         typeof err.statusCode === 'number'
           ? err.statusCode
           : err.message?.includes('HMAC')
           ? 401
           : 500;
-      return res.status(status).json({ error: err.message || 'Webhook processing failed' });
+      return res.status(status).json({ error: safeErrMsg });
     }
   });
 
@@ -566,25 +568,26 @@ export function createShopifyRoutes(repo: DatabaseRepository): Router {
   for (const routeCfg of complianceRoutes) {
     router.post(routeCfg.path, async (req, res) => {
       try {
-        const rawBody = (req as any).rawBody || req.body;
-        if (!rawBody) {
+        const candidateBody = (req as any).rawBody !== undefined ? (req as any).rawBody : req.body;
+        if (!Buffer.isBuffer(candidateBody) && typeof candidateBody !== 'string') {
           return res.status(400).json({ error: 'Missing raw request body for compliance webhook HMAC verification' });
         }
 
-        const result = await processShopifyComplianceWebhook(repo, rawBody, req.headers, routeCfg.topic);
+        const result = await processShopifyComplianceWebhook(repo, candidateBody, req.headers, routeCfg.topic);
         return res.status(200).json({
           success: true,
           ...result,
         });
       } catch (err: any) {
-        console.error(`[AIXSHOP Shopify Compliance Webhook ${routeCfg.topic}] Error:`, err.message);
+        const safeErrMsg = redactMonitoringText(err?.message || err || 'Compliance webhook processing failed');
+        console.error(`[AIXSHOP Shopify Compliance Webhook ${routeCfg.topic}] Error:`, safeErrMsg);
         const status =
           typeof err.statusCode === 'number'
             ? err.statusCode
             : err.message?.includes('HMAC')
             ? 401
             : 500;
-        return res.status(status).json({ error: err.message || 'Compliance webhook processing failed' });
+        return res.status(status).json({ error: safeErrMsg });
       }
     });
   }

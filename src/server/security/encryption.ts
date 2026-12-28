@@ -129,7 +129,20 @@ export function verifyShopifyWebhookHmac(
   secret: string,
   expectedBase64Hmac: string
 ): boolean {
-  if (!rawBody || !secret || !expectedBase64Hmac) return false;
+  if (
+    (!Buffer.isBuffer(rawBody) && typeof rawBody !== 'string') ||
+    typeof secret !== 'string' ||
+    !secret ||
+    typeof expectedBase64Hmac !== 'string' ||
+    !expectedBase64Hmac
+  ) {
+    return false;
+  }
+
+  // Reject whitespace-padded or obviously non-base64 signatures before HMAC check
+  if (expectedBase64Hmac !== expectedBase64Hmac.trim() || !/^[A-Za-z0-9+/]+=*$/.test(expectedBase64Hmac)) {
+    return false;
+  }
 
   try {
     const computed = crypto.createHmac('sha256', secret).update(rawBody).digest('base64');

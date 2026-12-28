@@ -503,6 +503,7 @@ mkdir -p "$OUT_DIR"
 STAMP="$(date -u +%Y%m%d_%H%M%S)"
 DUMP_FILE="${OUT_DIR%/}/aixshop_backup_${STAMP}.dump"
 SHA_FILE="${DUMP_FILE}.sha256"
+MANIFEST_FILE="${DUMP_FILE}.manifest.json"
 
 echo "[AIXSHOP Backup] Starting pg_dump (custom compressed format) -> ${DUMP_FILE}"
 pg_dump \
@@ -512,14 +513,78 @@ pg_dump \
   --file="$DUMP_FILE" \
   "$SANITIZED_DATABASE_URL"
 
+if [ ! -s "$DUMP_FILE" ]; then
+  echo "[ERROR] Backup artifact is missing or empty after pg_dump." >&2
+  exit 1
+fi
+
+if command -v pg_restore >/dev/null 2>&1; then
+  echo "[AIXSHOP Backup] Verifying archive readability (pg_restore --list)..."
+  pg_restore --list "$DUMP_FILE" >/dev/null
+fi
+
 if command -v sha256sum >/dev/null 2>&1; then
   sha256sum "$DUMP_FILE" > "$SHA_FILE"
 elif command -v shasum >/dev/null 2>&1; then
   shasum -a 256 "$DUMP_FILE" > "$SHA_FILE"
 fi
 
+if command -v psql >/dev/null 2>&1; then
+  echo "[AIXSHOP Backup] Capturing source table-count manifest (zero secrets/PII) -> ${MANIFEST_FILE}"
+  psql "$SANITIZED_DATABASE_URL" -At -v ON_ERROR_STOP=1 <<'SQL' > "$MANIFEST_FILE"
+SELECT json_build_object(
+  'captured_at_utc', to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+  'migration_count', (SELECT COUNT(*) FROM schema_migrations),
+  'tables', json_build_object(
+    'users', (SELECT COUNT(*) FROM users),
+    'sessions', (SELECT COUNT(*) FROM sessions),
+    'email_verification_tokens', (SELECT COUNT(*) FROM email_verification_tokens),
+    'password_reset_tokens', (SELECT COUNT(*) FROM password_reset_tokens),
+    'workspaces', (SELECT COUNT(*) FROM workspaces),
+    'workspace_memberships', (SELECT COUNT(*) FROM workspace_memberships),
+    'stores', (SELECT COUNT(*) FROM stores),
+    'products', (SELECT COUNT(*) FROM products),
+    'variants', (SELECT COUNT(*) FROM variants),
+    'offers', (SELECT COUNT(*) FROM offers),
+    'evidence_documents', (SELECT COUNT(*) FROM evidence_documents),
+    'findings', (SELECT COUNT(*) FROM findings),
+    'action_items', (SELECT COUNT(*) FROM action_items),
+    'audit_runs', (SELECT COUNT(*) FROM audit_runs),
+    'audit_run_manifests', (SELECT COUNT(*) FROM audit_run_manifests),
+    'audit_run_products', (SELECT COUNT(*) FROM audit_run_products),
+    'audit_run_findings', (SELECT COUNT(*) FROM audit_run_findings),
+    'audit_run_evidence', (SELECT COUNT(*) FROM audit_run_evidence),
+    'subscriptions', (SELECT COUNT(*) FROM subscriptions),
+    'billing_events', (SELECT COUNT(*) FROM billing_events),
+    'billing_email_deliveries', (SELECT COUNT(*) FROM billing_email_deliveries),
+    'shopify_connections', (SELECT COUNT(*) FROM shopify_connections),
+    'shopify_sync_runs', (SELECT COUNT(*) FROM shopify_sync_runs),
+    'shopify_webhook_events', (SELECT COUNT(*) FROM shopify_webhook_events),
+    'shopify_writeback_operations', (SELECT COUNT(*) FROM shopify_writeback_operations),
+    'shopify_compliance_events', (SELECT COUNT(*) FROM shopify_compliance_events),
+    'product_provenance', (SELECT COUNT(*) FROM product_provenance),
+    'catalog_product_snapshots', (SELECT COUNT(*) FROM catalog_product_snapshots),
+    'catalog_change_events', (SELECT COUNT(*) FROM catalog_change_events),
+    'storefront_verification_runs', (SELECT COUNT(*) FROM storefront_verification_runs),
+    'protection_risk_issues', (SELECT COUNT(*) FROM protection_risk_issues),
+    'merchant_alerts', (SELECT COUNT(*) FROM merchant_alerts),
+    'alert_delivery_attempts', (SELECT COUNT(*) FROM alert_delivery_attempts),
+    'recovery_workflow_events', (SELECT COUNT(*) FROM recovery_workflow_events),
+    'workspace_business_profiles', (SELECT COUNT(*) FROM workspace_business_profiles),
+    'store_knowledge_profiles', (SELECT COUNT(*) FROM store_knowledge_profiles),
+    'product_intelligence_snapshots', (SELECT COUNT(*) FROM product_intelligence_snapshots),
+    'feed_platform_statuses', (SELECT COUNT(*) FROM feed_platform_statuses),
+    'domain_verification_challenges', (SELECT COUNT(*) FROM domain_verification_challenges)
+  )
+)::text;
+SQL
+fi
+
 echo "[AIXSHOP Backup] Completed successfully."
 echo "[AIXSHOP Backup] Artifact: ${DUMP_FILE}"
 if [ -f "$SHA_FILE" ]; then
   echo "[AIXSHOP Backup] SHA-256: $(cut -d ' ' -f1 "$SHA_FILE")"
+fi
+if [ -f "$MANIFEST_FILE" ]; then
+  echo "[AIXSHOP Backup] Manifest: ${MANIFEST_FILE}"
 fi

@@ -283,7 +283,7 @@ printf 'PGDMP_SYNTHETIC_ARCHIVE_FOR_HASH_TEST\\n' > "$FILE_ARG"
       });
       assert.notEqual(failRestore.status, 0);
 
-      // Case B: pg_restore succeeds, psql shim enforces the piped DO $$ migration 022 guard on simulated incomplete schema_migrations
+      // Case B: pg_restore succeeds, psql shim enforces the piped DO $$ migration 022/023/024 guard on simulated incomplete schema_migrations
       createExecutable(path.join(binDir, 'pg_restore'), '#!/usr/bin/env bash\nexit 0\n');
       const capturedSqlPath = path.join(tmpDir, 'captured_sql.sql');
       createExecutable(
@@ -291,12 +291,15 @@ printf 'PGDMP_SYNTHETIC_ARCHIVE_FOR_HASH_TEST\\n' > "$FILE_ARG"
         `#!/usr/bin/env bash
 set -euo pipefail
 SQL_INPUT="$(cat)"
-printf '%s' "$SQL_INPUT" > "${capturedSqlPath}"
+printf '%s\n' "$SQL_INPUT" >> "${capturedSqlPath}"
 if [ "\${SIMULATE_MISSING_022:-false}" = "true" ]; then
   if printf '%s' "$SQL_INPUT" | grep -q 'RAISE EXCEPTION'; then
-    echo "ERROR: Restore verification failed: expected >= 22 migrations including 022_ai_commerce_intelligence_and_domain_verification.sql" >&2
+    echo "ERROR: Restore verification failed: expected >= 24 migrations including 022_ai_commerce_intelligence_and_domain_verification.sql, 023, 024" >&2
     exit 3
   fi
+fi
+if printf '%s' "$SQL_INPUT" | grep -q 'json_build_object'; then
+  printf '{"migration_count":24,"tables":{"users":1,"workspaces":1,"protection_risk_issues":2}}\n'
 fi
 exit 0
 `
@@ -314,7 +317,14 @@ exit 0
       assert.equal(missingMig.status, 3);
       assert.match(missingMig.stderr, /022_ai_commerce_intelligence_and_domain_verification\.sql/);
 
-      // Case C: Scratch drill succeeds when all checks pass and verifies SQL contains DO $$ assertion
+      // Case C: Scratch drill succeeds when all checks pass and verifies SQL contains DO $$ assertion & parity check
+      fs.writeFileSync(
+        `${dumpPath}.manifest.json`,
+        JSON.stringify({
+          migration_count: 24,
+          tables: { users: 1, workspaces: 1, protection_risk_issues: 2 },
+        })
+      );
       const okRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
           PATH: `${binDir}:/usr/bin:/bin`,
@@ -325,10 +335,34 @@ exit 0
         encoding: 'utf8',
       });
       assert.equal(okRes.status, 0, okRes.stderr);
+      assert.match(okRes.stdout, /Source-vs-restored count parity: EXACT MATCH/);
       assert.match(okRes.stdout, /Scratch restore verification PASSED/);
       const sentSql = fs.readFileSync(capturedSqlPath, 'utf8');
-      assert.match(sentSql, /v_migration_count < 22 OR NOT v_has_latest/);
+      assert.match(sentSql, /v_migration_count < v_min_migrations OR NOT v_has_022 OR NOT v_has_023 OR NOT v_has_024/);
       assert.match(sentSql, /022_ai_commerce_intelligence_and_domain_verification\.sql/);
+      assert.match(sentSql, /023_commerce_protection_foundation\.sql/);
+      assert.match(sentSql, /024_protection_composite_fk_delete_semantics\.sql/);
+      assert.match(sentSql, /Orphan protection_risk_issues detected/);
+
+      // Case D: Manifest count mismatch fails non-zero
+      fs.writeFileSync(
+        `${dumpPath}.manifest.json`,
+        JSON.stringify({
+          migration_count: 24,
+          tables: { users: 1, workspaces: 1, protection_risk_issues: 99 },
+        })
+      );
+      const mismatchRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          CONFIRM_SCRATCH_RESTORE: 'true',
+          SCRATCH_DATABASE_URL: 'postgresql://u:p@localhost:5432/aixshop_scratch_test',
+          SIMULATE_MISSING_022: 'false',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(mismatchRes.status, 0);
+      assert.match(mismatchRes.stderr, /Restored table count mismatch/);
     });
 
     test('backup-postgres.sh passes sanitized URI without password to pg_dump, creates 0600 PGPASSFILE without PGPASSWORD, and deletes PGPASSFILE after success', () => {
@@ -413,13 +447,16 @@ printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nSCRAT
         path.join(binDir, 'psql'),
         `#!/usr/bin/env bash
 set -euo pipefail
-cat >/dev/null
+SQL_INPUT="$(cat)"
 MODE="$(stat -c '%a' "\${PGPASSFILE:-}" 2>/dev/null || stat -f '%Lp' "\${PGPASSFILE:-}")"
 PGPASS_CONTENT="$(cat "\${PGPASSFILE:-}")"
 ARGS_OUT=""
 for arg in "$@"; do ARGS_OUT+="\${arg}"$'\\n'; done
 printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nSCRATCH_SET=%s\\nDBURL_SET=%s\\nCONTENT:%s\\n' \\
   "$ARGS_OUT" "\${PGPASSFILE:-}" "$MODE" "\${PGPASSWORD+yes}" "\${SCRATCH_DATABASE_URL+yes}" "\${DATABASE_URL+yes}" "$PGPASS_CONTENT" > "${capturePsql}"
+if printf '%s' "$SQL_INPUT" | grep -q 'json_build_object'; then
+  printf '{"migration_count":24,"tables":{"users":0,"workspaces":0}}\n'
+fi
 `
       );
 

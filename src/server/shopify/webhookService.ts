@@ -635,6 +635,17 @@ function getHeaderCaseInsensitive(
   return '';
 }
 
+/**
+ * Resolves Shopify webhook delivery ID preferring the official X-Shopify-Webhook-Id header,
+ * while retaining X-Shopify-Delivery-Id as a backward-compatible fallback for legacy callers/tests.
+ */
+function getShopifyDeliveryId(headers: Record<string, string | string[] | undefined>): string {
+  return (
+    getHeaderCaseInsensitive(headers, 'X-Shopify-Webhook-Id').trim() ||
+    getHeaderCaseInsensitive(headers, 'X-Shopify-Delivery-Id').trim()
+  );
+}
+
 async function notifyAppUninstalled(
   repo: DatabaseRepository,
   workspaceId: string,
@@ -994,7 +1005,13 @@ export async function processShopifyComplianceWebhook(
   const hmacHeader = getHeaderCaseInsensitive(headers, 'X-Shopify-Hmac-Sha256');
   const rawTopic = (topicOverride || getHeaderCaseInsensitive(headers, 'X-Shopify-Topic')).trim().toLowerCase();
   const headerShop = getHeaderCaseInsensitive(headers, 'X-Shopify-Shop-Domain');
-  const deliveryId = getHeaderCaseInsensitive(headers, 'X-Shopify-Delivery-Id') || null;
+  const deliveryId = getShopifyDeliveryId(headers) || null;
+
+  if (!Buffer.isBuffer(rawBody) && typeof rawBody !== 'string') {
+    const err: any = new Error('[AIXSHOP Compliance Webhook] Invalid raw request body type for HMAC verification.');
+    err.statusCode = 400;
+    throw err;
+  }
 
   if (!hmacHeader) {
     const err: any = new Error('[AIXSHOP Compliance Webhook] Missing X-Shopify-Hmac-Sha256 header.');
@@ -1036,7 +1053,15 @@ export async function processShopifyComplianceWebhook(
     throw err;
   }
 
-  const shop = normalizeShopDomain(headerShop || String(payload.shop_domain || ''));
+  const normalizedHeaderShop = headerShop ? normalizeShopDomain(headerShop) : '';
+  const normalizedPayloadShop = payload.shop_domain ? normalizeShopDomain(String(payload.shop_domain)) : '';
+  if (normalizedHeaderShop && normalizedPayloadShop && normalizedHeaderShop !== normalizedPayloadShop) {
+    const err: any = new Error('[AIXSHOP Compliance Webhook] Shop domain header does not match payload shop_domain.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const shop = normalizedHeaderShop || normalizedPayloadShop;
   if (!shop) {
     const err: any = new Error('[AIXSHOP Compliance Webhook] Missing valid shop domain in header or payload.');
     err.statusCode = 400;
@@ -1146,17 +1171,17 @@ export async function processShopifyWebhook(
   headers: Record<string, string | string[] | undefined>
 ): Promise<WebhookProcessResult> {
   const hmacHeader = getHeaderCaseInsensitive(headers, 'X-Shopify-Hmac-Sha256');
-  const topic = getHeaderCaseInsensitive(headers, 'X-Shopify-Topic');
+  const topic = getHeaderCaseInsensitive(headers, 'X-Shopify-Topic').trim();
   const rawShop = getHeaderCaseInsensitive(headers, 'X-Shopify-Shop-Domain');
-  const deliveryId = getHeaderCaseInsensitive(headers, 'X-Shopify-Delivery-Id');
+  const deliveryId = getShopifyDeliveryId(headers);
 
   // Delegate mandatory GDPR compliance topics before connection lookup so shop/redact succeeds even post-uninstall
-  if (COMPLIANCE_TOPICS.has(topic.trim().toLowerCase())) {
+  if (COMPLIANCE_TOPICS.has(topic.toLowerCase())) {
     const complianceRes = await processShopifyComplianceWebhook(
       repo,
       rawBody,
       headers,
-      topic.trim().toLowerCase() as ShopifyComplianceTopic
+      topic.toLowerCase() as ShopifyComplianceTopic
     );
     return {
       processed: complianceRes.processed,
@@ -1169,22 +1194,46 @@ export async function processShopifyWebhook(
     };
   }
 
+  if (!Buffer.isBuffer(rawBody) && typeof rawBody !== 'string') {
+    const err: any = new Error('[AIXSHOP Webhook Error] Invalid raw request body type for HMAC verification.');
+    err.statusCode = 400;
+    throw err;
+  }
+
   if (!hmacHeader) {
-    throw new Error('[AIXSHOP Webhook Error] Missing X-Shopify-Hmac-Sha256 header.');
+    const err: any = new Error('[AIXSHOP Webhook Error] Missing X-Shopify-Hmac-Sha256 header.');
+    err.statusCode = 401;
+    throw err;
   }
 
   const { apiSecret } = getShopifyOAuthEnv();
   if (!apiSecret) {
-    throw new Error('[AIXSHOP Webhook Error] SHOPIFY_API_SECRET is not configured on server.');
+    const err: any = new Error('[AIXSHOP Webhook Error] SHOPIFY_API_SECRET is not configured on server.');
+    err.statusCode = 500;
+    throw err;
   }
 
   // 1. Verify HMAC against exact raw request body
   const isValidHmac = verifyShopifyWebhookHmac(rawBody, apiSecret, hmacHeader);
   if (!isValidHmac) {
-    throw new Error('[AIXSHOP Webhook Error] Invalid webhook HMAC signature. Unauthorized webhook delivery.');
+    const err: any = new Error('[AIXSHOP Webhook Error] Invalid webhook HMAC signature. Unauthorized webhook delivery.');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  if (!topic) {
+    const err: any = new Error('[AIXSHOP Webhook Error] Missing X-Shopify-Topic header.');
+    err.statusCode = 400;
+    throw err;
   }
 
   const shop = normalizeShopDomain(rawShop);
+  if (!shop) {
+    const err: any = new Error('[AIXSHOP Webhook Error] Missing or invalid X-Shopify-Shop-Domain header.');
+    err.statusCode = 400;
+    throw err;
+  }
+
   const connection = await repo.getShopifyConnectionByShop(shop);
   if (!connection) {
     return {
@@ -1203,8 +1252,13 @@ export async function processShopifyWebhook(
   let payload: any;
   try {
     payload = JSON.parse(bodyStr);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Webhook payload must be a JSON object.');
+    }
   } catch (err: any) {
-    throw new Error(`[AIXSHOP Webhook Error] Failed to parse JSON payload: ${err.message}`);
+    const parseErr: any = new Error(`[AIXSHOP Webhook Error] Failed to parse JSON payload: ${err.message}`);
+    parseErr.statusCode = 400;
+    throw parseErr;
   }
 
   const deterministicDigest = crypto

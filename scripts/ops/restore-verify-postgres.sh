@@ -9,10 +9,14 @@ set -euo pipefail
 
 DUMP_FILE="${1:-}"
 TEMP_PGPASSFILE=""
+RESTORED_MANIFEST_FILE=""
 
 cleanup_pgpass() {
   if [ -n "${TEMP_PGPASSFILE:-}" ] && [ -e "$TEMP_PGPASSFILE" ]; then
     rm -f "$TEMP_PGPASSFILE"
+  fi
+  if [ -n "${RESTORED_MANIFEST_FILE:-}" ] && [ -e "$RESTORED_MANIFEST_FILE" ]; then
+    rm -f "$RESTORED_MANIFEST_FILE"
   fi
 }
 
@@ -534,6 +538,11 @@ if [ -f "$SHA_FILE" ]; then
   fi
 fi
 
+if [ ! -s "$DUMP_FILE" ]; then
+  echo "[ERROR] Backup artifact is empty: ${DUMP_FILE}" >&2
+  exit 1
+fi
+
 prepare_pgpass_from_uri "$SCRATCH_DATABASE_URL"
 SANITIZED_SCRATCH_URL="$SANITIZED_URI"
 if [ -n "$CREATED_PGPASSFILE" ]; then
@@ -542,6 +551,10 @@ if [ -n "$CREATED_PGPASSFILE" ]; then
 fi
 unset SCRATCH_DATABASE_URL DATABASE_URL
 
+echo "[AIXSHOP Restore Verify] Validating archive table of contents (pg_restore --list)..."
+pg_restore --list "$DUMP_FILE" >/dev/null
+
+RESTORE_START_EPOCH="$(date +%s)"
 echo "[AIXSHOP Restore Verify] Restoring dump into isolated scratch database..."
 pg_restore \
   --clean \
@@ -551,37 +564,183 @@ pg_restore \
   --exit-on-error \
   --dbname="$SANITIZED_SCRATCH_URL" \
   "$DUMP_FILE"
+RESTORE_END_EPOCH="$(date +%s)"
+RESTORE_DURATION_S=$(( RESTORE_END_EPOCH - RESTORE_START_EPOCH ))
 
-echo "[AIXSHOP Restore Verify] Checking schema_migrations and core table integrity..."
-psql "$SANITIZED_SCRATCH_URL" -v ON_ERROR_STOP=1 <<'SQL'
+EXPECTED_MIN_MIGRATIONS=24
+if [ -d "src/server/db/migrations" ]; then
+  DIR_MIG_COUNT="$(find src/server/db/migrations -maxdepth 1 -type f -name '[0-9][0-9][0-9]_*.sql' | wc -l | tr -d ' ')"
+  if [ "$DIR_MIG_COUNT" -gt "$EXPECTED_MIN_MIGRATIONS" ]; then
+    EXPECTED_MIN_MIGRATIONS="$DIR_MIG_COUNT"
+  fi
+fi
+
+RESTORED_MANIFEST_FILE="$(mktemp "${TMPDIR:-/tmp}/aixshop_restored_manifest.XXXXXX.json")"
+echo "[AIXSHOP Restore Verify] Checking schema_migrations, orphan/FK/tenant integrity, and core tables..."
+psql "$SANITIZED_SCRATCH_URL" -v ON_ERROR_STOP=1 -v "min_migrations=${EXPECTED_MIN_MIGRATIONS}" <<'SQL'
+SELECT set_config('aixshop.min_migrations', :'min_migrations', false);
 DO $$
 DECLARE
+  v_min_migrations INTEGER := COALESCE(NULLIF(current_setting('aixshop.min_migrations', true), '')::integer, 24);
   v_migration_count INTEGER;
-  v_has_latest BOOLEAN;
+  v_has_022 BOOLEAN;
+  v_has_023 BOOLEAN;
+  v_has_024 BOOLEAN;
+  v_orphans INTEGER;
 BEGIN
-  SELECT COUNT(*) INTO v_migration_count FROM schema_migrations;
-  SELECT EXISTS (
-    SELECT 1 FROM schema_migrations WHERE id = '022_ai_commerce_intelligence_and_domain_verification.sql'
-  ) INTO v_has_latest;
-
-  IF v_migration_count < 22 OR NOT v_has_latest THEN
-    RAISE EXCEPTION 'Restore verification failed: expected >= 22 migrations including 022_ai_commerce_intelligence_and_domain_verification.sql (found count=%, has_022=%).', v_migration_count, v_has_latest;
+  IF v_min_migrations IS NULL OR v_min_migrations < 24 THEN
+    v_min_migrations := 24;
   END IF;
+
+  SELECT COUNT(*) INTO v_migration_count FROM schema_migrations;
+  SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE id = '022_ai_commerce_intelligence_and_domain_verification.sql') INTO v_has_022;
+  SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE id = '023_commerce_protection_foundation.sql') INTO v_has_023;
+  SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE id = '024_protection_composite_fk_delete_semantics.sql') INTO v_has_024;
+
+  IF v_migration_count < v_min_migrations OR NOT v_has_022 OR NOT v_has_023 OR NOT v_has_024 THEN
+    RAISE EXCEPTION 'Restore verification failed: expected >= % migrations including 022, 023, 024 (found count=%, 022=%, 023=%, 024=%).',
+      v_min_migrations, v_migration_count, v_has_022, v_has_023, v_has_024;
+  END IF;
+
+  -- Tenant & relational orphan integrity checks
+  SELECT COUNT(*) INTO v_orphans FROM workspace_memberships m
+  WHERE NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = m.workspace_id)
+     OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = m.user_id);
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Orphan workspace_memberships detected: %', v_orphans; END IF;
+
+  SELECT COUNT(*) INTO v_orphans FROM stores s
+  WHERE NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = s.workspace_id);
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Orphan stores detected: %', v_orphans; END IF;
+
+  SELECT COUNT(*) INTO v_orphans FROM products p
+  WHERE NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = p.workspace_id);
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Orphan products detected: %', v_orphans; END IF;
+
+  SELECT COUNT(*) INTO v_orphans FROM shopify_connections sc
+  WHERE NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = sc.workspace_id);
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Orphan shopify_connections detected: %', v_orphans; END IF;
+
+  SELECT COUNT(*) INTO v_orphans FROM audit_runs ar
+  WHERE NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ar.workspace_id);
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Orphan audit_runs detected: %', v_orphans; END IF;
+
+  SELECT COUNT(*) INTO v_orphans FROM protection_risk_issues ri
+  WHERE NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ri.workspace_id);
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Orphan protection_risk_issues detected: %', v_orphans; END IF;
+
+  SELECT COUNT(*) INTO v_orphans FROM subscriptions sub
+  WHERE NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = sub.workspace_id);
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Orphan subscriptions detected: %', v_orphans; END IF;
+
+  -- Unique tenant-cardinality sanity checks
+  SELECT COUNT(*) INTO v_orphans FROM (
+    SELECT workspace_id FROM stores GROUP BY workspace_id HAVING COUNT(*) > 1
+  ) dup_stores;
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Duplicate stores per workspace detected: %', v_orphans; END IF;
+
+  SELECT COUNT(*) INTO v_orphans FROM (
+    SELECT workspace_id FROM subscriptions GROUP BY workspace_id HAVING COUNT(*) > 1
+  ) dup_subs;
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Duplicate subscriptions per workspace detected: %', v_orphans; END IF;
+
+  -- Webhook & billing event processing-state sanity checks
+  SELECT COUNT(*) INTO v_orphans FROM billing_events
+  WHERE status NOT IN ('processing', 'processed', 'failed', 'ignored', 'permanently_failed');
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Invalid billing_events status values detected: %', v_orphans; END IF;
+
+  SELECT COUNT(*) INTO v_orphans FROM shopify_webhook_events
+  WHERE status NOT IN ('processing', 'processed', 'failed', 'ignored', 'permanently_failed');
+  IF v_orphans > 0 THEN RAISE EXCEPTION 'Invalid shopify_webhook_events status values detected: %', v_orphans; END IF;
 END $$;
-SELECT COUNT(*) AS migration_count FROM schema_migrations;
-SELECT id FROM schema_migrations WHERE id = '022_ai_commerce_intelligence_and_domain_verification.sql';
-SELECT
-  (SELECT COUNT(*) FROM workspaces) AS workspaces_count,
-  (SELECT COUNT(*) FROM stores) AS stores_count,
-  (SELECT COUNT(*) FROM subscriptions) AS subscriptions_count,
-  (SELECT COUNT(*) FROM billing_email_deliveries) AS billing_email_deliveries_count,
-  (SELECT COUNT(*) FROM email_verification_tokens) AS email_verification_tokens_count,
-  (SELECT COUNT(*) FROM shopify_compliance_events) AS shopify_compliance_events_count,
-  (SELECT COUNT(*) FROM shopify_connections) AS shopify_connections_count,
-  (SELECT COUNT(*) FROM domain_verification_challenges) AS domain_verification_challenges_count,
-  (SELECT COUNT(*) FROM store_knowledge_profiles) AS store_knowledge_profiles_count,
-  (SELECT COUNT(*) FROM product_intelligence_snapshots) AS product_intelligence_snapshots_count,
-  (SELECT COUNT(*) FROM feed_platform_statuses) AS feed_platform_statuses_count;
 SQL
 
+psql "$SANITIZED_SCRATCH_URL" -At -v ON_ERROR_STOP=1 <<'SQL' > "$RESTORED_MANIFEST_FILE"
+SELECT json_build_object(
+  'migration_count', (SELECT COUNT(*) FROM schema_migrations),
+  'tables', json_build_object(
+    'users', (SELECT COUNT(*) FROM users),
+    'sessions', (SELECT COUNT(*) FROM sessions),
+    'email_verification_tokens', (SELECT COUNT(*) FROM email_verification_tokens),
+    'password_reset_tokens', (SELECT COUNT(*) FROM password_reset_tokens),
+    'workspaces', (SELECT COUNT(*) FROM workspaces),
+    'workspace_memberships', (SELECT COUNT(*) FROM workspace_memberships),
+    'stores', (SELECT COUNT(*) FROM stores),
+    'products', (SELECT COUNT(*) FROM products),
+    'variants', (SELECT COUNT(*) FROM variants),
+    'offers', (SELECT COUNT(*) FROM offers),
+    'evidence_documents', (SELECT COUNT(*) FROM evidence_documents),
+    'findings', (SELECT COUNT(*) FROM findings),
+    'action_items', (SELECT COUNT(*) FROM action_items),
+    'audit_runs', (SELECT COUNT(*) FROM audit_runs),
+    'audit_run_manifests', (SELECT COUNT(*) FROM audit_run_manifests),
+    'audit_run_products', (SELECT COUNT(*) FROM audit_run_products),
+    'audit_run_findings', (SELECT COUNT(*) FROM audit_run_findings),
+    'audit_run_evidence', (SELECT COUNT(*) FROM audit_run_evidence),
+    'subscriptions', (SELECT COUNT(*) FROM subscriptions),
+    'billing_events', (SELECT COUNT(*) FROM billing_events),
+    'billing_email_deliveries', (SELECT COUNT(*) FROM billing_email_deliveries),
+    'shopify_connections', (SELECT COUNT(*) FROM shopify_connections),
+    'shopify_sync_runs', (SELECT COUNT(*) FROM shopify_sync_runs),
+    'shopify_webhook_events', (SELECT COUNT(*) FROM shopify_webhook_events),
+    'shopify_writeback_operations', (SELECT COUNT(*) FROM shopify_writeback_operations),
+    'shopify_compliance_events', (SELECT COUNT(*) FROM shopify_compliance_events),
+    'product_provenance', (SELECT COUNT(*) FROM product_provenance),
+    'catalog_product_snapshots', (SELECT COUNT(*) FROM catalog_product_snapshots),
+    'catalog_change_events', (SELECT COUNT(*) FROM catalog_change_events),
+    'storefront_verification_runs', (SELECT COUNT(*) FROM storefront_verification_runs),
+    'protection_risk_issues', (SELECT COUNT(*) FROM protection_risk_issues),
+    'merchant_alerts', (SELECT COUNT(*) FROM merchant_alerts),
+    'alert_delivery_attempts', (SELECT COUNT(*) FROM alert_delivery_attempts),
+    'recovery_workflow_events', (SELECT COUNT(*) FROM recovery_workflow_events),
+    'workspace_business_profiles', (SELECT COUNT(*) FROM workspace_business_profiles),
+    'store_knowledge_profiles', (SELECT COUNT(*) FROM store_knowledge_profiles),
+    'product_intelligence_snapshots', (SELECT COUNT(*) FROM product_intelligence_snapshots),
+    'feed_platform_statuses', (SELECT COUNT(*) FROM feed_platform_statuses),
+    'domain_verification_challenges', (SELECT COUNT(*) FROM domain_verification_challenges)
+  )
+)::text;
+SQL
+
+SOURCE_MANIFEST_FILE="${DUMP_FILE}.manifest.json"
+if command -v node >/dev/null 2>&1; then
+  node - "$RESTORED_MANIFEST_FILE" "$SOURCE_MANIFEST_FILE" <<'NODE'
+const fs = require('node:fs');
+const rawRestored = fs.readFileSync(process.argv[2], 'utf8').trim();
+if (!rawRestored) {
+  console.error('[ERROR] Restored table-count manifest output was empty.');
+  process.exit(1);
+}
+const restored = JSON.parse(rawRestored);
+const sourcePath = process.argv[3];
+console.log(`[AIXSHOP Restore Verify] Restored migration count: ${restored.migration_count}`);
+if (fs.existsSync(sourcePath)) {
+  const source = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+  let mismatches = 0;
+  console.log('table | source | restored | diff');
+  for (const [tbl, rCount] of Object.entries(restored.tables)) {
+    const sCount = source.tables?.[tbl];
+    const diff = typeof sCount === 'number' ? rCount - sCount : 'N/A';
+    if (typeof diff === 'number' && diff !== 0) mismatches++;
+    console.log(`${tbl} | ${sCount ?? 'N/A'} | ${rCount} | ${diff}`);
+  }
+  if (restored.migration_count !== source.migration_count) {
+    console.error(`[ERROR] Migration count mismatch: source=${source.migration_count}, restored=${restored.migration_count}`);
+    process.exit(1);
+  }
+  if (mismatches > 0) {
+    console.error(`[ERROR] Restored table count mismatch detected across ${mismatches} table(s).`);
+    process.exit(1);
+  }
+  console.log('[AIXSHOP Restore Verify] Source-vs-restored count parity: EXACT MATCH.');
+} else {
+  console.log('[AIXSHOP Restore Verify] No companion .manifest.json found; printing restored counts only.');
+  for (const [tbl, rCount] of Object.entries(restored.tables)) {
+    console.log(`${tbl}: ${rCount}`);
+  }
+}
+NODE
+fi
+rm -f "$RESTORED_MANIFEST_FILE"
+
+echo "[AIXSHOP Restore Verify] Restore duration: ${RESTORE_DURATION_S}s"
 echo "[AIXSHOP Restore Verify] Scratch restore verification PASSED."

@@ -2180,6 +2180,8 @@ export class MemoryRepository implements DatabaseRepository {
         conn.status = 'disconnected';
         conn.accessTokenEncrypted = '';
         conn.refreshTokenEncrypted = null;
+        conn.tokenExpiresAt = null;
+        conn.refreshTokenExpiresAt = null;
         conn.webhookSubscriptions = [];
         conn.webhookVerificationDetails = { redactedAt: nowIso, reason: 'shop/redact' };
         conn.webhookVerificationStatus = 'not_configured';

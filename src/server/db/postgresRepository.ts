@@ -4433,6 +4433,8 @@ export class PostgresRepository implements DatabaseRepository {
          SET status = 'disconnected',
              access_token_encrypted = '',
              refresh_token_encrypted = NULL,
+             token_expires_at = NULL,
+             refresh_token_expires_at = NULL,
              webhook_subscriptions_json = '[]'::jsonb,
              webhook_verification_status = 'not_configured',
              webhook_verification_details = $2::jsonb,
