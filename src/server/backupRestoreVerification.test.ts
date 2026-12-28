@@ -20,6 +20,204 @@ function createExecutable(filePath: string, content: string): void {
   fs.chmodSync(filePath, 0o755);
 }
 
+const MANIFEST_TABLES = [
+  'users',
+  'sessions',
+  'email_verification_tokens',
+  'password_reset_tokens',
+  'workspaces',
+  'workspace_memberships',
+  'stores',
+  'products',
+  'variants',
+  'offers',
+  'evidence_documents',
+  'findings',
+  'action_items',
+  'audit_runs',
+  'audit_run_manifests',
+  'audit_run_products',
+  'audit_run_findings',
+  'audit_run_evidence',
+  'subscriptions',
+  'billing_events',
+  'billing_email_deliveries',
+  'shopify_connections',
+  'shopify_sync_runs',
+  'shopify_webhook_events',
+  'shopify_writeback_operations',
+  'shopify_compliance_events',
+  'product_provenance',
+  'catalog_product_snapshots',
+  'catalog_change_events',
+  'storefront_verification_runs',
+  'protection_risk_issues',
+  'merchant_alerts',
+  'alert_delivery_attempts',
+  'recovery_workflow_events',
+  'workspace_business_profiles',
+  'store_knowledge_profiles',
+  'product_intelligence_snapshots',
+  'feed_platform_statuses',
+  'domain_verification_challenges',
+] as const;
+
+function buildManifestJson(
+  overrides: Record<string, number> = {},
+  migrationCount = 24
+): string {
+  const tables: Record<string, number> = {};
+  for (const tbl of MANIFEST_TABLES) {
+    tables[tbl] = overrides[tbl] ?? 0;
+  }
+  return JSON.stringify({
+    captured_at_utc: '2026-12-28T00:00:00Z',
+    migration_count: migrationCount,
+    tables,
+  });
+}
+
+function createPgRestoreShim(
+  binDir: string,
+  options: {
+    captureFile?: string;
+    logCallsFile?: string;
+    failOnListCode?: number;
+    failOnRestoreCode?: number;
+    passfileMarker?: string;
+    requireMagic?: boolean;
+  } = {}
+): void {
+  const {
+    captureFile,
+    logCallsFile,
+    failOnListCode,
+    failOnRestoreCode,
+    passfileMarker,
+    requireMagic = true,
+  } = options;
+  createExecutable(
+    path.join(binDir, 'pg_restore'),
+    `#!/usr/bin/env bash
+set -euo pipefail
+IS_LIST=0
+DUMP_ARG=""
+ARGS_OUT=""
+for arg in "$@"; do
+  ARGS_OUT+="\${arg}"$'\\n'
+  if [ "$arg" = "--list" ]; then
+    IS_LIST=1
+  elif [[ "$arg" != -* ]]; then
+    DUMP_ARG="$arg"
+  fi
+done
+if [ -n "${passfileMarker ?? ''}" ]; then
+  printf '%s' "\${PGPASSFILE:-}" > "${passfileMarker ?? ''}"
+fi
+if [ -n "${logCallsFile ?? ''}" ]; then
+  if [ "$IS_LIST" -eq 1 ]; then
+    printf 'list\\n' >> "${logCallsFile ?? ''}"
+  else
+    printf 'restore\\n' >> "${logCallsFile ?? ''}"
+  fi
+fi
+if [ "$IS_LIST" -eq 1 ]; then
+  if [ -n "${failOnListCode !== undefined ? String(failOnListCode) : ''}" ]; then
+    echo "pg_restore: error: input file does not appear to be a valid archive" >&2
+    exit ${failOnListCode ?? 1}
+  fi
+  if [ -z "$DUMP_ARG" ] || [ ! -s "$DUMP_ARG" ]; then
+    echo "pg_restore: error: input file does not exist or is empty" >&2
+    exit 1
+  fi
+  if [ "${requireMagic ? '1' : '0'}" = "1" ] && ! head -c 5 "$DUMP_ARG" | grep -q '^PGDMP$'; then
+    echo "pg_restore: error: input file does not appear to be a valid archive" >&2
+    exit 1
+  fi
+  printf '; Archive created for synthetic verification\\n; TOC Entries: 39\\n'
+  exit 0
+fi
+if [ -n "${captureFile ?? ''}" ]; then
+  MODE=""
+  PGPASS_CONTENT=""
+  if [ -n "\${PGPASSFILE:-}" ] && [ -f "\${PGPASSFILE:-}" ]; then
+    MODE="$(stat -c '%a' "\${PGPASSFILE}" 2>/dev/null || stat -f '%Lp' "\${PGPASSFILE}")"
+    PGPASS_CONTENT="$(cat "\${PGPASSFILE}")"
+  fi
+  printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nSCRATCH_SET=%s\\nDBURL_SET=%s\\nCONTENT:%s\\n' \\
+    "$ARGS_OUT" "\${PGPASSFILE:-}" "$MODE" "\${PGPASSWORD+yes}" "\${SCRATCH_DATABASE_URL+yes}" "\${DATABASE_URL+yes}" "$PGPASS_CONTENT" > "${captureFile ?? ''}"
+fi
+if [ -n "${failOnRestoreCode !== undefined ? String(failOnRestoreCode) : ''}" ]; then
+  echo "pg_restore: error: simulated restore failure" >&2
+  exit ${failOnRestoreCode ?? 1}
+fi
+exit 0
+`
+  );
+}
+
+function createPsqlShim(
+  binDir: string,
+  options: {
+    captureFile?: string;
+    capturedSqlPath?: string;
+    logCallsFile?: string;
+    manifestJson?: string;
+    passfileMarker?: string;
+    exitCode?: number;
+  } = {}
+): void {
+  const {
+    captureFile,
+    capturedSqlPath,
+    logCallsFile,
+    manifestJson = buildManifestJson(),
+    passfileMarker,
+    exitCode,
+  } = options;
+  createExecutable(
+    path.join(binDir, 'psql'),
+    `#!/usr/bin/env bash
+set -euo pipefail
+SQL_INPUT="$(cat)"
+if [ -n "${passfileMarker ?? ''}" ]; then
+  printf '%s' "\${PGPASSFILE:-}" > "${passfileMarker ?? ''}"
+fi
+if [ -n "${logCallsFile ?? ''}" ]; then
+  printf 'psql\\n' >> "${logCallsFile ?? ''}"
+fi
+if [ -n "${capturedSqlPath ?? ''}" ]; then
+  printf '%s\\n' "$SQL_INPUT" >> "${capturedSqlPath ?? ''}"
+fi
+if [ -n "${captureFile ?? ''}" ]; then
+  ARGS_OUT=""
+  for arg in "$@"; do ARGS_OUT+="\${arg}"$'\\n'; done
+  MODE=""
+  PGPASS_CONTENT=""
+  if [ -n "\${PGPASSFILE:-}" ] && [ -f "\${PGPASSFILE:-}" ]; then
+    MODE="$(stat -c '%a' "\${PGPASSFILE}" 2>/dev/null || stat -f '%Lp' "\${PGPASSFILE}")"
+    PGPASS_CONTENT="$(cat "\${PGPASSFILE}")"
+  fi
+  printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nSCRATCH_SET=%s\\nDBURL_SET=%s\\nCONTENT:%s\\n' \\
+    "$ARGS_OUT" "\${PGPASSFILE:-}" "$MODE" "\${PGPASSWORD+yes}" "\${SCRATCH_DATABASE_URL+yes}" "\${DATABASE_URL+yes}" "$PGPASS_CONTENT" > "${captureFile ?? ''}"
+fi
+if [ -n "${exitCode !== undefined ? String(exitCode) : ''}" ]; then
+  exit ${exitCode ?? 1}
+fi
+if [ "\${SIMULATE_MISSING_022:-false}" = "true" ]; then
+  if printf '%s' "$SQL_INPUT" | grep -q 'RAISE EXCEPTION'; then
+    echo "ERROR: Restore verification failed: expected >= 24 migrations including 022_ai_commerce_intelligence_and_domain_verification.sql, 023, 024" >&2
+    exit 3
+  fi
+fi
+if printf '%s' "$SQL_INPUT" | grep -q 'json_build_object'; then
+  printf '%s\\n' '${manifestJson.replace(/'/g, "'\\''")}'
+fi
+exit 0
+`
+  );
+}
+
 function createFakePool(handlers: {
   query: (sql: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number }>;
 }) {
@@ -97,6 +295,7 @@ describe('Domain C: Offline Backup, Scratch Restore & Migration Verification Har
     test('backup-postgres.sh creates custom .dump artifact and matching .sha256 sidecar using shim', () => {
       const binDir = path.join(tmpDir, 'bin');
       const outDir = path.join(tmpDir, 'backups');
+      const callLog = path.join(tmpDir, 'backup_calls.log');
       fs.mkdirSync(binDir);
       createExecutable(
         path.join(binDir, 'pg_dump'),
@@ -111,11 +310,17 @@ done
 printf 'PGDMP_SYNTHETIC_ARCHIVE_FOR_HASH_TEST\\n' > "$FILE_ARG"
 `
       );
+      createPgRestoreShim(binDir, { logCallsFile: callLog, requireMagic: true });
+      createPsqlShim(binDir, {
+        logCallsFile: callLog,
+        manifestJson: buildManifestJson({ users: 1, workspaces: 1 }),
+      });
 
+      const secret = 's3cr3tManifestLeakToken99';
       const res = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
         env: {
           PATH: `${binDir}:/usr/bin:/bin`,
-          DATABASE_URL: 'postgresql://user:pass@localhost:5432/aixshop_test',
+          DATABASE_URL: `postgresql://user:${secret}@localhost:5432/aixshop_test`,
         },
         encoding: 'utf8',
       });
@@ -124,10 +329,49 @@ printf 'PGDMP_SYNTHETIC_ARCHIVE_FOR_HASH_TEST\\n' > "$FILE_ARG"
       const files = fs.readdirSync(outDir);
       const dumpFile = files.find((f) => f.endsWith('.dump'));
       const shaFile = files.find((f) => f.endsWith('.dump.sha256'));
+      const manifestFile = files.find((f) => f.endsWith('.dump.manifest.json'));
       assert.ok(dumpFile, 'Expected .dump artifact to be created');
       assert.ok(shaFile, 'Expected .dump.sha256 checksum sidecar to be created');
+      assert.ok(manifestFile, 'Expected .dump.manifest.json sidecar to be created');
       const shaLine = fs.readFileSync(path.join(outDir, shaFile!), 'utf8');
       assert.match(shaLine, /^[a-f0-9]{64}\s+/);
+      const manifestText = fs.readFileSync(path.join(outDir, manifestFile!), 'utf8');
+      assert.equal(manifestText.includes(secret), false, 'Manifest must never contain credentials');
+      assert.equal(res.stdout.includes(secret), false, 'Stdout must never contain credentials');
+      assert.equal(res.stderr.includes(secret), false, 'Stderr must never contain credentials');
+      const parsedManifest = JSON.parse(manifestText);
+      assert.equal(parsedManifest.migration_count, 24);
+      assert.equal(Object.keys(parsedManifest.tables).length, MANIFEST_TABLES.length);
+      assert.deepEqual(
+        fs.readFileSync(callLog, 'utf8').trim().split('\n'),
+        ['list', 'psql'],
+        'backup-postgres.sh must run pg_restore --list and psql manifest capture when tools are present'
+      );
+
+      // Corrupt archive written by pg_dump must fail non-zero at pg_restore --list
+      const corruptOutDir = path.join(tmpDir, 'corrupt_backups');
+      createExecutable(
+        path.join(binDir, 'pg_dump'),
+        `#!/usr/bin/env bash
+set -euo pipefail
+FILE_ARG=""
+for arg in "$@"; do
+  case "$arg" in
+    --file=*) FILE_ARG="\${arg#--file=}" ;;
+  esac
+done
+printf 'NOT_A_REAL_PG_DUMP\\n' > "$FILE_ARG"
+`
+      );
+      const corruptRes = spawnSync('bash', [BACKUP_SCRIPT, corruptOutDir], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          DATABASE_URL: 'postgresql://user:pass@localhost:5432/aixshop_test',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(corruptRes.status, 0, 'backup-postgres.sh must fail when pg_restore --list rejects archive');
+      assert.match(corruptRes.stderr, /not appear to be a valid archive/);
     });
 
     test('restore-verify-postgres.sh enforces production safety refusals before invoking pg_restore/psql', () => {
@@ -261,17 +505,41 @@ printf 'PGDMP_SYNTHETIC_ARCHIVE_FOR_HASH_TEST\\n' > "$FILE_ARG"
       fs.mkdirSync(binDir);
 
       const dumpPath = path.join(tmpDir, 'valid.dump');
-      fs.writeFileSync(dumpPath, 'valid backup payload bytes');
+      fs.writeFileSync(dumpPath, 'PGDMP_VALID_SYNTHETIC_ARCHIVE');
       const shaOut = spawnSync('sha256sum', [dumpPath], { encoding: 'utf8' });
       assert.equal(shaOut.status, 0);
       fs.writeFileSync(`${dumpPath}.sha256`, shaOut.stdout);
 
-      // Case A: pg_restore fails
-      createExecutable(
-        path.join(binDir, 'pg_restore'),
-        '#!/usr/bin/env bash\necho "pg_restore error: corrupt archive" >&2\nexit 1\n'
-      );
-      createExecutable(path.join(binDir, 'psql'), '#!/usr/bin/env bash\nexit 0\n');
+      // Case A1: Corrupt archive is rejected by pg_restore --list before restore or psql
+      const corruptDumpPath = path.join(tmpDir, 'corrupt.dump');
+      fs.writeFileSync(corruptDumpPath, 'NOT_A_VALID_ARCHIVE');
+      const corruptSha = spawnSync('sha256sum', [corruptDumpPath], { encoding: 'utf8' });
+      fs.writeFileSync(`${corruptDumpPath}.sha256`, corruptSha.stdout);
+      const corruptCallLog = path.join(tmpDir, 'corrupt_calls.log');
+      createPgRestoreShim(binDir, { logCallsFile: corruptCallLog, requireMagic: true });
+      createPsqlShim(binDir, { logCallsFile: corruptCallLog });
+
+      const failList = spawnSync('bash', [RESTORE_SCRIPT, corruptDumpPath], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          CONFIRM_SCRATCH_RESTORE: 'true',
+          SCRATCH_DATABASE_URL: 'postgresql://u:p@localhost:5432/aixshop_scratch_test',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(failList.status, 0);
+      assert.match(failList.stderr, /not appear to be a valid archive/);
+      assert.equal(failList.stdout.includes('PASSED'), false);
+      assert.deepEqual(fs.readFileSync(corruptCallLog, 'utf8').trim().split('\n'), ['list']);
+
+      // Case A2: Valid archive passes --list, then pg_restore fails on restore invocation (psql must never run)
+      const restoreFailLog = path.join(tmpDir, 'restore_fail_calls.log');
+      createPgRestoreShim(binDir, {
+        logCallsFile: restoreFailLog,
+        failOnRestoreCode: 1,
+        requireMagic: true,
+      });
+      createPsqlShim(binDir, { logCallsFile: restoreFailLog });
 
       const failRestore = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
@@ -282,28 +550,15 @@ printf 'PGDMP_SYNTHETIC_ARCHIVE_FOR_HASH_TEST\\n' > "$FILE_ARG"
         encoding: 'utf8',
       });
       assert.notEqual(failRestore.status, 0);
+      assert.match(failRestore.stderr, /simulated restore failure/);
+      assert.equal(failRestore.stdout.includes('PASSED'), false);
+      assert.deepEqual(fs.readFileSync(restoreFailLog, 'utf8').trim().split('\n'), ['list', 'restore']);
 
       // Case B: pg_restore succeeds, psql shim enforces the piped DO $$ migration 022/023/024 guard on simulated incomplete schema_migrations
-      createExecutable(path.join(binDir, 'pg_restore'), '#!/usr/bin/env bash\nexit 0\n');
       const capturedSqlPath = path.join(tmpDir, 'captured_sql.sql');
-      createExecutable(
-        path.join(binDir, 'psql'),
-        `#!/usr/bin/env bash
-set -euo pipefail
-SQL_INPUT="$(cat)"
-printf '%s\n' "$SQL_INPUT" >> "${capturedSqlPath}"
-if [ "\${SIMULATE_MISSING_022:-false}" = "true" ]; then
-  if printf '%s' "$SQL_INPUT" | grep -q 'RAISE EXCEPTION'; then
-    echo "ERROR: Restore verification failed: expected >= 24 migrations including 022_ai_commerce_intelligence_and_domain_verification.sql, 023, 024" >&2
-    exit 3
-  fi
-fi
-if printf '%s' "$SQL_INPUT" | grep -q 'json_build_object'; then
-  printf '{"migration_count":24,"tables":{"users":1,"workspaces":1,"protection_risk_issues":2}}\n'
-fi
-exit 0
-`
-      );
+      const fullManifest = buildManifestJson({ users: 1, workspaces: 1, protection_risk_issues: 2 }, 24);
+      createPgRestoreShim(binDir, { requireMagic: true });
+      createPsqlShim(binDir, { capturedSqlPath, manifestJson: fullManifest });
 
       const missingMig = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
@@ -317,14 +572,8 @@ exit 0
       assert.equal(missingMig.status, 3);
       assert.match(missingMig.stderr, /022_ai_commerce_intelligence_and_domain_verification\.sql/);
 
-      // Case C: Scratch drill succeeds when all checks pass and verifies SQL contains DO $$ assertion & parity check
-      fs.writeFileSync(
-        `${dumpPath}.manifest.json`,
-        JSON.stringify({
-          migration_count: 24,
-          tables: { users: 1, workspaces: 1, protection_risk_issues: 2 },
-        })
-      );
+      // Case C: Scratch drill succeeds when all checks pass and verifies SQL contains DO $$ assertion & full 39-table parity check
+      fs.writeFileSync(`${dumpPath}.manifest.json`, fullManifest);
       const okRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
           PATH: `${binDir}:/usr/bin:/bin`,
@@ -347,10 +596,7 @@ exit 0
       // Case D: Manifest count mismatch fails non-zero
       fs.writeFileSync(
         `${dumpPath}.manifest.json`,
-        JSON.stringify({
-          migration_count: 24,
-          tables: { users: 1, workspaces: 1, protection_risk_issues: 99 },
-        })
+        buildManifestJson({ users: 1, workspaces: 1, protection_risk_issues: 99 }, 24)
       );
       const mismatchRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
@@ -363,6 +609,7 @@ exit 0
       });
       assert.notEqual(mismatchRes.status, 0);
       assert.match(mismatchRes.stderr, /Restored table count mismatch/);
+      assert.equal(mismatchRes.stdout.includes('PASSED'), false);
     });
 
     test('backup-postgres.sh passes sanitized URI without password to pg_dump, creates 0600 PGPASSFILE without PGPASSWORD, and deletes PGPASSFILE after success', () => {
@@ -390,6 +637,9 @@ printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nPGDAT
 printf 'PGDMP_OK\\n' > "$FILE_ARG"
 `
       );
+      const backupPsqlCapture = path.join(tmpDir, 'backup_psql_capture.txt');
+      createPgRestoreShim(binDir, { requireMagic: true });
+      createPsqlShim(binDir, { captureFile: backupPsqlCapture });
 
       const secret = 's3cr3tBackupPass99';
       const res = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
@@ -412,6 +662,12 @@ printf 'PGDMP_OK\\n' > "$FILE_ARG"
       assert.match(captured, /PGDATABASE_URL_SET=\n/);
       assert.match(captured, /CONTENT:127\.0\.0\.1:5433:aixshop_test:backup_user:s3cr3tBackupPass99\n/);
 
+      const psqlCap = fs.readFileSync(backupPsqlCapture, 'utf8');
+      assert.equal(psqlCap.split('END_ARGS')[0].includes(secret), false, 'Password must NEVER appear in backup psql argv');
+      assert.match(psqlCap, /MODE=600\n/);
+      assert.match(psqlCap, /PGPASSWORD_SET=\n/);
+      assert.match(psqlCap, /DBURL_SET=\n/);
+
       // Ensure zero secrets in stdout/stderr and zero leftover pgpass files
       assert.equal(res.stdout.includes(secret), false);
       assert.equal(res.stderr.includes(secret), false);
@@ -423,42 +679,24 @@ printf 'PGDMP_OK\\n' > "$FILE_ARG"
       const binDir = path.join(tmpDir, 'bin');
       const captureRestore = path.join(tmpDir, 'pg_restore_capture.txt');
       const capturePsql = path.join(tmpDir, 'psql_capture.txt');
+      const callLog = path.join(tmpDir, 'restore_calls.log');
       fs.mkdirSync(binDir);
 
       const dumpPath = path.join(tmpDir, 'backup.dump');
-      fs.writeFileSync(dumpPath, 'synthetic archive');
+      fs.writeFileSync(dumpPath, 'PGDMP_SYNTHETIC_ARCHIVE');
       const shaOut = spawnSync('sha256sum', [dumpPath], { encoding: 'utf8' });
       assert.equal(shaOut.status, 0);
       fs.writeFileSync(`${dumpPath}.sha256`, shaOut.stdout);
 
-      createExecutable(
-        path.join(binDir, 'pg_restore'),
-        `#!/usr/bin/env bash
-set -euo pipefail
-MODE="$(stat -c '%a' "\${PGPASSFILE:-}" 2>/dev/null || stat -f '%Lp' "\${PGPASSFILE:-}")"
-PGPASS_CONTENT="$(cat "\${PGPASSFILE:-}")"
-ARGS_OUT=""
-for arg in "$@"; do ARGS_OUT+="\${arg}"$'\\n'; done
-printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nSCRATCH_SET=%s\\nDBURL_SET=%s\\nCONTENT:%s\\n' \\
-  "$ARGS_OUT" "\${PGPASSFILE:-}" "$MODE" "\${PGPASSWORD+yes}" "\${SCRATCH_DATABASE_URL+yes}" "\${DATABASE_URL+yes}" "$PGPASS_CONTENT" > "${captureRestore}"
-`
-      );
-      createExecutable(
-        path.join(binDir, 'psql'),
-        `#!/usr/bin/env bash
-set -euo pipefail
-SQL_INPUT="$(cat)"
-MODE="$(stat -c '%a' "\${PGPASSFILE:-}" 2>/dev/null || stat -f '%Lp' "\${PGPASSFILE:-}")"
-PGPASS_CONTENT="$(cat "\${PGPASSFILE:-}")"
-ARGS_OUT=""
-for arg in "$@"; do ARGS_OUT+="\${arg}"$'\\n'; done
-printf 'ARGS:\\n%sEND_ARGS\\nPGPASSFILE=%s\\nMODE=%s\\nPGPASSWORD_SET=%s\\nSCRATCH_SET=%s\\nDBURL_SET=%s\\nCONTENT:%s\\n' \\
-  "$ARGS_OUT" "\${PGPASSFILE:-}" "$MODE" "\${PGPASSWORD+yes}" "\${SCRATCH_DATABASE_URL+yes}" "\${DATABASE_URL+yes}" "$PGPASS_CONTENT" > "${capturePsql}"
-if printf '%s' "$SQL_INPUT" | grep -q 'json_build_object'; then
-  printf '{"migration_count":24,"tables":{"users":0,"workspaces":0}}\n'
-fi
-`
-      );
+      createPgRestoreShim(binDir, {
+        captureFile: captureRestore,
+        logCallsFile: callLog,
+        requireMagic: true,
+      });
+      createPsqlShim(binDir, {
+        captureFile: capturePsql,
+        logCallsFile: callLog,
+      });
 
       const secret = 'ScratchOnlySecret42';
       const res = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
@@ -473,6 +711,10 @@ fi
       });
 
       assert.equal(res.status, 0, res.stderr);
+      assert.deepEqual(
+        fs.readFileSync(callLog, 'utf8').trim().split('\n'),
+        ['list', 'restore', 'psql', 'psql']
+      );
       for (const file of [captureRestore, capturePsql]) {
         const cap = fs.readFileSync(file, 'utf8');
         const argsSection = cap.split('END_ARGS')[0];
@@ -521,13 +763,13 @@ exit 4
 
       // Prepare valid dump + bad/good sha256 for restore tests
       const dumpPath = path.join(tmpDir, 'err.dump');
-      fs.writeFileSync(dumpPath, 'dump bytes');
+      fs.writeFileSync(dumpPath, 'PGDMP_ERR_TEST_BYTES');
       const badSha = `${dumpPath}.sha256`;
       fs.writeFileSync(badSha, `${'0'.repeat(64)}  ${dumpPath}\n`);
 
       // 2. Corrupted .sha256 leaves zero PGPASSFILEs
-      createExecutable(path.join(binDir, 'pg_restore'), '#!/usr/bin/env bash\nexit 0\n');
-      createExecutable(path.join(binDir, 'psql'), '#!/usr/bin/env bash\nexit 0\n');
+      createPgRestoreShim(binDir, { requireMagic: true });
+      createPsqlShim(binDir);
       const failSha = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
           PATH: `${binDir}:/usr/bin:/bin`,
@@ -544,16 +786,13 @@ exit 4
       const shaOut = spawnSync('sha256sum', [dumpPath], { encoding: 'utf8' });
       fs.writeFileSync(badSha, shaOut.stdout);
 
-      // 3. pg_restore failure cleans up PGPASSFILE
-      const seenRestorePassfile = path.join(tmpDir, 'seen_restore_pgpass');
-      createExecutable(
-        path.join(binDir, 'pg_restore'),
-        `#!/usr/bin/env bash
-printf '%s' "\${PGPASSFILE:-}" > "${seenRestorePassfile}"
-exit 5
-`
-      );
-      const failRestore = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+      // 3a. pg_restore --list failure cleans up PGPASSFILE
+      const seenRestoreListPassfile = path.join(tmpDir, 'seen_restore_list_pgpass');
+      createPgRestoreShim(binDir, {
+        passfileMarker: seenRestoreListPassfile,
+        failOnListCode: 5,
+      });
+      const failRestoreList = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
           PATH: `${binDir}:/usr/bin:/bin`,
           TMPDIR: tmpDir,
@@ -562,22 +801,38 @@ exit 5
         },
         encoding: 'utf8',
       });
-      assert.equal(failRestore.status, 5);
+      assert.equal(failRestoreList.status, 5);
+      const createdInListFail = fs.readFileSync(seenRestoreListPassfile, 'utf8');
+      assert.ok(createdInListFail.includes('aixshop_pgpass.'));
+      assert.equal(fs.existsSync(createdInListFail), false);
+      assert.equal(failRestoreList.stderr.includes('FailSecret3'), false);
+
+      // 3b. pg_restore restore invocation failure (after --list passes) cleans up PGPASSFILE
+      const seenRestorePassfile = path.join(tmpDir, 'seen_restore_pgpass');
+      createPgRestoreShim(binDir, {
+        passfileMarker: seenRestorePassfile,
+        failOnRestoreCode: 7,
+        requireMagic: true,
+      });
+      const failRestore = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: tmpDir,
+          CONFIRM_SCRATCH_RESTORE: 'true',
+          SCRATCH_DATABASE_URL: 'postgresql://u:FailSecret3b@localhost:5432/aixshop_scratch',
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(failRestore.status, 7);
       const createdInRestoreFail = fs.readFileSync(seenRestorePassfile, 'utf8');
       assert.ok(createdInRestoreFail.includes('aixshop_pgpass.'));
       assert.equal(fs.existsSync(createdInRestoreFail), false);
+      assert.equal(failRestore.stderr.includes('FailSecret3b'), false);
 
       // 4. psql failure cleans up PGPASSFILE
-      createExecutable(path.join(binDir, 'pg_restore'), '#!/usr/bin/env bash\nexit 0\n');
+      createPgRestoreShim(binDir, { requireMagic: true });
       const seenPsqlPassfile = path.join(tmpDir, 'seen_psql_pgpass');
-      createExecutable(
-        path.join(binDir, 'psql'),
-        `#!/usr/bin/env bash
-cat >/dev/null
-printf '%s' "\${PGPASSFILE:-}" > "${seenPsqlPassfile}"
-exit 6
-`
-      );
+      createPsqlShim(binDir, { passfileMarker: seenPsqlPassfile, exitCode: 6 });
       const failPsql = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
           PATH: `${binDir}:/usr/bin:/bin`,
@@ -591,6 +846,7 @@ exit 6
       const createdInPsqlFail = fs.readFileSync(seenPsqlPassfile, 'utf8');
       assert.ok(createdInPsqlFail.includes('aixshop_pgpass.'));
       assert.equal(fs.existsSync(createdInPsqlFail), false);
+      assert.equal(failPsql.stderr.includes('FailSecret4'), false);
 
       // 5. SIGTERM during long-running pg_dump triggers trap cleanup
       const startedMarker = path.join(tmpDir, 'sigterm_started');
@@ -654,9 +910,11 @@ for arg in "$@"; do
 done
 cp "\${PGPASSFILE:-}" "${capturedPgpass}"
 printf 'ARGS:%sEND_ARGS\\n' "$ARGS_OUT" > "${captureFile}"
-printf 'OK\\n' > "$FILE_ARG"
+printf 'PGDMP_SPECIAL_OK\\n' > "$FILE_ARG"
 `
       );
+      createPgRestoreShim(binDir, { requireMagic: true });
+      createPsqlShim(binDir);
 
       // Decoded username: app@user
       // Decoded password: p@ss:w/ord%123# \$'"%s +end
@@ -706,9 +964,11 @@ done
 cp "\${PGPASSFILE:-}" "${capturedPgpass}"
 printf 'ARGS:%sEND_ARGS\\nPGSSLMODE=%s\\nPGSSLROOTCERT=%s\\n' \\
   "$ARGS_OUT" "\${PGSSLMODE:-}" "\${PGSSLROOTCERT:-}" > "${captureFile}"
-printf 'OK\\n' > "$FILE_ARG"
+printf 'PGDMP_CONN_OK\\n' > "$FILE_ARG"
 `
       );
+      createPgRestoreShim(binDir, { requireMagic: true });
+      createPsqlShim(binDir);
 
       // Case 1: Cloud SQL Unix socket + SSL query & env vars
       const cloudSqlRes = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
@@ -831,9 +1091,11 @@ for arg in "$@"; do
   esac
 done
 printf 'ARGS:%sEND_ARGS\\nPGPASSFILE=%s\\n' "$ARGS_OUT" "\${PGPASSFILE:-}" > "${captureFile}"
-printf 'OK\\n' > "$FILE_ARG"
+printf 'PGDMP_NOPASS_OK\\n' > "$FILE_ARG"
 `
       );
+      createPgRestoreShim(binDir, { requireMagic: true });
+      createPsqlShim(binDir);
 
       const res = spawnSync('bash', [BACKUP_SCRIPT, outDir], {
         env: {
