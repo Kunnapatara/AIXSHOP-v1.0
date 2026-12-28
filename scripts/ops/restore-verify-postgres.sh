@@ -702,7 +702,14 @@ SELECT json_build_object(
 SQL
 
 SOURCE_MANIFEST_FILE="${DUMP_FILE}.manifest.json"
-if command -v node >/dev/null 2>&1; then
+if ! command -v node >/dev/null 2>&1; then
+  if [ -f "$SOURCE_MANIFEST_FILE" ]; then
+    echo "[ERROR] node is required to verify source-vs-restored manifest parity when ${SOURCE_MANIFEST_FILE} is present." >&2
+    exit 1
+  fi
+  echo "[AIXSHOP Restore Verify] node not found; printing raw restored table-count manifest (no companion .manifest.json)."
+  cat "$RESTORED_MANIFEST_FILE"
+else
   node - "$RESTORED_MANIFEST_FILE" "$SOURCE_MANIFEST_FILE" <<'NODE'
 const fs = require('node:fs');
 const rawRestored = fs.readFileSync(process.argv[2], 'utf8').trim();
@@ -712,16 +719,31 @@ if (!rawRestored) {
 }
 const restored = JSON.parse(rawRestored);
 const sourcePath = process.argv[3];
+if (typeof restored.migration_count !== 'number' || !restored.tables || typeof restored.tables !== 'object') {
+  console.error('[ERROR] Restored manifest JSON is missing migration_count or tables object.');
+  process.exit(1);
+}
 console.log(`[AIXSHOP Restore Verify] Restored migration count: ${restored.migration_count}`);
 if (fs.existsSync(sourcePath)) {
   const source = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+  if (typeof source.migration_count !== 'number' || !source.tables || typeof source.tables !== 'object') {
+    console.error('[ERROR] Source manifest JSON is missing migration_count or tables object.');
+    process.exit(1);
+  }
+  const allTables = Array.from(new Set([...Object.keys(source.tables), ...Object.keys(restored.tables)])).sort();
   let mismatches = 0;
   console.log('table | source | restored | diff');
-  for (const [tbl, rCount] of Object.entries(restored.tables)) {
-    const sCount = source.tables?.[tbl];
-    const diff = typeof sCount === 'number' ? rCount - sCount : 'N/A';
-    if (typeof diff === 'number' && diff !== 0) mismatches++;
-    console.log(`${tbl} | ${sCount ?? 'N/A'} | ${rCount} | ${diff}`);
+  for (const tbl of allTables) {
+    const sCount = source.tables[tbl];
+    const rCount = restored.tables[tbl];
+    if (typeof sCount !== 'number' || typeof rCount !== 'number') {
+      mismatches++;
+      console.log(`${tbl} | ${sCount ?? 'MISSING'} | ${rCount ?? 'MISSING'} | MISMATCH`);
+      continue;
+    }
+    const diff = rCount - sCount;
+    if (diff !== 0) mismatches++;
+    console.log(`${tbl} | ${sCount} | ${rCount} | ${diff}`);
   }
   if (restored.migration_count !== source.migration_count) {
     console.error(`[ERROR] Migration count mismatch: source=${source.migration_count}, restored=${restored.migration_count}`);

@@ -14,6 +14,7 @@ import {
 const REPO_ROOT = path.resolve(process.cwd());
 const BACKUP_SCRIPT = path.join(REPO_ROOT, 'scripts/ops/backup-postgres.sh');
 const RESTORE_SCRIPT = path.join(REPO_ROOT, 'scripts/ops/restore-verify-postgres.sh');
+const NODE_BIN_DIR = path.dirname(process.execPath);
 
 function createExecutable(filePath: string, content: string): void {
   fs.writeFileSync(filePath, content, { mode: 0o755 });
@@ -576,7 +577,7 @@ printf 'NOT_A_REAL_PG_DUMP\\n' > "$FILE_ARG"
       fs.writeFileSync(`${dumpPath}.manifest.json`, fullManifest);
       const okRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
-          PATH: `${binDir}:/usr/bin:/bin`,
+          PATH: `${binDir}:${NODE_BIN_DIR}:/usr/bin:/bin`,
           CONFIRM_SCRATCH_RESTORE: 'true',
           SCRATCH_DATABASE_URL: 'postgresql://u:p@localhost:5432/aixshop_scratch_test',
           SIMULATE_MISSING_022: 'false',
@@ -600,7 +601,7 @@ printf 'NOT_A_REAL_PG_DUMP\\n' > "$FILE_ARG"
       );
       const mismatchRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
-          PATH: `${binDir}:/usr/bin:/bin`,
+          PATH: `${binDir}:${NODE_BIN_DIR}:/usr/bin:/bin`,
           CONFIRM_SCRATCH_RESTORE: 'true',
           SCRATCH_DATABASE_URL: 'postgresql://u:p@localhost:5432/aixshop_scratch_test',
           SIMULATE_MISSING_022: 'false',
@@ -610,6 +611,64 @@ printf 'NOT_A_REAL_PG_DUMP\\n' > "$FILE_ARG"
       assert.notEqual(mismatchRes.status, 0);
       assert.match(mismatchRes.stderr, /Restored table count mismatch/);
       assert.equal(mismatchRes.stdout.includes('PASSED'), false);
+
+      // Case E: Missing table key in source manifest fails closed (never treated as N/A pass)
+      const incompleteSource = JSON.parse(fullManifest);
+      delete incompleteSource.tables.protection_risk_issues;
+      fs.writeFileSync(`${dumpPath}.manifest.json`, JSON.stringify(incompleteSource));
+      const missingKeyRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+        env: {
+          PATH: `${binDir}:${NODE_BIN_DIR}:/usr/bin:/bin`,
+          CONFIRM_SCRATCH_RESTORE: 'true',
+          SCRATCH_DATABASE_URL: 'postgresql://u:p@localhost:5432/aixshop_scratch_test',
+          SIMULATE_MISSING_022: 'false',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(missingKeyRes.status, 0);
+      assert.match(missingKeyRes.stderr, /Restored table count mismatch/);
+      assert.equal(missingKeyRes.stdout.includes('PASSED'), false);
+
+      // Case F: Companion .manifest.json present without node on PATH must fail closed (never silently skip parity)
+      fs.writeFileSync(`${dumpPath}.manifest.json`, fullManifest);
+      const coreutilsOnlyDir = path.join(tmpDir, 'coreutils-only');
+      fs.mkdirSync(coreutilsOnlyDir);
+      for (const tool of [
+        'bash',
+        'sh',
+        'cat',
+        'chmod',
+        'cp',
+        'rm',
+        'touch',
+        'head',
+        'grep',
+        'stat',
+        'mktemp',
+        'date',
+        'find',
+        'wc',
+        'tr',
+        'cut',
+        'sha256sum',
+      ]) {
+        const found = spawnSync('which', [tool], { encoding: 'utf8' });
+        if (found.status === 0 && found.stdout.trim()) {
+          fs.symlinkSync(found.stdout.trim(), path.join(coreutilsOnlyDir, tool));
+        }
+      }
+      const noNodeRes = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
+        env: {
+          PATH: `${binDir}:${coreutilsOnlyDir}`,
+          CONFIRM_SCRATCH_RESTORE: 'true',
+          SCRATCH_DATABASE_URL: 'postgresql://u:p@localhost:5432/aixshop_scratch_test',
+          SIMULATE_MISSING_022: 'false',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(noNodeRes.status, 0);
+      assert.match(noNodeRes.stderr, /node is required to verify source-vs-restored manifest parity/);
+      assert.equal(noNodeRes.stdout.includes('PASSED'), false);
     });
 
     test('backup-postgres.sh passes sanitized URI without password to pg_dump, creates 0600 PGPASSFILE without PGPASSWORD, and deletes PGPASSFILE after success', () => {
@@ -701,7 +760,7 @@ printf 'PGDMP_OK\\n' > "$FILE_ARG"
       const secret = 'ScratchOnlySecret42';
       const res = spawnSync('bash', [RESTORE_SCRIPT, dumpPath], {
         env: {
-          PATH: `${binDir}:/usr/bin:/bin`,
+          PATH: `${binDir}:${NODE_BIN_DIR}:/usr/bin:/bin`,
           TMPDIR: tmpDir,
           CONFIRM_SCRATCH_RESTORE: 'true',
           DATABASE_URL: 'postgresql://app:other_secret@prod-db.internal:5432/aixshop_prod',
