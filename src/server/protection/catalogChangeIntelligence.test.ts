@@ -1086,6 +1086,10 @@ describe('Deliverable B — Catalog Change Intelligence', () => {
     };
 
     const pgRepo = new PostgresRepository(mockPool);
+    const baseCapturedAt = '2026-12-01T10:00:00.000Z';
+    const updateCapturedAt = '2026-12-01T10:01:00.000Z';
+    const replayCapturedAt = '2026-12-01T10:02:00.000Z';
+
     const p1 = makeSampleProduct();
     const res1 = await observeCommittedProduct({
       repo: pgRepo,
@@ -1093,6 +1097,7 @@ describe('Deliverable B — Catalog Change Intelligence', () => {
       product: p1,
       source: 'shopify_admin_sync',
       sourceEventRef: 'sync_pg_1',
+      capturedAt: baseCapturedAt,
       normalizeOptions: { currency: 'USD', hasInventoryScope: false },
     });
     assert.equal(res1.status, 'baseline_created');
@@ -1106,6 +1111,7 @@ describe('Deliverable B — Catalog Change Intelligence', () => {
       product: p2,
       source: 'shopify_webhook',
       sourceEventRef: 'deliv_pg_2',
+      capturedAt: updateCapturedAt,
       normalizeOptions: { currency: 'USD', hasInventoryScope: false },
     });
     assert.equal(res2.status, 'updated');
@@ -1121,6 +1127,7 @@ describe('Deliverable B — Catalog Change Intelligence', () => {
       product: p2,
       source: 'shopify_admin_sync',
       sourceEventRef: 'sync_pg_3',
+      capturedAt: replayCapturedAt,
       normalizeOptions: { currency: 'USD', hasInventoryScope: false },
     });
     assert.equal(res3.status, 'unchanged');
